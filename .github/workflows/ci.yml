@@ -1,0 +1,188 @@
+name: Cross-Platform Build & Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  mcp-and-hygiene:
+    name: Python MCP Self-Test & Zero-PII Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Compile & run isolated Python MCP server self-test
+        run: |
+          python3 -m py_compile mcp/desk_presence_mcp.py
+          python3 mcp/desk_presence_mcp.py --self-test
+          python3 mcp/desk_presence_mcp.py --print-config http >/dev/null
+          python3 mcp/desk_presence_mcp.py --print-config vscode >/dev/null
+          python3 mcp/desk_presence_mcp.py --print-config claude >/dev/null
+      - name: Zero-PII & secret-hygiene scan
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          root = pathlib.Path(".")
+          patterns = [
+              ("hardcoded_windows_user_path", re.compile(r"C:\\Users\\[A-Za-z0-9._-]+", re.I)),
+              ("hardcoded_macos_user_path", re.compile(r"/Users/[A-Za-z0-9._-]+")),
+              ("tailscale_fqdn", re.compile(r"\b[a-z0-9-]+\.[a-z0-9-]+\.ts\.net\b", re.I)),
+              ("private_key_block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+              ("email_address", re.compile(r"\b[A-Za-z0-9._%+-]+@(?!example\.com\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+          ]
+          hits = []
+          for p in sorted(root.rglob("*")):
+              if ".git" in p.parts or not p.is_file():
+                  continue
+              if p.as_posix() == ".github/workflows/ci.yml":
+                  continue
+              try:
+                  txt = p.read_text(encoding="utf-8")
+              except Exception:
+                  continue
+              for i, line in enumerate(txt.splitlines(), 1):
+                  for label, rx in patterns:
+                      if rx.search(line):
+                          hits.append(f"{p}:{i} [{label}]: {line.strip()[:120]}")
+          if hits:
+              print("PII/SECRET HYGIENE FAILURE:")
+              for h in hits:
+                  print(" ", h)
+              sys.exit(1)
+          print("Zero-PII hygiene scan passed (0 leaks).")
+          PY
+
+  macos:
+    name: macOS (swiftc + embedded MCP + background-TIS self-test)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile DeskPresence binary with Apple swiftc
+        run: |
+          mkdir -p macos/dist/DeskPresence.app/Contents/MacOS
+          swiftc -O -warnings-as-errors \
+            -framework AppKit \
+            -framework ApplicationServices \
+            -framework Carbon \
+            -framework CoreAudio \
+            -framework CoreBluetooth \
+            -framework CoreGraphics \
+            -framework CryptoKit \
+            -framework IOKit \
+            -framework LocalAuthentication \
+            -framework Security \
+            -o macos/dist/DeskPresence.app/Contents/MacOS/DeskPresence \
+            macos/Sources/Protocol.swift \
+            macos/Sources/DeskPresenceAgentServer.swift \
+            macos/Sources/main.swift
+          cp macos/Info.plist macos/dist/DeskPresence.app/Contents/Info.plist
+          codesign --force --deep --sign - --identifier us.thisness.deskpresence macos/dist/DeskPresence.app
+      - name: Run macOS --self-test & --diagnose
+        run: |
+          ./macos/dist/DeskPresence.app/Contents/MacOS/DeskPresence --self-test
+          ./macos/dist/DeskPresence.app/Contents/MacOS/DeskPresence --diagnose
+          ./macos/dist/DeskPresence.app/Contents/MacOS/DeskPresence --mcp-config http
+          ./macos/dist/DeskPresence.app/Contents/MacOS/DeskPresence --help
+
+  windows:
+    name: Windows (Service + embedded MCP + V2 CP DLL + COM/Pipe/DPAPI E2E)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Build DeskPresenceService (.NET 8) & DeskPresenceCP.dll (MSVC C++20 /MT)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          dotnet publish windows\DeskPresenceService\DeskPresenceService.csproj `
+            -c Release -r win-x64 --no-self-contained `
+            -o windows\publish\service
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          New-Item -ItemType Directory -Force -Path windows\publish\cp | Out-Null
+          $cmd = "`"$vcvars`" && cl /nologo /O2 /MT /W3 /EHsc /std:c++20 /LD /DUNICODE /D_UNICODE windows\DeskPresenceCP\DeskPresenceCP.cpp /Fe:windows\publish\cp\DeskPresenceCP.dll /Fo:windows\publish\cp\DeskPresenceCP.obj /link /DEF:windows\DeskPresenceCP\DeskPresenceCP.def /IMPLIB:windows\publish\cp\DeskPresenceCP.lib advapi32.lib bcrypt.lib crypt32.lib ole32.lib secur32.lib shlwapi.lib user32.lib"
+          cmd /c $cmd
+          if ($LASTEXITCODE -ne 0) { throw "DeskPresenceCP.dll build failed ($LASTEXITCODE)" }
+      - name: Run Windows DeskPresenceService --self-test & --diagnose
+        shell: pwsh
+        run: |
+          .\windows\publish\service\DeskPresenceService.exe --self-test
+          if ($LASTEXITCODE -ne 0) { throw "Service self-test failed" }
+          .\windows\publish\service\DeskPresenceService.exe --mcp-config http
+          .\windows\publish\service\DeskPresenceService.exe --diagnose
+      - name: Compile & run DeskPresenceCP V2 End-to-End COM + Pipe + DPAPI + LSA Test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          $cmd = "`"$vcvars`" && cl /nologo /O2 /MT /EHsc /std:c++20 /DUNICODE /D_UNICODE tests\windows\TestDeskPresenceCP.cpp /Fe:windows\publish\cp\TestDeskPresenceCP.exe /link advapi32.lib bcrypt.lib crypt32.lib ole32.lib shlwapi.lib"
+          cmd /c $cmd
+          if ($LASTEXITCODE -ne 0) { throw "TestDeskPresenceCP.cpp build failed ($LASTEXITCODE)" }
+          .\windows\publish\cp\TestDeskPresenceCP.exe windows\publish\cp\DeskPresenceCP.dll
+          if ($LASTEXITCODE -ne 0) { throw "TestDeskPresenceCP E2E test failed" }
+
+  android:
+    name: Android (aapt2 + javac + d8 + apksigner + Sleep Widget APK)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Build & verify signed DeskBeacon.apk
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          PLATFORM=$(ls -1 "$SDK"/platforms/android-*/android.jar | sort -V | tail -n 1)
+          BUILD_TOOLS=$(ls -1d "$SDK"/build-tools/* | sort -V | tail -n 1)
+          echo "Using PLATFORM=$PLATFORM"
+          echo "Using BUILD_TOOLS=$BUILD_TOOLS"
+          export PATH="$BUILD_TOOLS:$PATH"
+
+          BUILD="android/build"
+          rm -rf "$BUILD"
+          mkdir -p "$BUILD/gen" "$BUILD/obj" "$BUILD/dex" "$BUILD/res_compiled" android/dist
+
+          aapt2 compile --dir android/res -o "$BUILD/res_compiled/res.zip"
+          aapt2 link \
+            -o "$BUILD/unsigned-unaligned.apk" \
+            -I "$PLATFORM" \
+            --manifest android/AndroidManifest.xml \
+            --java "$BUILD/gen" \
+            "$BUILD/res_compiled/res.zip"
+
+          find android/src "$BUILD/gen" -name "*.java" > "$BUILD/sources.txt"
+          javac --release 17 -Xlint:deprecation -cp "$PLATFORM" -d "$BUILD/obj" @"$BUILD/sources.txt"
+
+          d8 --min-api 33 --lib "$PLATFORM" --output "$BUILD/dex" $(find "$BUILD/obj" -name "*.class")
+          cp "$BUILD/unsigned-unaligned.apk" "$BUILD/with-dex.apk"
+          (cd "$BUILD/dex" && zip -q -u "$OLDPWD/$BUILD/with-dex.apk" classes*.dex)
+          zipalign -f 4 "$BUILD/with-dex.apk" "$BUILD/aligned.apk"
+
+          keytool -genkeypair -v \
+            -keystore "$BUILD/ci.keystore" \
+            -alias deskbeacon -keyalg RSA -keysize 2048 -validity 30 \
+            -storepass ci-pass -keypass ci-pass \
+            -dname "CN=DeskBeaconCI, O=DeskPresence, C=US" >/dev/null 2>&1
+
+          apksigner sign \
+            --ks "$BUILD/ci.keystore" \
+            --ks-key-alias deskbeacon \
+            --ks-pass pass:ci-pass --key-pass pass:ci-pass \
+            --out android/dist/DeskBeacon.apk \
+            "$BUILD/aligned.apk"
+
+          apksigner verify --verbose android/dist/DeskBeacon.apk
+          ls -lh android/dist/DeskBeacon.apk

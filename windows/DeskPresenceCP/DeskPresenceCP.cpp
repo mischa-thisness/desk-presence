@@ -1,0 +1,948 @@
+// DeskPresenceCP.cpp — Sovereign Windows 11 Credential Provider V2 (ICredentialProvider +
+// ICredentialProviderSetUserArray + ICredentialProviderCredential2)
+// Coexists cleanly with Windows Hello / TPM / PIN / Password; only activates on
+// CPUS_UNLOCK_WORKSTATION when DeskPresenceService delivers an HMAC-SHA256 authenticated
+// command (DP1-UNLOCK / DP1-WAKE / DP1-SLEEP) over an ACL-restricted named pipe
+// (SYSTEM + Administrators only).
+
+#define WIN32_LEAN_AND_MEAN
+#define SECURITY_WIN32
+#include <windows.h>
+#include <unknwn.h>
+#include <shlwapi.h>
+#include <credentialprovider.h>
+#include <ntsecapi.h>
+#include <sspi.h>
+#include <wincrypt.h>
+#include <bcrypt.h>
+#include <sddl.h>
+#include <strsafe.h>
+
+#include <atomic>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "crypt32.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "secur32.lib")
+#pragma comment(lib, "shlwapi.lib")
+#pragma comment(lib, "user32.lib")
+
+// {7B9E4301-7468-6973-6E65-73732E757303}
+static const CLSID CLSID_DeskPresenceCP = {
+    0x7b9e4301, 0x7468, 0x6973, { 0x6e, 0x65, 0x73, 0x73, 0x2e, 0x75, 0x73, 0x03 }
+};
+
+static const wchar_t* kPipeName   = L"\\\\.\\pipe\\DeskPresenceCP";
+static const wchar_t* kSecretPath = L"C:\\ProgramData\\DeskPresence\\secret.hex";
+static const wchar_t* kCredPath   = L"C:\\ProgramData\\DeskPresence\\cred.dpapi";
+static const wchar_t* kLogPath    = L"C:\\ProgramData\\DeskPresence\\cp.log";
+
+static std::atomic<long> g_cDllRef{ 0 };
+static std::mutex g_logMtx;
+
+static void DllAddRef()  { g_cDllRef.fetch_add(1, std::memory_order_relaxed); }
+static void DllRelease() { g_cDllRef.fetch_sub(1, std::memory_order_acq_rel); }
+
+// ---------------------------------------------------------------------------
+// Sanitized Diagnostic Logger (never logs passwords or shared secrets)
+// ---------------------------------------------------------------------------
+
+static void LogCp(const char* fmt, ...) {
+    std::lock_guard<std::mutex> lk(g_logMtx);
+    char msg[512]{};
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnprintf_s(msg, sizeof(msg), _TRUNCATE, fmt, ap);
+    va_end(ap);
+
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char line[600]{};
+    int len = _snprintf_s(line, sizeof(line), _TRUNCATE,
+        "%04u-%02u-%02u %02u:%02u:%02u.%03u %s\r\n",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, msg);
+    if (len <= 0) return;
+
+    HANDLE h = CreateFileW(kLogPath, FILE_APPEND_DATA | GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+
+    LARGE_INTEGER sz{};
+    if (GetFileSizeEx(h, &sz) && sz.QuadPart > 65536) {
+        CloseHandle(h);
+        h = CreateFileW(kLogPath, GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return;
+    }
+
+    DWORD written = 0;
+    WriteFile(h, line, static_cast<DWORD>(len), &written, nullptr);
+    CloseHandle(h);
+}
+
+static std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int needed = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return {};
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), &out[0], needed, nullptr, nullptr);
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Winlogon Desktop Display Wake / Curtain Dismissal / Display Sleep Helpers
+// ---------------------------------------------------------------------------
+
+static void WakeAndDismissCurtainOnWinlogon() {
+    // 1) Official Modern Standby / DPMS display wake via PowerRequestDisplayRequired
+    REASON_CONTEXT ctx{};
+    ctx.Version = POWER_REQUEST_CONTEXT_VERSION;
+    ctx.Flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING;
+    ctx.Reason.SimpleReasonString = const_cast<LPWSTR>(L"DeskPresence Winlogon wake");
+    HANDLE hReq = PowerCreateRequest(&ctx);
+    if (hReq != INVALID_HANDLE_VALUE) {
+        PowerSetRequest(hReq, PowerRequestDisplayRequired);
+        PowerSetRequest(hReq, PowerRequestSystemRequired);
+    }
+
+    SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+    PostMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, static_cast<LPARAM>(-1));
+
+    // 2) Send harmless input directly on the active Winlogon desktop to lift the Lock Screen curtain
+    INPUT inputs[4]{};
+    inputs[0].type = INPUT_MOUSE;
+    inputs[0].mi.dx = 1;
+    inputs[0].mi.dy = 0;
+    inputs[0].mi.dwFlags = MOUSEEVENTF_MOVE;
+
+    inputs[1].type = INPUT_MOUSE;
+    inputs[1].mi.dx = -1;
+    inputs[1].mi.dy = 0;
+    inputs[1].mi.dwFlags = MOUSEEVENTF_MOVE;
+
+    inputs[2].type = INPUT_KEYBOARD;
+    inputs[2].ki.wVk = VK_SHIFT;
+
+    inputs[3].type = INPUT_KEYBOARD;
+    inputs[3].ki.wVk = VK_SHIFT;
+    inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
+
+    UINT sent = SendInput(4, inputs, sizeof(INPUT));
+    LogCp("WakeAndDismissCurtainOnWinlogon: SendInput=%u PowerReq=%d", sent, hReq != INVALID_HANDLE_VALUE ? 1 : 0);
+
+    Sleep(180);
+    if (hReq != INVALID_HANDLE_VALUE) {
+        PowerClearRequest(hReq, PowerRequestDisplayRequired);
+        PowerClearRequest(hReq, PowerRequestSystemRequired);
+        CloseHandle(hReq);
+    }
+}
+
+static void SleepDisplaysOnWinlogon() {
+    PostMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, static_cast<LPARAM>(2));
+    LogCp("SleepDisplaysOnWinlogon: posted SC_MONITORPOWER=2");
+}
+
+// ---------------------------------------------------------------------------
+// Crypto & DPAPI Helpers
+// ---------------------------------------------------------------------------
+
+static bool ReadAllBytes(const wchar_t* path, std::vector<uint8_t>& out) {
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 65536) {
+        CloseHandle(h);
+        return false;
+    }
+    out.resize(static_cast<size_t>(sz.QuadPart));
+    DWORD read = 0;
+    bool ok = ReadFile(h, out.data(), static_cast<DWORD>(out.size()), &read, nullptr) && read == out.size();
+    CloseHandle(h);
+    return ok;
+}
+
+static int HexVal(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool ParseHex(const std::string& s, std::vector<uint8_t>& out) {
+    std::string clean;
+    for (char c : s) {
+        if (c != ' ' && c != '\r' && c != '\n' && c != '\t') clean.push_back(c);
+    }
+    if (clean.size() % 2 != 0 || clean.empty()) return false;
+    out.resize(clean.size() / 2);
+    for (size_t i = 0; i < out.size(); ++i) {
+        int hi = HexVal(clean[i * 2]);
+        int lo = HexVal(clean[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return true;
+}
+
+static bool LoadSecret32(std::vector<uint8_t>& secretOut) {
+    std::vector<uint8_t> raw;
+    if (!ReadAllBytes(kSecretPath, raw)) return false;
+    std::string hex(reinterpret_cast<const char*>(raw.data()), raw.size());
+    bool ok = ParseHex(hex, secretOut) && secretOut.size() == 32;
+    SecureZeroMemory(raw.data(), raw.size());
+    return ok;
+}
+
+static bool ComputeHmacSha256(const std::vector<uint8_t>& key, const std::string& msg, uint8_t out32[32]) {
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    BCRYPT_HASH_HANDLE hHash = nullptr;
+    bool ok = false;
+    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, BCRYPT_ALG_HANDLE_HMAC_FLAG) == 0) {
+        if (BCryptCreateHash(hAlg, &hHash, nullptr, 0,
+            const_cast<PUCHAR>(key.data()), static_cast<ULONG>(key.size()), 0) == 0) {
+            if (BCryptHashData(hHash, reinterpret_cast<PUCHAR>(const_cast<char*>(msg.data())),
+                static_cast<ULONG>(msg.size()), 0) == 0) {
+                if (BCryptFinishHash(hHash, out32, 32, 0) == 0) {
+                    ok = true;
+                }
+            }
+            BCryptDestroyHash(hHash);
+        }
+        BCryptCloseAlgorithmProvider(hAlg, 0);
+    }
+    return ok;
+}
+
+static bool VerifyPipeCommand(const std::string& line, const std::vector<uint8_t>& secret, std::string& verbOut) {
+    // Expected: DP1-<VERB>:<unix_ts>:<64_hex_hmac>  where <VERB> in {UNLOCK, WAKE, SLEEP}
+    std::string trimmed = line;
+    while (!trimmed.empty() && (trimmed.back() == '\n' || trimmed.back() == '\r')) trimmed.pop_back();
+    if (trimmed.rfind("DP1-", 0) != 0) return false;
+
+    size_t firstColon = trimmed.find(':');
+    if (firstColon == std::string::npos || firstColon <= 4) return false;
+    size_t secondColon = trimmed.find(':', firstColon + 1);
+    if (secondColon == std::string::npos) return false;
+
+    std::string verb = trimmed.substr(4, firstColon - 4);
+    if (verb != "UNLOCK" && verb != "WAKE" && verb != "SLEEP") return false;
+
+    std::string tsStr = trimmed.substr(firstColon + 1, secondColon - firstColon - 1);
+    std::string macHex = trimmed.substr(secondColon + 1);
+    long long ts = 0;
+    try { ts = std::stoll(tsStr); } catch (...) { return false; }
+
+    long long now = static_cast<long long>(std::time(nullptr));
+    if (std::llabs(now - ts) > 15) return false;
+
+    std::vector<uint8_t> gotMac;
+    if (!ParseHex(macHex, gotMac) || gotMac.size() != 32) return false;
+
+    uint8_t expected[32]{};
+    std::string msg = trimmed.substr(0, secondColon);
+    if (!ComputeHmacSha256(secret, msg, expected)) return false;
+
+    uint8_t diff = 0;
+    for (int i = 0; i < 32; ++i) diff |= (gotMac[i] ^ expected[i]);
+    if (diff != 0) return false;
+
+    verbOut = verb;
+    return true;
+}
+
+struct DecryptedCred {
+    std::wstring domain;
+    std::wstring username;
+    std::wstring password;
+    std::wstring userSid;
+
+    void Clear() {
+        if (!password.empty()) SecureZeroMemory(&password[0], password.size() * sizeof(wchar_t));
+        password.clear();
+        username.clear();
+        domain.clear();
+        userSid.clear();
+    }
+};
+
+static bool LoadAndDecryptCred(const std::vector<uint8_t>& secret, DecryptedCred& out) {
+    std::vector<uint8_t> cipher;
+    if (!ReadAllBytes(kCredPath, cipher)) return false;
+
+    DATA_BLOB inBlob{ static_cast<DWORD>(cipher.size()), cipher.data() };
+    DATA_BLOB entBlob{ static_cast<DWORD>(secret.size()), const_cast<BYTE*>(secret.data()) };
+    DATA_BLOB outBlob{};
+    if (!CryptUnprotectData(&inBlob, nullptr, &entBlob, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &outBlob)) {
+        LogCp("CryptUnprotectData failed: err=%lu", GetLastError());
+        return false;
+    }
+
+    size_t wcharCount = outBlob.cbData / sizeof(wchar_t);
+    const wchar_t* wptr = reinterpret_cast<const wchar_t*>(outBlob.pbData);
+    std::vector<std::wstring> parts;
+    std::wstring cur;
+    for (size_t i = 0; i < wcharCount; ++i) {
+        if (wptr[i] == L'\0') {
+            parts.push_back(cur);
+            cur.clear();
+        } else {
+            cur.push_back(wptr[i]);
+        }
+    }
+    if (!cur.empty()) parts.push_back(cur);
+
+    SecureZeroMemory(outBlob.pbData, outBlob.cbData);
+    LocalFree(outBlob.pbData);
+
+    if (parts.size() < 3 || parts[1].empty() || parts[2].empty()) return false;
+    out.domain   = parts[0];
+    out.username = parts[1];
+    out.password = parts[2];
+    if (parts.size() >= 4) out.userSid = parts[3];
+    return true;
+}
+
+static std::wstring LookupUserSidByName(const std::wstring& domain, const std::wstring& username) {
+    std::wstring query = (!domain.empty() && domain != L".") ? (domain + L"\\" + username) : username;
+    DWORD cbSid = 0, cchDom = 0;
+    SID_NAME_USE use = SidTypeUnknown;
+    LookupAccountNameW(nullptr, query.c_str(), nullptr, &cbSid, nullptr, &cchDom, &use);
+    if (cbSid == 0) {
+        LookupAccountNameW(nullptr, username.c_str(), nullptr, &cbSid, nullptr, &cchDom, &use);
+        query = username;
+    }
+    if (cbSid == 0) return {};
+
+    std::vector<BYTE> sidBuf(cbSid);
+    std::vector<wchar_t> domBuf(cchDom + 1);
+    if (!LookupAccountNameW(nullptr, query.c_str(), sidBuf.data(), &cbSid, domBuf.data(), &cchDom, &use)) {
+        return {};
+    }
+    LPWSTR sidStr = nullptr;
+    if (!ConvertSidToStringSidW(sidBuf.data(), &sidStr) || !sidStr) return {};
+    std::wstring res(sidStr);
+    LocalFree(sidStr);
+    return res;
+}
+
+static bool LookupNegotiatePackage(ULONG* pkgIdOut) {
+    HANDLE hLsa = nullptr;
+    if (LsaConnectUntrusted(&hLsa) != 0) return false;
+    LSA_STRING pkgName{};
+    char nameBuf[] = "Negotiate";
+    pkgName.Buffer = nameBuf;
+    pkgName.Length = static_cast<USHORT>(strlen(nameBuf));
+    pkgName.MaximumLength = pkgName.Length + 1;
+    NTSTATUS st = LsaLookupAuthenticationPackage(hLsa, &pkgName, pkgIdOut);
+    LsaDeregisterLogonProcess(hLsa);
+    return st == 0;
+}
+
+static HRESULT PackKerbUnlockLogon(
+    const DecryptedCred& cred,
+    BYTE** rgbOut,
+    DWORD* cbOut)
+{
+    auto copyUnicode = [](BYTE* base, size_t& offset, const std::wstring& s, UNICODE_STRING& u) {
+        if (s.empty()) {
+            u.Length = 0;
+            u.MaximumLength = 0;
+            u.Buffer = nullptr;
+            return;
+        }
+        USHORT bytes = static_cast<USHORT>(s.size() * sizeof(wchar_t));
+        u.Length = bytes;
+        u.MaximumLength = static_cast<USHORT>(bytes + sizeof(wchar_t));
+        u.Buffer = reinterpret_cast<PWSTR>(base + offset);
+        memcpy(base + offset, s.data(), bytes);
+        // NUL terminator
+        *reinterpret_cast<wchar_t*>(base + offset + bytes) = L'\0';
+        offset += bytes + sizeof(wchar_t);
+    };
+
+    size_t extra = 0;
+    if (!cred.domain.empty())   extra += (cred.domain.size() + 1) * sizeof(wchar_t);
+    if (!cred.username.empty()) extra += (cred.username.size() + 1) * sizeof(wchar_t);
+    if (!cred.password.empty()) extra += (cred.password.size() + 1) * sizeof(wchar_t);
+
+    size_t total = sizeof(KERB_INTERACTIVE_UNLOCK_LOGON) + extra;
+    BYTE* buf = static_cast<BYTE*>(CoTaskMemAlloc(total));
+    if (!buf) return E_OUTOFMEMORY;
+    ZeroMemory(buf, total);
+
+    auto* pUnlock = reinterpret_cast<KERB_INTERACTIVE_UNLOCK_LOGON*>(buf);
+    pUnlock->Logon.MessageType = KerbWorkstationUnlockLogon;
+
+    size_t off = sizeof(KERB_INTERACTIVE_UNLOCK_LOGON);
+    copyUnicode(buf, off, cred.domain,   pUnlock->Logon.LogonDomainName);
+    copyUnicode(buf, off, cred.username, pUnlock->Logon.UserName);
+    copyUnicode(buf, off, cred.password, pUnlock->Logon.Password);
+
+    // Convert non-null pointers to relative offsets from start of buffer as required by LSA serialization
+    auto toRel = [buf](UNICODE_STRING& u) {
+        if (u.Buffer != nullptr) {
+            u.Buffer = reinterpret_cast<PWSTR>(reinterpret_cast<BYTE*>(u.Buffer) - buf);
+        }
+    };
+    toRel(pUnlock->Logon.LogonDomainName);
+    toRel(pUnlock->Logon.UserName);
+    toRel(pUnlock->Logon.Password);
+
+    *rgbOut = buf;
+    *cbOut = static_cast<DWORD>(total);
+    return S_OK;
+}
+
+// ---------------------------------------------------------------------------
+// ICredentialProviderCredential2 Implementation (Windows 10/11 V2)
+// ---------------------------------------------------------------------------
+
+enum FIELD_ID {
+    FID_TITLE = 0,
+    FID_SUBTITLE = 1,
+    FID_NUM_FIELDS = 2
+};
+
+static const CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR kFieldDescriptors[FID_NUM_FIELDS] = {
+    { FID_TITLE,    CPFT_LARGE_TEXT, const_cast<LPWSTR>(L"DeskPresence"), {} },
+    { FID_SUBTITLE, CPFT_SMALL_TEXT, const_cast<LPWSTR>(L"Unlocking via BLE proximity beacon..."), {} }
+};
+
+class DeskCredential final : public ICredentialProviderCredential2 {
+public:
+    DeskCredential(const DecryptedCred& cred, const std::wstring& userSid)
+        : m_ref(1), m_cred(cred), m_userSid(userSid) {
+        DllAddRef();
+    }
+    ~DeskCredential() {
+        m_cred.Clear();
+        DllRelease();
+    }
+
+    // IUnknown
+    IFACEMETHODIMP_(ULONG) AddRef() override { return ++m_ref; }
+    IFACEMETHODIMP_(ULONG) Release() override {
+        long r = --m_ref;
+        if (r == 0) delete this;
+        return r;
+    }
+    IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown)
+            || riid == __uuidof(ICredentialProviderCredential)
+            || riid == __uuidof(ICredentialProviderCredential2)) {
+            *ppv = static_cast<ICredentialProviderCredential2*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    // ICredentialProviderCredential
+    IFACEMETHODIMP Advise(ICredentialProviderCredentialEvents*) override { return S_OK; }
+    IFACEMETHODIMP UnAdvise() override { return S_OK; }
+    IFACEMETHODIMP SetSelected(BOOL* pbAutoLogon) override {
+        if (pbAutoLogon) *pbAutoLogon = TRUE;
+        LogCp("DeskCredential::SetSelected -> pbAutoLogon=TRUE");
+        return S_OK;
+    }
+    IFACEMETHODIMP SetDeselected() override { return S_OK; }
+    IFACEMETHODIMP GetFieldState(DWORD dwFieldID, CREDENTIAL_PROVIDER_FIELD_STATE* pcpfs,
+                                 CREDENTIAL_PROVIDER_FIELD_INTERACTIVE_STATE* pcpfis) override {
+        if (dwFieldID >= FID_NUM_FIELDS) return E_INVALIDARG;
+        *pcpfs = CPFS_DISPLAY_IN_BOTH;
+        *pcpfis = CPFIS_NONE;
+        return S_OK;
+    }
+    IFACEMETHODIMP GetStringValue(DWORD dwFieldID, PWSTR* ppwsz) override {
+        if (dwFieldID == FID_TITLE) return SHStrDupW(L"DeskPresence", ppwsz);
+        if (dwFieldID == FID_SUBTITLE) return SHStrDupW(L"BLE proximity beacon verified", ppwsz);
+        return E_INVALIDARG;
+    }
+    IFACEMETHODIMP GetBitmapValue(DWORD, HBITMAP*) override { return E_NOTIMPL; }
+    IFACEMETHODIMP GetCheckboxValue(DWORD, BOOL*, PWSTR*) override { return E_NOTIMPL; }
+    IFACEMETHODIMP GetSubmitButtonValue(DWORD, DWORD*) override { return E_NOTIMPL; }
+    IFACEMETHODIMP GetComboBoxValueCount(DWORD, DWORD*, DWORD*) override { return E_NOTIMPL; }
+    IFACEMETHODIMP GetComboBoxValueAt(DWORD, DWORD, PWSTR*) override { return E_NOTIMPL; }
+    IFACEMETHODIMP SetStringValue(DWORD, PCWSTR) override { return E_NOTIMPL; }
+    IFACEMETHODIMP SetCheckboxValue(DWORD, BOOL) override { return E_NOTIMPL; }
+    IFACEMETHODIMP SetComboBoxSelectedValue(DWORD, DWORD) override { return E_NOTIMPL; }
+    IFACEMETHODIMP CommandLinkClicked(DWORD) override { return E_NOTIMPL; }
+
+    IFACEMETHODIMP GetSerialization(
+        CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESPONSE* pcpgsr,
+        CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION* pcpcs,
+        PWSTR* ppwszOptionalStatusText,
+        CREDENTIAL_PROVIDER_STATUS_ICON* pcpsiOptionalStatusIcon) override
+    {
+        *ppwszOptionalStatusText = nullptr;
+        *pcpsiOptionalStatusIcon = CPSI_NONE;
+        *pcpgsr = CPGSR_NO_CREDENTIAL_NOT_FINISHED;
+
+        if (m_cred.password.empty() || m_cred.username.empty()) {
+            LogCp("DeskCredential::GetSerialization: cred already consumed/empty");
+            return E_FAIL;
+        }
+
+        ULONG authPkg = 0;
+        if (!LookupNegotiatePackage(&authPkg)) {
+            LogCp("DeskCredential::GetSerialization: LookupNegotiatePackage failed");
+            return E_FAIL;
+        }
+
+        BYTE* rgb = nullptr;
+        DWORD cb = 0;
+        HRESULT hr = PackKerbUnlockLogon(m_cred, &rgb, &cb);
+        std::string userLog = WideToUtf8(m_cred.domain) + "\\" + WideToUtf8(m_cred.username);
+        m_cred.Clear(); // Wipe password immediately after packing
+        if (FAILED(hr)) {
+            LogCp("DeskCredential::GetSerialization: PackKerbUnlockLogon failed hr=0x%08lX", hr);
+            return hr;
+        }
+
+        pcpcs->ulAuthenticationPackage = authPkg;
+        pcpcs->clsidCredentialProvider = CLSID_DeskPresenceCP;
+        pcpcs->cbSerialization = cb;
+        pcpcs->rgbSerialization = rgb;
+        *pcpgsr = CPGSR_RETURN_CREDENTIAL_FINISHED;
+        LogCp("DeskCredential::GetSerialization: OK user=%s pkg=%lu bytes=%lu", userLog.c_str(), authPkg, cb);
+        return S_OK;
+    }
+
+    IFACEMETHODIMP ReportResult(NTSTATUS ntsStatus, NTSTATUS ntsSubstatus,
+                                PWSTR* ppwszOptionalStatusText,
+                                CREDENTIAL_PROVIDER_STATUS_ICON* pcpsiOptionalStatusIcon) override {
+        *ppwszOptionalStatusText = nullptr;
+        *pcpsiOptionalStatusIcon = CPSI_NONE;
+        LogCp("DeskCredential::ReportResult: status=0x%08lX substatus=0x%08lX",
+            static_cast<unsigned long>(ntsStatus), static_cast<unsigned long>(ntsSubstatus));
+        return S_OK;
+    }
+
+    // ICredentialProviderCredential2
+    IFACEMETHODIMP GetUserSid(PWSTR* ppszSid) override {
+        if (!ppszSid) return E_POINTER;
+        if (m_userSid.empty()) {
+            *ppszSid = nullptr;
+            LogCp("DeskCredential::GetUserSid: empty -> S_FALSE");
+            return S_FALSE;
+        }
+        HRESULT hr = SHStrDupW(m_userSid.c_str(), ppszSid);
+        LogCp("DeskCredential::GetUserSid: sid=%s hr=0x%08lX", WideToUtf8(m_userSid).c_str(), hr);
+        return hr;
+    }
+
+private:
+    std::atomic<long> m_ref;
+    DecryptedCred m_cred;
+    std::wstring m_userSid;
+};
+
+// ---------------------------------------------------------------------------
+// ICredentialProvider + ICredentialProviderSetUserArray Implementation (V2)
+// ---------------------------------------------------------------------------
+
+class DeskProvider final : public ICredentialProvider, public ICredentialProviderSetUserArray {
+public:
+    DeskProvider() : m_ref(1) { DllAddRef(); }
+    ~DeskProvider() {
+        StopPipeThread();
+        ReleasePendingCred();
+        if (m_pEvents) { m_pEvents->Release(); m_pEvents = nullptr; }
+        DllRelease();
+    }
+
+    // IUnknown
+    IFACEMETHODIMP_(ULONG) AddRef() override { return ++m_ref; }
+    IFACEMETHODIMP_(ULONG) Release() override {
+        long r = --m_ref;
+        if (r == 0) delete this;
+        return r;
+    }
+    IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(ICredentialProvider)) {
+            *ppv = static_cast<ICredentialProvider*>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (riid == __uuidof(ICredentialProviderSetUserArray)) {
+            *ppv = static_cast<ICredentialProviderSetUserArray*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    // ICredentialProviderSetUserArray (V2)
+    IFACEMETHODIMP SetUserArray(ICredentialProviderUserArray* users) override {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        m_userSids.clear();
+        if (!users) return E_INVALIDARG;
+
+        DWORD count = 0;
+        if (SUCCEEDED(users->GetCount(&count))) {
+            for (DWORD i = 0; i < count; ++i) {
+                ICredentialProviderUser* pUser = nullptr;
+                if (SUCCEEDED(users->GetAt(i, &pUser)) && pUser) {
+                    PWSTR pszSid = nullptr;
+                    if (SUCCEEDED(pUser->GetSid(&pszSid)) && pszSid) {
+                        m_userSids.emplace_back(pszSid);
+                        CoTaskMemFree(pszSid);
+                    }
+                    pUser->Release();
+                }
+            }
+        }
+        LogCp("SetUserArray: count=%lu capturedSids=%zu", count, m_userSids.size());
+        return S_OK;
+    }
+
+    // ICredentialProvider
+    IFACEMETHODIMP SetUsageScenario(CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus, DWORD dwFlags) override {
+        if (cpus == CPUS_UNLOCK_WORKSTATION) {
+            m_usage = cpus;
+            LogCp("SetUsageScenario: CPUS_UNLOCK_WORKSTATION flags=0x%lX", dwFlags);
+            return S_OK;
+        }
+        return E_NOTIMPL;
+    }
+
+    IFACEMETHODIMP SetSerialization(const CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION*) override {
+        return E_NOTIMPL;
+    }
+
+    IFACEMETHODIMP Advise(ICredentialProviderEvents* pcpe, UINT_PTR upAdviseContext) override {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        if (m_pEvents) m_pEvents->Release();
+        m_pEvents = pcpe;
+        if (m_pEvents) m_pEvents->AddRef();
+        m_upAdviseContext = upAdviseContext;
+        StartPipeThreadLocked();
+        LogCp("Advise: pipe listener started");
+        return S_OK;
+    }
+
+    IFACEMETHODIMP UnAdvise() override {
+        LogCp("UnAdvise: stopping pipe listener");
+        StopPipeThread();
+        std::lock_guard<std::mutex> lk(m_mtx);
+        if (m_pEvents) { m_pEvents->Release(); m_pEvents = nullptr; }
+        ReleasePendingCredLocked();
+        return S_OK;
+    }
+
+    IFACEMETHODIMP GetFieldDescriptorCount(DWORD* pdwCount) override {
+        *pdwCount = FID_NUM_FIELDS;
+        return S_OK;
+    }
+
+    IFACEMETHODIMP GetFieldDescriptorAt(DWORD dwIndex, CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR** ppcpfd) override {
+        if (dwIndex >= FID_NUM_FIELDS || !ppcpfd) return E_INVALIDARG;
+        auto* desc = static_cast<CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR*>(
+            CoTaskMemAlloc(sizeof(CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR)));
+        if (!desc) return E_OUTOFMEMORY;
+        *desc = kFieldDescriptors[dwIndex];
+        SHStrDupW(kFieldDescriptors[dwIndex].pszLabel, &desc->pszLabel);
+        *ppcpfd = desc;
+        return S_OK;
+    }
+
+    IFACEMETHODIMP GetCredentialCount(DWORD* pdwCount, DWORD* pdwDefault, BOOL* pbAutoLogonWithDefault) override {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        if (m_pendingCred) {
+            *pdwCount = 1;
+            *pdwDefault = 0;
+            *pbAutoLogonWithDefault = TRUE;
+            LogCp("GetCredentialCount: count=1 default=0 autoLogon=TRUE");
+        } else {
+            *pdwCount = 0;
+            *pdwDefault = CREDENTIAL_PROVIDER_NO_DEFAULT;
+            *pbAutoLogonWithDefault = FALSE;
+        }
+        return S_OK;
+    }
+
+    IFACEMETHODIMP GetCredentialAt(DWORD dwIndex, ICredentialProviderCredential** ppcpc) override {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        if (dwIndex != 0 || !m_pendingCred || !ppcpc) return E_INVALIDARG;
+        LogCp("GetCredentialAt(0)");
+        return m_pendingCred->QueryInterface(__uuidof(ICredentialProviderCredential), reinterpret_cast<void**>(ppcpc));
+    }
+
+private:
+    std::wstring ResolveTargetSidLocked(const DecryptedCred& cred) const {
+        auto containsSid = [&](const std::wstring& s) {
+            for (const auto& candidate : m_userSids) {
+                if (_wcsicmp(candidate.c_str(), s.c_str()) == 0) return true;
+            }
+            return false;
+        };
+
+        if (!cred.userSid.empty()) {
+            if (m_userSids.empty() || containsSid(cred.userSid)) {
+                return cred.userSid;
+            }
+        }
+        std::wstring lookedUp = LookupUserSidByName(cred.domain, cred.username);
+        if (!lookedUp.empty() && (m_userSids.empty() || containsSid(lookedUp))) {
+            return lookedUp;
+        }
+        if (!m_userSids.empty()) {
+            return m_userSids[0];
+        }
+        return !cred.userSid.empty() ? cred.userSid : lookedUp;
+    }
+
+    void ReleasePendingCred() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        ReleasePendingCredLocked();
+    }
+    void ReleasePendingCredLocked() {
+        if (m_pendingCred) { m_pendingCred->Release(); m_pendingCred = nullptr; }
+    }
+
+    void StartPipeThreadLocked() {
+        if (m_hThread) return;
+        m_hStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        m_hThread = CreateThread(nullptr, 0, PipeThreadProc, this, 0, nullptr);
+    }
+
+    void StopPipeThread() {
+        if (m_hStopEvent) SetEvent(m_hStopEvent);
+        if (m_hThread) {
+            WaitForSingleObject(m_hThread, 2000);
+            CloseHandle(m_hThread);
+            m_hThread = nullptr;
+        }
+        if (m_hStopEvent) {
+            CloseHandle(m_hStopEvent);
+            m_hStopEvent = nullptr;
+        }
+    }
+
+    static DWORD WINAPI PipeThreadProc(LPVOID param) {
+        static_cast<DeskProvider*>(param)->RunPipeLoop();
+        return 0;
+    }
+
+    void RunPipeLoop() {
+        // ACL: SYSTEM + BUILTIN\Administrators full access only
+        PSECURITY_DESCRIPTOR pSD = nullptr;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:(A;;GA;;;SY)(A;;GA;;;BA)", SDDL_REVISION_1, &pSD, nullptr)) {
+            LogCp("ConvertStringSecurityDescriptor failed: err=%lu", GetLastError());
+            return;
+        }
+        SECURITY_ATTRIBUTES sa{ sizeof(SECURITY_ATTRIBUTES), pSD, FALSE };
+
+        while (WaitForSingleObject(m_hStopEvent, 0) != WAIT_OBJECT_0) {
+            HANDLE hPipe = CreateNamedPipeW(
+                kPipeName,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                2, 256, 256, 0, &sa);
+            if (hPipe == INVALID_HANDLE_VALUE) {
+                if (WaitForSingleObject(m_hStopEvent, 500) == WAIT_OBJECT_0) break;
+                continue;
+            }
+
+            OVERLAPPED ov{};
+            ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            BOOL connected = ConnectNamedPipe(hPipe, &ov);
+            if (!connected) {
+                DWORD err = GetLastError();
+                if (err == ERROR_IO_PENDING) {
+                    HANDLE waits[2] = { m_hStopEvent, ov.hEvent };
+                    DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+                    if (wr == WAIT_OBJECT_0) {
+                        CancelIoEx(hPipe, &ov);
+                        CloseHandle(ov.hEvent);
+                        CloseHandle(hPipe);
+                        break;
+                    }
+                    DWORD dummy = 0;
+                    connected = GetOverlappedResult(hPipe, &ov, &dummy, FALSE);
+                } else if (err == ERROR_PIPE_CONNECTED) {
+                    connected = TRUE;
+                }
+            }
+            CloseHandle(ov.hEvent);
+
+            if (connected) {
+                HandlePipeClient(hPipe);
+                FlushFileBuffers(hPipe);
+                DisconnectNamedPipe(hPipe);
+            }
+            CloseHandle(hPipe);
+        }
+
+        LocalFree(pSD);
+    }
+
+    void HandlePipeClient(HANDLE hPipe) {
+        char buf[256]{};
+        DWORD bytesRead = 0;
+        OVERLAPPED ov{};
+        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        BOOL ok = ReadFile(hPipe, buf, sizeof(buf) - 1, &bytesRead, &ov);
+        if (!ok && GetLastError() == ERROR_IO_PENDING) {
+            HANDLE waits[2] = { m_hStopEvent, ov.hEvent };
+            if (WaitForMultipleObjects(2, waits, FALSE, 2000) == WAIT_OBJECT_0 + 1) {
+                ok = GetOverlappedResult(hPipe, &ov, &bytesRead, FALSE);
+            } else {
+                CancelIoEx(hPipe, &ov);
+            }
+        }
+        CloseHandle(ov.hEvent);
+        if (!ok || bytesRead == 0) return;
+
+        std::string line(buf, bytesRead);
+        std::vector<uint8_t> secret;
+        std::string reply = "ERR_NO_SECRET\n";
+
+        if (LoadSecret32(secret)) {
+            std::string verb;
+            if (!VerifyPipeCommand(line, secret, verb)) {
+                LogCp("Pipe: ERR_BAD_TOKEN");
+                reply = "ERR_BAD_TOKEN\n";
+            } else if (verb == "WAKE") {
+                WakeAndDismissCurtainOnWinlogon();
+                reply = "OK_WOKEN\n";
+            } else if (verb == "SLEEP") {
+                SleepDisplaysOnWinlogon();
+                reply = "OK_SLEPT\n";
+            } else if (verb == "UNLOCK") {
+                DecryptedCred cred;
+                if (!LoadAndDecryptCred(secret, cred)) {
+                    LogCp("Pipe UNLOCK: ERR_NO_CRED");
+                    reply = "ERR_NO_CRED\n";
+                } else {
+                    // Wake display & lift Windows 11 Lock Screen curtain on Winlogon desktop first
+                    WakeAndDismissCurtainOnWinlogon();
+
+                    ICredentialProviderEvents* events = nullptr;
+                    UINT_PTR ctx = 0;
+                    std::wstring targetSid;
+                    {
+                        std::lock_guard<std::mutex> lk(m_mtx);
+                        targetSid = ResolveTargetSidLocked(cred);
+                        ReleasePendingCredLocked();
+                        m_pendingCred = new DeskCredential(cred, targetSid);
+                        events = m_pEvents;
+                        if (events) events->AddRef();
+                        ctx = m_upAdviseContext;
+                    }
+                    LogCp("Pipe UNLOCK: cred ready user=%s sid=%s",
+                        WideToUtf8(cred.username).c_str(), WideToUtf8(targetSid).c_str());
+                    cred.Clear();
+                    if (events) {
+                        HRESULT hr = events->CredentialsChanged(ctx);
+                        events->Release();
+                        LogCp("Pipe UNLOCK: CredentialsChanged hr=0x%08lX", hr);
+                        reply = "OK_TRIGGERED\n";
+                    } else {
+                        LogCp("Pipe UNLOCK: ERR_NO_EVENTS");
+                        reply = "ERR_NO_EVENTS\n";
+                    }
+                }
+            }
+            SecureZeroMemory(secret.data(), secret.size());
+        } else {
+            LogCp("Pipe: ERR_NO_SECRET");
+        }
+
+        OVERLAPPED wov{};
+        wov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        DWORD written = 0;
+        if (!WriteFile(hPipe, reply.data(), static_cast<DWORD>(reply.size()), &written, &wov)
+            && GetLastError() == ERROR_IO_PENDING) {
+            WaitForSingleObject(wov.hEvent, 1000);
+        }
+        CloseHandle(wov.hEvent);
+    }
+
+    std::atomic<long> m_ref;
+    CREDENTIAL_PROVIDER_USAGE_SCENARIO m_usage = CPUS_INVALID;
+    std::mutex m_mtx;
+    ICredentialProviderEvents* m_pEvents = nullptr;
+    UINT_PTR m_upAdviseContext = 0;
+    DeskCredential* m_pendingCred = nullptr;
+    std::vector<std::wstring> m_userSids;
+    HANDLE m_hThread = nullptr;
+    HANDLE m_hStopEvent = nullptr;
+};
+
+// ---------------------------------------------------------------------------
+// COM Class Factory & DLL Exports
+// ---------------------------------------------------------------------------
+
+class DeskClassFactory final : public IClassFactory {
+public:
+    DeskClassFactory() : m_ref(1) { DllAddRef(); }
+    ~DeskClassFactory() { DllRelease(); }
+
+    IFACEMETHODIMP_(ULONG) AddRef() override { return ++m_ref; }
+    IFACEMETHODIMP_(ULONG) Release() override {
+        long r = --m_ref;
+        if (r == 0) delete this;
+        return r;
+    }
+    IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IClassFactory)) {
+            *ppv = static_cast<IClassFactory*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    IFACEMETHODIMP CreateInstance(IUnknown* pUnkOuter, REFIID riid, void** ppv) override {
+        if (pUnkOuter) return CLASS_E_NOAGGREGATION;
+        auto* p = new (std::nothrow) DeskProvider();
+        if (!p) return E_OUTOFMEMORY;
+        HRESULT hr = p->QueryInterface(riid, ppv);
+        p->Release();
+        return hr;
+    }
+    IFACEMETHODIMP LockServer(BOOL fLock) override {
+        if (fLock) DllAddRef();
+        else DllRelease();
+        return S_OK;
+    }
+private:
+    std::atomic<long> m_ref;
+};
+
+STDAPI DllCanUnloadNow() {
+    return g_cDllRef.load(std::memory_order_acquire) == 0 ? S_OK : S_FALSE;
+}
+
+STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, void** ppv) {
+    if (rclsid != CLSID_DeskPresenceCP) return CLASS_E_CLASSNOTAVAILABLE;
+    auto* f = new (std::nothrow) DeskClassFactory();
+    if (!f) return E_OUTOFMEMORY;
+    HRESULT hr = f->QueryInterface(riid, ppv);
+    f->Release();
+    return hr;
+}
+
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID) {
+    if (ul_reason_for_call == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(hModule);
+    }
+    return TRUE;
+}

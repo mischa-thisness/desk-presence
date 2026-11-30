@@ -1,0 +1,43 @@
+# DeskPresence — Signed BLE Proximity, Bedtime Sleep & AI-Native MCP Suite (v1.2.0)
+
+> Zero-cloud, cryptographically authenticated 3-node BLE proximity lock, wake, auto-unlock, Bedtime Sleep Mode, and embedded MCP / REST / OpenAPI 3.1 / SSE AI-agent server across Android, macOS, and Windows 11.
+
+## Quick AI Agent Connection
+
+- **Streamable HTTP MCP (embedded in macOS `DeskPresence.app` & Windows `DeskPresenceService.exe`):** `http://127.0.0.1:18431/mcp`
+- **Stdio MCP (cross-platform Python 3.9+ stdlib, zero deps):** `python3 mcp/desk_presence_mcp.py`
+- **Standalone HTTP MCP (Python, zero deps):** `python3 mcp/desk_presence_mcp.py --http --port 18431`
+- **OpenAPI 3.1 Schema:** `http://127.0.0.1:18431/openapi.json`
+- **Live SSE State Stream:** `http://127.0.0.1:18431/api/v1/events`
+- **Agent Discovery Manifest:** `http://127.0.0.1:18431/.well-known/agent.json`
+
+## MCP Tools (10)
+- `presence_status` (read-only): Live proximity state, smoothed BLE RSSI, last verified beacon age, lock/sleep mode, peers, thresholds, and guardrails
+- `presence_events` (read-only): Recent proximity transitions, lock/unlock/wake/sleep events, and anomaly logs
+- `presence_sleep_mode`: `get` / `enable` / `disable` / `toggle` Bedtime Sleep Mode (mute all audio + keep displays dark while keeping BLE scanning awake)
+- `presence_pause`: `status` / `pause` (optional `duration_minutes`) / `resume` proximity automation
+- `presence_thresholds`: Inspect or tune RSSI hysteresis thresholds (`lock_rssi_dbm`, `unlock_rssi_dbm`, `desk_present_rssi_dbm`), hold/grace/absent timers, and dark-display policies
+- `presence_power_action`: Execute `lock`, `display_off`, `wake`, or `unlock` (`unlock` strictly gated by `agent_allow_unlock: true` [default `false`] + `confirm: true`)
+- `presence_peers`: `list` / `upsert` / `remove` configured workstation and mobile beacon peer nodes in `config.json`
+- `presence_verify_packet` (read-only): Cryptographically verify a 15-byte hex payload, 17-byte manufacturer data frame, or 22-char macOS `DP...` LocalName against HMAC-SHA256 & 30s replay window (never exposes secret key)
+- `presence_config`: `get` (all tokens/secrets redacted) or `set` non-secret daemon & guardrail settings
+- `presence_diagnostics` (read-only): Run BLE, Credential Provider / LaunchAgent, secret-presence, and config hygiene self-check
+
+## MCP Resources (4)
+- `presence://status`
+- `presence://events`
+- `presence://peers`
+- `presence://config` (secrets strictly redacted)
+
+## MCP Prompts (3)
+- `tune-rssi-thresholds`
+- `bedtime-lockdown`
+- `diagnose-proximity`
+
+## Key Documentation
+- [README.md](README.md): Overview, AI/MCP quickstart, platform builds, configuration, and security model
+- [mcp/README.md](mcp/README.md): MCP client configs, 10 tools, REST/SSE API, and safety guardrails
+- [skills/desk-presence/SKILL.md](skills/desk-presence/SKILL.md): Portable cross-agent skill instructions
+- [protocol/PROTOCOL.md](protocol/PROTOCOL.md): 15-byte HMAC-SHA256 BLE wire format, Windows pipe protocol, and test vectors
+- [config/config.example.json](config/config.example.json): Shared `~/.config/desk-presence/config.json` schema
+- [SECURITY.md](SECURITY.md): Cryptographic threat model, DPAPI/Keychain storage, and MCP guardrails

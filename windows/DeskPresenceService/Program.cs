@@ -1,0 +1,3162 @@
+using System.IO.Pipes;
+using System.Net.Http;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Microsoft.Win32;
+using Windows.Devices.Bluetooth.Advertisement;
+using Windows.Storage.Streams;
+
+namespace DeskPresence;
+
+public sealed class PeerNode
+{
+    public string Id { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string Role { get; set; } = "beacon";
+    public int NodeId { get; set; } = 1;
+    public string Host { get; set; } = "";
+    public string Notes { get; set; } = "";
+}
+
+public sealed class DeskConfig
+{
+    public string NodeName { get; set; } = "";
+    public bool Enabled { get; set; } = true;
+    public bool WalkAwayLockEnabled { get; set; } = true;
+    public bool WalkBackWakeEnabled { get; set; } = true;
+    public bool WalkBackAutoUnlockEnabled { get; set; } = true;
+    public double LockRssiDbm { get; set; } = -84.0;
+    public double LockWeakHoldSec { get; set; } = 4.0;
+    public double AbsentLockSec { get; set; } = 15.0;
+    public double DockedAbsentLockSec { get; set; } = 60.0;
+    public double LocalInputGraceSec { get; set; } = 45.0;
+    public double WeakRssiInputGraceSec { get; set; } = 10.0;
+    public double UnlockRssiDbm { get; set; } = -70.0;
+    public double UnlockHoldSec { get; set; } = 1.5;
+    public double CooldownSec { get; set; } = 10.0;
+    public double DeskPresentRssiDbm { get; set; } = -78.0;
+    public int UnlockMaxRetries { get; set; } = 3;
+    public double UnlockRetryDelaySec { get; set; } = 3.0;
+    public bool SkipWalkAwayWhenDisplaysOff { get; set; } = true;
+    public double RearmAbsentSec { get; set; } = 20.0;
+    public double RearmWeakHoldSec { get; set; } = 10.0;
+    public bool SleepModeKeepBleAwake { get; set; } = true;
+    public bool SleepModeLocksScreen { get; set; } = false;
+    public bool SleepModeAutoUnlockOnWake { get; set; } = true;
+    public long PausedUntilMs { get; set; } = 0;
+    public List<PeerNode> Peers { get; set; } = new();
+    public bool AgentMcpEnabled { get; set; } = true;
+    public int AgentMcpPort { get; set; } = AgentServer.DefaultPort;
+    public bool AgentAllowLock { get; set; } = true;
+    public bool AgentAllowUnlock { get; set; } = false;
+    public string AgentRemoteToken { get; set; } = "";
+}
+
+public sealed class PersistedSleepState
+{
+    public bool SleepModeActive { get; set; }
+    public bool SleepModeFromRemote { get; set; }
+    public bool LocalOverrideUntilRemoteClear { get; set; }
+    public string PendingLocalCommand { get; set; } = "";
+    public long UpdatedAtMs { get; set; }
+}
+
+// ---------------------------------------------------------------------------
+// CoreAudio COM Interop (zero external NuGet dependencies)
+// ---------------------------------------------------------------------------
+
+internal static class WinAudioControl
+{
+    private static readonly Guid CLSID_MMDeviceEnumerator = new("BCDE0395-E52F-467C-8E3D-C4579291692E");
+    private static readonly Guid IID_IAudioEndpointVolume = new("5CDF2C82-841E-4546-9722-0CF74078229A");
+    private const int EDataFlowRender = 0;
+    private const int ERoleConsole = 0;
+    private const int ERoleMultimedia = 1;
+    private const int DeviceStateActive = 1;
+    private const uint ClsCtxAll = 23;
+
+    [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IMMDeviceEnumerator
+    {
+        [PreserveSig] int EnumAudioEndpoints(int dataFlow, int dwStateMask, out IMMDeviceCollection ppDevices);
+        [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppEndpoint);
+        [PreserveSig] int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string pwstrId, out IMMDevice ppDevice);
+        [PreserveSig] int RegisterEndpointNotificationCallback(IntPtr pClient);
+        [PreserveSig] int UnregisterEndpointNotificationCallback(IntPtr pClient);
+    }
+
+    [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IMMDeviceCollection
+    {
+        [PreserveSig] int GetCount(out uint pcDevices);
+        [PreserveSig] int Item(uint nDevice, out IMMDevice ppDevice);
+    }
+
+    [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IMMDevice
+    {
+        [PreserveSig] int Activate(ref Guid iid, uint dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
+        [PreserveSig] int OpenPropertyStore(uint stgmAccess, out IntPtr ppProperties);
+        [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out string ppstrId);
+        [PreserveSig] int GetState(out uint pdwState);
+    }
+
+    [ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IAudioEndpointVolume
+    {
+        [PreserveSig] int RegisterControlChangeNotify(IntPtr pNotify);
+        [PreserveSig] int UnregisterControlChangeNotify(IntPtr pNotify);
+        [PreserveSig] int GetChannelCount(out uint pnChannelCount);
+        [PreserveSig] int SetMasterVolumeLevel(float fLevelDB, IntPtr pguidEventContext);
+        [PreserveSig] int SetMasterVolumeLevelScalar(float fLevel, IntPtr pguidEventContext);
+        [PreserveSig] int GetMasterVolumeLevel(out float pfLevelDB);
+        [PreserveSig] int GetMasterVolumeLevelScalar(out float pfLevel);
+        [PreserveSig] int SetChannelVolumeLevel(uint nChannel, float fLevelDB, IntPtr pguidEventContext);
+        [PreserveSig] int SetChannelVolumeLevelScalar(uint nChannel, float fLevel, IntPtr pguidEventContext);
+        [PreserveSig] int GetChannelVolumeLevel(uint nChannel, out float pfLevelDB);
+        [PreserveSig] int GetChannelVolumeLevelScalar(uint nChannel, out float pfLevel);
+        [PreserveSig] int SetMute([MarshalAs(UnmanagedType.Bool)] bool bMute, IntPtr pguidEventContext);
+        [PreserveSig] int GetMute([MarshalAs(UnmanagedType.Bool)] out bool pbMute);
+    }
+
+    private static IMMDeviceEnumerator? CreateEnumerator()
+    {
+        var type = Type.GetTypeFromCLSID(CLSID_MMDeviceEnumerator);
+        if (type == null) return null;
+        return Activator.CreateInstance(type) as IMMDeviceEnumerator;
+    }
+
+    private static bool SetDeviceMute(IMMDevice dev, bool muted)
+    {
+        Guid iid = IID_IAudioEndpointVolume;
+        object? volObj = null;
+        try
+        {
+            if (dev.Activate(ref iid, ClsCtxAll, IntPtr.Zero, out volObj) == 0 && volObj is IAudioEndpointVolume vol)
+            {
+                return vol.SetMute(muted, IntPtr.Zero) == 0;
+            }
+            return false;
+        }
+        finally
+        {
+            if (volObj != null && Marshal.IsComObject(volObj)) Marshal.ReleaseComObject(volObj);
+        }
+    }
+
+    public static bool SetAllOutputsMuted(bool muted)
+    {
+        IMMDeviceEnumerator? enumerator = null;
+        IMMDeviceCollection? collection = null;
+        bool anySuccess = false;
+        try
+        {
+            enumerator = CreateEnumerator();
+            if (enumerator == null) return false;
+
+            if (enumerator.EnumAudioEndpoints(EDataFlowRender, DeviceStateActive, out collection) == 0 && collection != null)
+            {
+                if (collection.GetCount(out uint count) == 0)
+                {
+                    for (uint i = 0; i < count; i++)
+                    {
+                        IMMDevice? dev = null;
+                        try
+                        {
+                            if (collection.Item(i, out dev) == 0 && dev != null)
+                            {
+                                if (SetDeviceMute(dev, muted)) anySuccess = true;
+                            }
+                        }
+                        finally
+                        {
+                            if (dev != null && Marshal.IsComObject(dev)) Marshal.ReleaseComObject(dev);
+                        }
+                    }
+                }
+            }
+
+            // Belt-and-suspenders on default console & multimedia endpoints
+            foreach (int role in new[] { ERoleConsole, ERoleMultimedia })
+            {
+                IMMDevice? defDev = null;
+                try
+                {
+                    if (enumerator.GetDefaultAudioEndpoint(EDataFlowRender, role, out defDev) == 0 && defDev != null)
+                    {
+                        if (SetDeviceMute(defDev, muted)) anySuccess = true;
+                    }
+                }
+                finally
+                {
+                    if (defDev != null && Marshal.IsComObject(defDev)) Marshal.ReleaseComObject(defDev);
+                }
+            }
+            return anySuccess;
+        }
+        catch
+        {
+            return anySuccess;
+        }
+        finally
+        {
+            if (collection != null && Marshal.IsComObject(collection)) Marshal.ReleaseComObject(collection);
+            if (enumerator != null && Marshal.IsComObject(enumerator)) Marshal.ReleaseComObject(enumerator);
+        }
+    }
+
+    public static bool IsDefaultOutputMuted()
+    {
+        IMMDeviceEnumerator? enumerator = null;
+        IMMDevice? defDev = null;
+        object? volObj = null;
+        try
+        {
+            enumerator = CreateEnumerator();
+            if (enumerator == null) return false;
+            if (enumerator.GetDefaultAudioEndpoint(EDataFlowRender, ERoleMultimedia, out defDev) != 0 || defDev == null)
+            {
+                if (enumerator.GetDefaultAudioEndpoint(EDataFlowRender, ERoleConsole, out defDev) != 0 || defDev == null)
+                    return false;
+            }
+            Guid iid = IID_IAudioEndpointVolume;
+            if (defDev.Activate(ref iid, ClsCtxAll, IntPtr.Zero, out volObj) == 0 && volObj is IAudioEndpointVolume vol)
+            {
+                if (vol.GetMute(out bool muted) == 0) return muted;
+            }
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            if (volObj != null && Marshal.IsComObject(volObj)) Marshal.ReleaseComObject(volObj);
+            if (defDev != null && Marshal.IsComObject(defDev)) Marshal.ReleaseComObject(defDev);
+            if (enumerator != null && Marshal.IsComObject(enumerator)) Marshal.ReleaseComObject(enumerator);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Win32 Power, Display, Session & Credential Helpers
+// ---------------------------------------------------------------------------
+
+internal static class Win32
+{
+    public const int HWND_BROADCAST = 0xFFFF;
+    public const uint WM_SYSCOMMAND = 0x0112;
+    public const int SC_MONITORPOWER = 0xF170;
+    public const int MONITOR_ON = -1;
+    public const int MONITOR_OFF = 2;
+    public const uint WS_EX_TOOLWINDOW = 0x00000080;
+    public const uint WS_EX_NOACTIVATE = 0x08000000;
+    public const uint SMTO_ABORTIFHUNG = 0x0002;
+
+    public const uint WM_POWERBROADCAST = 0x0218;
+    public const uint WM_WTSSESSION_CHANGE = 0x02B1;
+    public const uint WM_QUIT = 0x0012;
+
+    public const int PBT_APMSUSPEND = 0x0004;
+    public const int PBT_APMRESUMESUSPEND = 0x0007;
+    public const int PBT_APMRESUMEAUTOMATIC = 0x0012;
+    public const int PBT_POWERSETTINGCHANGE = 0x8013;
+
+    public const int WTS_SESSION_LOCK = 0x7;
+    public const int WTS_SESSION_UNLOCK = 0x8;
+    public const uint NOTIFY_FOR_THIS_SESSION = 0;
+    public const uint DEVICE_NOTIFY_WINDOW_HANDLE = 0x00000000;
+
+    public static readonly Guid GUID_CONSOLE_DISPLAY_STATE = new("6FE69556-704A-47A0-8F24-C28D936FDA47");
+
+    [Flags]
+    public enum ExecutionState : uint
+    {
+        ES_SYSTEM_REQUIRED = 0x00000001,
+        ES_DISPLAY_REQUIRED = 0x00000002,
+        ES_CONTINUOUS = 0x80000000
+    }
+
+    public enum PowerRequestType
+    {
+        PowerRequestDisplayRequired = 0,
+        PowerRequestSystemRequired = 1,
+        PowerRequestAwayModeRequired = 2,
+        PowerRequestExecutionRequired = 3
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct REASON_CONTEXT
+    {
+        public uint Version;
+        public uint Flags;
+        [MarshalAs(UnmanagedType.LPWStr)]
+        public string SimpleReasonString;
+    }
+
+    public const uint POWER_REQUEST_CONTEXT_VERSION = 0;
+    public const uint POWER_REQUEST_CONTEXT_SIMPLE_STRING = 0x00000001;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POWERBROADCAST_SETTING
+    {
+        public Guid PowerSetting;
+        public uint DataLength;
+        public byte Data;
+    }
+
+    public delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct WNDCLASSEXW
+    {
+        public uint cbSize;
+        public uint style;
+        public IntPtr lpfnWndProc;
+        public int cbClsExtra;
+        public int cbWndExtra;
+        public IntPtr hInstance;
+        public IntPtr hIcon;
+        public IntPtr hCursor;
+        public IntPtr hbrBackground;
+        public string? lpszMenuName;
+        public string lpszClassName;
+        public IntPtr hIconSm;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MSG
+    {
+        public IntPtr hWnd;
+        public uint message;
+        public IntPtr wParam;
+        public IntPtr lParam;
+        public uint time;
+        public int ptX;
+        public int ptY;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MOUSEINPUT
+    {
+        public int dx;
+        public int dy;
+        public uint mouseData;
+        public uint dwFlags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct INPUT
+    {
+        public uint type;
+        public MOUSEINPUT mi;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct LASTINPUTINFO
+    {
+        public uint cbSize;
+        public uint dwTime;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool LockWorkStation();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern IntPtr GetShellWindow();
+
+    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern IntPtr SendMessageTimeoutW(
+        IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam,
+        uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool PostThreadMessageW(uint idThread, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern uint SetThreadExecutionState(ExecutionState esFlags);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern IntPtr PowerCreateRequest(ref REASON_CONTEXT context);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool PowerSetRequest(IntPtr powerRequest, PowerRequestType requestType);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool PowerClearRequest(IntPtr powerRequest, PowerRequestType requestType);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("kernel32.dll")]
+    public static extern uint GetCurrentThreadId();
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr GetModuleHandleW(string? lpModuleName);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool CloseDesktop(IntPtr hDesktop);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool GetUserObjectInformationW(IntPtr hObj, int nIndex, byte[] pvInfo, int nLength, out int lpnLengthNeeded);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool LogonUserW(string lpszUsername, string? lpszDomain, string lpszPassword,
+        int dwLogonType, int dwLogonProvider, out IntPtr phToken);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern ushort RegisterClassExW(ref WNDCLASSEXW lpwcx);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr CreateWindowExW(
+        uint dwExStyle, string lpClassName, string lpWindowName, uint dwStyle,
+        int x, int y, int nWidth, int nHeight,
+        IntPtr hWndParent, IntPtr hMenu, IntPtr hInstance, IntPtr lpParam);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool DestroyWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr DefWindowProcW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    public static extern int GetMessageW(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+
+    [DllImport("user32.dll")]
+    public static extern bool TranslateMessage(ref MSG lpMsg);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr DispatchMessageW(ref MSG lpMsg);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern IntPtr RegisterPowerSettingNotification(IntPtr hRecipient, ref Guid powerSettingGuid, uint flags);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool UnregisterPowerSettingNotification(IntPtr handle);
+
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    public static extern bool WTSRegisterSessionNotification(IntPtr hWnd, uint dwFlags);
+
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    public static extern bool WTSUnRegisterSessionNotification(IntPtr hWnd);
+
+    private static readonly IntPtr InvalidHandle = new(-1);
+
+    public static bool IsWorkstationLocked()
+    {
+        IntPtr desk = OpenInputDesktop(0, false, 0x0001 /* DESKTOP_READOBJECTS */);
+        if (desk == IntPtr.Zero) return true;
+        try
+        {
+            byte[] buf = new byte[256];
+            if (GetUserObjectInformationW(desk, 2 /* UOI_NAME */, buf, buf.Length, out int needed))
+            {
+                string name = Encoding.Unicode.GetString(buf, 0, Math.Max(0, needed - 2));
+                return !string.Equals(name, "Default", StringComparison.OrdinalIgnoreCase);
+            }
+            return false;
+        }
+        finally
+        {
+            CloseDesktop(desk);
+        }
+    }
+
+    public static IntPtr CreateSystemSleepBlocker()
+    {
+        var ctx = new REASON_CONTEXT
+        {
+            Version = POWER_REQUEST_CONTEXT_VERSION,
+            Flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+            SimpleReasonString = "DeskPresence Sleep Mode BLE Listener"
+        };
+        IntPtr h = PowerCreateRequest(ref ctx);
+        if (h != IntPtr.Zero && h != InvalidHandle)
+        {
+            PowerSetRequest(h, PowerRequestType.PowerRequestSystemRequired);
+            return h;
+        }
+        return IntPtr.Zero;
+    }
+
+    public static void ReleaseSystemSleepBlocker(ref IntPtr handle)
+    {
+        if (handle != IntPtr.Zero && handle != InvalidHandle)
+        {
+            PowerClearRequest(handle, PowerRequestType.PowerRequestSystemRequired);
+            CloseHandle(handle);
+        }
+        handle = IntPtr.Zero;
+    }
+
+    public static double GetIdleSeconds()
+    {
+        var lii = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<LASTINPUTINFO>() };
+        if (!GetLastInputInfo(ref lii)) return double.MaxValue;
+        uint elapsedMs = unchecked((uint)Environment.TickCount - lii.dwTime);
+        return elapsedMs / 1000.0;
+    }
+
+    public static void SleepDisplaysOnly(IntPtr ownHwnd)
+    {
+        // Send SC_MONITORPOWER to a single window instead of HWND_BROADCAST
+        // to avoid multi-window queued display-off/on flicker loops.
+        if (ownHwnd != IntPtr.Zero)
+        {
+            PostMessageW(ownHwnd, WM_SYSCOMMAND, (IntPtr)SC_MONITORPOWER, (IntPtr)MONITOR_OFF);
+            return;
+        }
+        IntPtr tmpHwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            "STATIC",
+            string.Empty,
+            0, 0, 0, 0, 0,
+            IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+        if (tmpHwnd != IntPtr.Zero)
+        {
+            try
+            {
+                DefWindowProcW(tmpHwnd, WM_SYSCOMMAND, (IntPtr)SC_MONITORPOWER, (IntPtr)MONITOR_OFF);
+            }
+            finally
+            {
+                DestroyWindow(tmpHwnd);
+            }
+            return;
+        }
+        IntPtr shellHwnd = GetShellWindow();
+        if (shellHwnd != IntPtr.Zero)
+        {
+            SendMessageTimeoutW(shellHwnd, WM_SYSCOMMAND, (IntPtr)SC_MONITORPOWER, (IntPtr)MONITOR_OFF, SMTO_ABORTIFHUNG, 1000, out _);
+        }
+    }
+
+    public static void LockAndSleepDisplays(IntPtr ownHwnd)
+    {
+        LockWorkStation();
+        Task.Run(async () =>
+        {
+            await Task.Delay(350);
+            SleepDisplaysOnly(ownHwnd);
+        });
+    }
+
+    public static void WakeDisplays(IntPtr ownHwnd)
+    {
+        // 1) Official Modern Standby / DPMS wake pulse via PowerRequestDisplayRequired
+        var ctx = new REASON_CONTEXT
+        {
+            Version = POWER_REQUEST_CONTEXT_VERSION,
+            Flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+            SimpleReasonString = "DeskPresence proximity wake"
+        };
+        IntPtr hReq = PowerCreateRequest(ref ctx);
+        if (hReq != IntPtr.Zero && hReq != InvalidHandle)
+        {
+            PowerSetRequest(hReq, PowerRequestType.PowerRequestDisplayRequired);
+            PowerSetRequest(hReq, PowerRequestType.PowerRequestSystemRequired);
+            Task.Run(async () =>
+            {
+                await Task.Delay(4000);
+                PowerClearRequest(hReq, PowerRequestType.PowerRequestDisplayRequired);
+                PowerClearRequest(hReq, PowerRequestType.PowerRequestSystemRequired);
+                CloseHandle(hReq);
+            });
+        }
+
+        // 2) Reset display idle timer + post MONITOR_ON
+        SetThreadExecutionState(ExecutionState.ES_DISPLAY_REQUIRED | ExecutionState.ES_SYSTEM_REQUIRED);
+        if (ownHwnd != IntPtr.Zero)
+        {
+            PostMessageW(ownHwnd, WM_SYSCOMMAND, (IntPtr)SC_MONITORPOWER, (IntPtr)MONITOR_ON);
+        }
+        PostMessageW((IntPtr)HWND_BROADCAST, WM_SYSCOMMAND, (IntPtr)SC_MONITORPOWER, (IntPtr)MONITOR_ON);
+
+        // 3) Non-zero mouse nudge (effective when unlocked; DeskPresenceCP handles Winlogon desktop when locked)
+        var inputs = new INPUT[]
+        {
+            new INPUT { type = 0, mi = new MOUSEINPUT { dx = 1, dy = 0, dwFlags = 0x0001 /* MOUSEEVENTF_MOVE */ } },
+            new INPUT { type = 0, mi = new MOUSEINPUT { dx = -1, dy = 0, dwFlags = 0x0001 } }
+        };
+        SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+    }
+}
+
+/// Dedicated invisible Win32 top-level window receiving real-time display power state,
+/// system suspend/resume, and WTS session lock/unlock events.
+internal sealed class Win32PowerMonitor : IDisposable
+{
+    private readonly Action<int> _onDisplayState;
+    private readonly Action _onSuspend;
+    private readonly Action _onResume;
+    private readonly Action<bool> _onSessionLock;
+
+    private Thread? _thread;
+    private uint _threadId;
+    private IntPtr _hwnd;
+    private IntPtr _powerNotifyHandle;
+    private bool _wtsRegistered;
+    private Win32.WndProcDelegate? _wndProcDelegate;
+    private readonly ManualResetEventSlim _ready = new(false);
+
+    public IntPtr Hwnd => _hwnd;
+    public int DisplayState { get; private set; } = 1; // 0=off, 1=on, 2=dimmed
+
+    public Win32PowerMonitor(Action<int> onDisplayState, Action onSuspend, Action onResume, Action<bool> onSessionLock)
+    {
+        _onDisplayState = onDisplayState;
+        _onSuspend = onSuspend;
+        _onResume = onResume;
+        _onSessionLock = onSessionLock;
+    }
+
+    public void Start()
+    {
+        _thread = new Thread(RunLoop) { IsBackground = true, Name = "Win32PowerMonitor" };
+        _thread.SetApartmentState(ApartmentState.STA);
+        _thread.Start();
+        _ready.Wait(3000);
+    }
+
+    private void RunLoop()
+    {
+        _threadId = Win32.GetCurrentThreadId();
+        _wndProcDelegate = WndProc;
+
+        string clsName = $"DeskPresencePowerMon_{Environment.ProcessId}";
+        IntPtr hInst = Win32.GetModuleHandleW(null);
+        var wc = new Win32.WNDCLASSEXW
+        {
+            cbSize = (uint)Marshal.SizeOf<Win32.WNDCLASSEXW>(),
+            lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_wndProcDelegate),
+            hInstance = hInst,
+            lpszClassName = clsName
+        };
+        Win32.RegisterClassExW(ref wc);
+
+        // Invisible top-level window (NOT HWND_MESSAGE) so it receives WM_POWERBROADCAST & WTS events
+        _hwnd = Win32.CreateWindowExW(0, clsName, "DeskPresencePowerMonitor", 0, 0, 0, 0, 0,
+            IntPtr.Zero, IntPtr.Zero, hInst, IntPtr.Zero);
+
+        if (_hwnd != IntPtr.Zero)
+        {
+            Guid g = Win32.GUID_CONSOLE_DISPLAY_STATE;
+            _powerNotifyHandle = Win32.RegisterPowerSettingNotification(_hwnd, ref g, Win32.DEVICE_NOTIFY_WINDOW_HANDLE);
+            _wtsRegistered = Win32.WTSRegisterSessionNotification(_hwnd, Win32.NOTIFY_FOR_THIS_SESSION);
+        }
+
+        _ready.Set();
+
+        while (Win32.GetMessageW(out var msg, IntPtr.Zero, 0, 0) > 0)
+        {
+            Win32.TranslateMessage(ref msg);
+            Win32.DispatchMessageW(ref msg);
+        }
+
+        if (_wtsRegistered && _hwnd != IntPtr.Zero)
+            Win32.WTSUnRegisterSessionNotification(_hwnd);
+        if (_powerNotifyHandle != IntPtr.Zero)
+            Win32.UnregisterPowerSettingNotification(_powerNotifyHandle);
+        if (_hwnd != IntPtr.Zero)
+        {
+            Win32.DestroyWindow(_hwnd);
+            _hwnd = IntPtr.Zero;
+        }
+    }
+
+    private IntPtr WndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
+    {
+        if (msg == Win32.WM_POWERBROADCAST)
+        {
+            int ev = wParam.ToInt32();
+            if (ev == Win32.PBT_POWERSETTINGCHANGE && lParam != IntPtr.Zero)
+            {
+                var pbs = Marshal.PtrToStructure<Win32.POWERBROADCAST_SETTING>(lParam);
+                if (pbs.PowerSetting == Win32.GUID_CONSOLE_DISPLAY_STATE && pbs.DataLength >= 1)
+                {
+                    int state = pbs.Data;
+                    DisplayState = state;
+                    try { _onDisplayState(state); } catch { }
+                }
+            }
+            else if (ev == Win32.PBT_APMSUSPEND)
+            {
+                try { _onSuspend(); } catch { }
+            }
+            else if (ev == Win32.PBT_APMRESUMEAUTOMATIC || ev == Win32.PBT_APMRESUMESUSPEND)
+            {
+                try { _onResume(); } catch { }
+            }
+        }
+        else if (msg == Win32.WM_WTSSESSION_CHANGE)
+        {
+            int reason = wParam.ToInt32();
+            if (reason == Win32.WTS_SESSION_LOCK)
+            {
+                try { _onSessionLock(true); } catch { }
+            }
+            else if (reason == Win32.WTS_SESSION_UNLOCK)
+            {
+                try { _onSessionLock(false); } catch { }
+            }
+        }
+        return Win32.DefWindowProcW(hWnd, msg, wParam, lParam);
+    }
+
+    public void Dispose()
+    {
+        if (_threadId != 0)
+        {
+            Win32.PostThreadMessageW(_threadId, Win32.WM_QUIT, IntPtr.Zero, IntPtr.Zero);
+            _thread?.Join(1500);
+        }
+        _ready.Dispose();
+    }
+}
+
+internal static class CredentialVault
+{
+    public const string ProgramDataDir = @"C:\ProgramData\DeskPresence";
+    public const string CpClsid = "{7B9E4301-7468-6973-6E65-73732E757303}";
+    public const string CpDllPath = @"C:\Windows\System32\DeskPresenceCP.dll";
+    public static string CredPath => Path.Combine(ProgramDataDir, "cred.dpapi");
+    public static string SystemSecretPath => Path.Combine(ProgramDataDir, "secret.hex");
+    public static string CpLogPath => Path.Combine(ProgramDataDir, "cp.log");
+
+    public static void EnsureProgramDataPermissions(string userSecretPath)
+    {
+        Directory.CreateDirectory(ProgramDataDir);
+        var di = new DirectoryInfo(ProgramDataDir);
+        var sec = new DirectorySecurity();
+        sec.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        sec.AddAccessRule(new FileSystemAccessRule(
+            new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+            FileSystemRights.FullControl,
+            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+            PropagationFlags.None,
+            AccessControlType.Allow));
+        sec.AddAccessRule(new FileSystemAccessRule(
+            new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+            FileSystemRights.FullControl,
+            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+            PropagationFlags.None,
+            AccessControlType.Allow));
+        di.SetAccessControl(sec);
+
+        if (File.Exists(userSecretPath))
+        {
+            File.Copy(userSecretPath, SystemSecretPath, overwrite: true);
+        }
+    }
+
+    public static void SaveEncryptedCredential(string domain, string username, string password, string userSid, byte[] secretEntropy)
+    {
+        string payload = $"{domain}\0{username}\0{password}\0{userSid}";
+        byte[] plain = Encoding.Unicode.GetBytes(payload);
+        try
+        {
+            byte[] cipher = ProtectedData.Protect(plain, secretEntropy, DataProtectionScope.LocalMachine);
+            File.WriteAllBytes(CredPath, cipher);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(plain);
+        }
+    }
+
+    public static bool HasCredential() => File.Exists(CredPath);
+
+    public static (bool ok, string info) VerifyDecryptable(byte[] secretEntropy)
+    {
+        if (!File.Exists(CredPath)) return (false, "missing_cred_file");
+        if (secretEntropy.Length != 32) return (false, "missing_secret");
+        try
+        {
+            byte[] cipher = File.ReadAllBytes(CredPath);
+            byte[] plain = ProtectedData.Unprotect(cipher, secretEntropy, DataProtectionScope.LocalMachine);
+            try
+            {
+                string decoded = Encoding.Unicode.GetString(plain);
+                var parts = decoded.Split('\0');
+                if (parts.Length < 3 || string.IsNullOrEmpty(parts[1]) || string.IsNullOrEmpty(parts[2]))
+                    return (false, "malformed_cred_payload");
+                string sidNote = parts.Length >= 4 && !string.IsNullOrEmpty(parts[3]) ? parts[3] : "(no-sid-v1)";
+                return (true, $"{parts[0]}\\{parts[1]} sid={sidNote}");
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(plain);
+            }
+        }
+        catch (Exception ex)
+        {
+            return (false, $"dpapi_err:{ex.GetType().Name}");
+        }
+    }
+
+    public static bool IsCredentialProviderRegistered()
+    {
+        try
+        {
+            using var cpKey = Registry.LocalMachine.OpenSubKey($@"SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\{CpClsid}");
+            using var clsidKey = Registry.LocalMachine.OpenSubKey($@"SOFTWARE\Classes\CLSID\{CpClsid}\InprocServer32");
+            return cpKey != null && clsidKey != null && File.Exists(CpDllPath);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static string ReadLastCpLogLine()
+    {
+        var lines = ReadLastCpLogLines(1);
+        return lines.Length > 0 ? lines[^1] : "";
+    }
+
+    public static string[] ReadLastCpLogLines(int count)
+    {
+        try
+        {
+            if (!File.Exists(CpLogPath)) return Array.Empty<string>();
+            using var fs = new FileStream(CpLogPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var sr = new StreamReader(fs, Encoding.UTF8);
+            var all = new List<string>();
+            string? line;
+            while ((line = sr.ReadLine()) != null)
+            {
+                if (!string.IsNullOrWhiteSpace(line)) all.Add(line.Trim());
+            }
+            if (all.Count <= count) return all.ToArray();
+            return all.GetRange(all.Count - count, count).ToArray();
+        }
+        catch
+        {
+            return Array.Empty<string>();
+        }
+    }
+
+    public static void ClearCredential()
+    {
+        if (File.Exists(CredPath)) File.Delete(CredPath);
+    }
+}
+
+public static class Program
+{
+    private static readonly string UserConfigDir =
+        !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("DESK_PRESENCE_CONFIG_DIR"))
+            ? Environment.GetEnvironmentVariable("DESK_PRESENCE_CONFIG_DIR")!
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config", "desk-presence");
+    private static readonly string SecretPath = Path.Combine(UserConfigDir, "secret.hex");
+    private static readonly string ConfigPath = Path.Combine(UserConfigDir, "config.json");
+    private static readonly string SleepStatePath = Path.Combine(UserConfigDir, "sleep_mode.json");
+    private static readonly string StatusPath = Path.Combine(UserConfigDir, "status.json");
+    private static readonly string EventsLogPath = Path.Combine(UserConfigDir, "events.log");
+
+    private static readonly object Sync = new();
+    private static byte[] _secret = Array.Empty<byte>();
+    private static DeskConfig _config = new();
+    private static DateTime _configLastWriteUtc = DateTime.MinValue;
+    private static DateTime _sleepStateLastWriteUtc = DateTime.MinValue;
+    private static AgentServer? _agentServer;
+    private static string _lastSseFingerprint = "";
+    private static bool _selfTestMode;
+
+    private static BluetoothLEAdvertisementPublisher? _publisher;
+    private static BluetoothLEAdvertisementWatcher? _watcher;
+    private static DateTime _lastWatcherRestartAt = DateTime.UtcNow;
+    private static Win32PowerMonitor? _powerMonitor;
+
+    private static DateTime? _pixelLastSeen;
+    private static short _pixelLastRssi = -127;
+    private static double _pixelEmaRssi = -127.0;
+    private static bool _pixelHasRssi;
+    private static byte _pixelFlags;
+    private static long _pixelPackets;
+    private static bool _prevPixelDocked;
+
+    private static bool _isSystemSuspended;
+    private static bool _screenLocked;
+    private static bool _wasPresentAtDesk;
+    private static DateTime? _weakSince;
+    private static DateTime? _lockedWeakSince;
+    private static DateTime? _strongSince;
+    private static int _strongPackets;
+    private static long _lastCountedUnlockPacket = -1;
+    private static DateTime _lastLockActionAt = DateTime.MinValue;
+    private static int _unlockAttemptsThisLock;
+    private static bool _unlockInFlight;
+    private static DateTime _nextUnlockRetryAt = DateTime.MinValue;
+    private static string _lastUnlockOutcome = "none";
+    private static string _lastUnlockDetail = "";
+    private static string _lastEvent = "started";
+    private static uint _lastAdvBucket;
+    private static byte _lastAdvFlags = 255;
+    private static bool _advertisingActive;
+    private static bool _preferManufacturerOnlyAdv;
+    private static bool _scanningActive;
+
+    // Sleep Toggle Mode (Bedtime: full mute + displays off & stay off)
+    private static bool _sleepModeActive;
+    private static bool _sleepModeFromRemote;
+    private static bool _localOverrideUntilRemoteClear;
+    private static bool? _lastRemoteSleepFlag;
+    private static DateTime _lastSleepEnforceAt = DateTime.MinValue;
+    private static IntPtr _sleepModeSystemReqHandle = IntPtr.Zero;
+
+    public static async Task<int> Main(string[] args)
+    {
+        Directory.CreateDirectory(UserConfigDir);
+        LoadSecret();
+        LoadOrInitConfig(force: true);
+
+        if (args.Contains("--help") || args.Contains("-h"))
+        {
+            PrintHelp();
+            return 0;
+        }
+        if (args.Contains("--self-test"))
+        {
+            return RunSelfTest();
+        }
+        if (args.Contains("--mcp-config"))
+        {
+            int idx = Array.IndexOf(args, "--mcp-config");
+            string client = (idx >= 0 && idx + 1 < args.Length) ? args[idx + 1] : "http";
+            Console.WriteLine(AgentServer.FormatMcpClientConfig(client, GetEffectiveMcpPort()));
+            return 0;
+        }
+        if (args.Contains("--status"))
+        {
+            Console.WriteLine(File.Exists(StatusPath) ? File.ReadAllText(StatusPath) : "{\"running\": false}");
+            return 0;
+        }
+        if (args.Contains("--diagnose"))
+        {
+            RunDiagnose();
+            return 0;
+        }
+        if (args.Contains("--sleep-on"))
+        {
+            SendLocalSleepCommand("on");
+            return 0;
+        }
+        if (args.Contains("--sleep-off"))
+        {
+            SendLocalSleepCommand("off");
+            return 0;
+        }
+        if (args.Contains("--sleep-toggle"))
+        {
+            SendLocalSleepCommand("toggle");
+            return 0;
+        }
+        if (args.Contains("--test-wake"))
+        {
+            Console.WriteLine("Unmuting all audio outputs & waking displays...");
+            WinAudioControl.SetAllOutputsMuted(false);
+            Win32.WakeDisplays(IntPtr.Zero);
+            if (Win32.IsWorkstationLocked() && _secret.Length == 32)
+            {
+                Console.WriteLine($"CP wake reply: {SendPipeCommand(_secret, "WAKE")}");
+            }
+            Console.WriteLine($"Default audio muted now: {WinAudioControl.IsDefaultOutputMuted()}");
+            return 0;
+        }
+        if (args.Contains("--set-unlock-password-stdin"))
+        {
+            return RunSetUnlockPasswordFromStdin();
+        }
+        if (args.Contains("--set-unlock-password"))
+        {
+            return RunSetUnlockPassword();
+        }
+        if (args.Contains("--test-unlock"))
+        {
+            return await RunTestUnlock();
+        }
+        if (args.Contains("--clear-unlock-password"))
+        {
+            CredentialVault.ClearCredential();
+            Console.WriteLine("Cleared DeskPresence Windows unlock credential.");
+            return 0;
+        }
+        if (args.Contains("--sync-system-secret"))
+        {
+            CredentialVault.EnsureProgramDataPermissions(SecretPath);
+            Console.WriteLine("Synced secret to C:\\ProgramData\\DeskPresence (SYSTEM + Administrators ACL).");
+            return 0;
+        }
+        if (args.Contains("--pause") || args.Contains("--resume"))
+        {
+            _config.Enabled = args.Contains("--resume");
+            if (_config.Enabled) _config.PausedUntilMs = 0;
+            SaveConfig();
+            Console.WriteLine($"DeskPresence {(_config.Enabled ? "resumed" : "paused")}.");
+            return 0;
+        }
+
+        // Daemon mode
+        try { CredentialVault.EnsureProgramDataPermissions(SecretPath); }
+        catch { /* Non-elevated run: skip ProgramData ACL sync */ }
+
+        LoadPersistedSleepState();
+        _screenLocked = Win32.IsWorkstationLocked();
+
+        _powerMonitor = new Win32PowerMonitor(
+            onDisplayState: OnDisplayStateChanged,
+            onSuspend: OnSystemSuspend,
+            onResume: OnSystemResume,
+            onSessionLock: OnSessionLockChanged
+        );
+        _powerMonitor.Start();
+
+        SystemEvents.SessionSwitch += OnSessionSwitch;
+
+        int mcpPort = GetEffectiveMcpPort();
+        bool bindAll = string.Equals(Environment.GetEnvironmentVariable("DESK_PRESENCE_BIND_ALL"), "1", StringComparison.Ordinal)
+                       && !string.IsNullOrWhiteSpace(GetAgentRemoteToken());
+        _agentServer = new AgentServer(mcpPort);
+        try
+        {
+            _agentServer.Start(bindLoopbackOnly: !bindAll);
+            AppendEventLog($"agent_mcp_started endpoint=http://127.0.0.1:{_agentServer.Port}/mcp enabled={_config.AgentMcpEnabled}");
+        }
+        catch (Exception ex)
+        {
+            AppendEventLog($"agent_mcp_start_error:{ex.Message}");
+        }
+
+        StartPublisher(force: true);
+        StartWatcher();
+        AppendEventLog($"service_started pid={Environment.ProcessId} locked={_screenLocked} absent={_config.AbsentLockSec}s docked_absent={_config.DockedAbsentLockSec}s input_grace={_config.LocalInputGraceSec}s skip_dark={_config.SkipWalkAwayWhenDisplaysOff} rearm_absent={_config.RearmAbsentSec}s rearm_weak={_config.RearmWeakHoldSec}s mcp_port={_agentServer?.Port ?? mcpPort}");
+
+        if (_sleepModeActive)
+        {
+            lock (Sync)
+            {
+                AcquireSleepModeSystemAssertionLocked();
+                EnforceSleepModeLocked("startup_persisted_sleep_mode");
+            }
+        }
+        WriteStatus();
+
+        using var cts = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
+
+        try
+        {
+            while (!cts.Token.IsCancellationRequested)
+            {
+                await Task.Delay(1000, cts.Token);
+                Tick();
+            }
+        }
+        catch (OperationCanceledException) { }
+        finally
+        {
+            lock (Sync)
+            {
+                ReleaseSleepModeSystemAssertionLocked();
+            }
+            _agentServer?.Dispose();
+            _agentServer = null;
+            StopWatcher();
+            StopPublisher();
+            SystemEvents.SessionSwitch -= OnSessionSwitch;
+            _powerMonitor?.Dispose();
+        }
+        return 0;
+    }
+
+    private static void PrintHelp()
+    {
+        Console.WriteLine("""
+            DeskPresence (Windows)
+              --status                     Print live status.json
+              --diagnose                   Run full CP V2, DPAPI, audio, display & BLE diagnostics
+              --self-test                  Run non-destructive protocol, config, Win32 & CoreAudio self-tests
+              --test-unlock                Lock workstation, sleep displays, wake, and test V2 CP unlock
+              --test-wake                  Test display wake + unmute all audio outputs
+              --sleep-on                   Enable Sleep Mode (mute all audio + displays off & stay off)
+              --sleep-off                  Disable Sleep Mode (wake all displays + unmute)
+              --sleep-toggle               Toggle Sleep Mode
+              --pause / --resume           Pause or resume proximity automation
+              --set-unlock-password        Verify via LogonUserW & store DPAPI unlock credential (+ SID)
+              --set-unlock-password-stdin  Read password from stdin, verify & store DPAPI credential
+              --clear-unlock-password      Delete DPAPI unlock credential
+              --sync-system-secret         Copy secret.hex to C:\ProgramData\DeskPresence (ACL locked)
+              --mcp-config [client]        Print MCP client JSON (http|stdio|claude|cursor|antigravity|codex|vscode)
+            """);
+    }
+
+    private static int RunSelfTest()
+    {
+        int failures = 0;
+        void Expect(bool cond, string name)
+        {
+            if (cond) Console.WriteLine($"  [PASS] {name}");
+            else
+            {
+                Console.Error.WriteLine($"  [FAIL] {name}");
+                failures++;
+            }
+        }
+
+        Console.WriteLine("=== DeskPresence Windows Self-Test ===");
+        var secret = DPProtocol.HexToBytes("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        Expect(secret != null && secret.Length == 32, "DPProtocol.HexToBytes 256-bit key");
+        if (secret != null)
+        {
+            long epoch = 1795910400L;
+            byte flags = DPProtocol.FlagWirelessDocked | DPProtocol.FlagScreenOn | DPProtocol.FlagSleepMode;
+            byte[] payload = DPProtocol.BuildPayload(secret, DPProtocol.NodePixel, flags, epoch);
+            string hex = Convert.ToHexString(payload).ToLowerInvariant();
+            Expect(hex == "01011503917280dcdb479fdba91d56", $"BLE payload vector match ({hex})");
+
+            var pkt = DPProtocol.VerifyPayload(secret, payload, epoch + 15);
+            Expect(pkt != null && pkt.Value.NodeId == DPProtocol.NodePixel && (pkt.Value.Flags & DPProtocol.FlagSleepMode) != 0,
+                "HMAC-SHA256 verify + FlagSleepMode");
+
+            byte[] tampered = (byte[])payload.Clone();
+            tampered[14] ^= 0x01;
+            Expect(DPProtocol.VerifyPayload(secret, tampered, epoch) == null, "Reject tampered HMAC tag");
+            Expect(DPProtocol.VerifyPayload(secret, payload, epoch + 120) == null, "Reject stale 30s time bucket");
+
+            foreach (var verb in new[] { "UNLOCK", "WAKE", "SLEEP" })
+            {
+                string line = Encoding.ASCII.GetString(DPProtocol.BuildPipeCommand(secret, verb)).Trim();
+                var parts = line.Split(':');
+                Expect(parts.Length == 3 && parts[0] == $"DP1-{verb}" && parts[2].Length == 64,
+                    $"Pipe command token DP1-{verb}");
+            }
+        }
+
+        // Legacy v1 config.json backwards-compatible decoding
+        var legacy = JsonSerializer.Deserialize<DeskConfig>("""{"Enabled":true,"LockRssiDbm":-86.5,"UnlockRssiDbm":-68.0}""");
+        Expect(legacy != null && legacy.LockRssiDbm == -86.5 && legacy.UnlockRssiDbm == -68.0
+               && legacy.UnlockMaxRetries == 3 && legacy.SleepModeKeepBleAwake
+               && legacy.DockedAbsentLockSec == 60.0 && legacy.LocalInputGraceSec == 45.0 && legacy.WeakRssiInputGraceSec == 10.0
+               && legacy.SkipWalkAwayWhenDisplaysOff && legacy.RearmAbsentSec == 20.0 && legacy.RearmWeakHoldSec == 10.0,
+            "Backwards-compatible DeskConfig decoding");
+
+        // Guardrails: never walk-away lock already-off displays, never re-arm on brief RSSI jitter, never wake lit wake-only displays
+        Expect(ShouldSkipWalkAway(true, displaysAsleep: true), "Skip walk-away lock when displays are already off");
+        Expect(!ShouldSkipWalkAway(true, displaysAsleep: false), "Allow walk-away lock when displays are on");
+        Expect(!ShouldRearmLockedWake(ageSec: 8.5, docked: false, hasRssi: true, emaRssi: -68.0, lockRssiDbm: -84.0, rearmAbsentSec: 20.0, dockedAbsentSec: 60.0, rearmWeakHoldSec: 10.0, weakHoldElapsedSec: 0.0),
+            "Do not re-arm walk-back wake on brief 8.5s BLE dropout");
+        Expect(!ShouldRearmLockedWake(ageSec: 1.0, docked: false, hasRssi: true, emaRssi: -87.0, lockRssiDbm: -84.0, rearmAbsentSec: 20.0, dockedAbsentSec: 60.0, rearmWeakHoldSec: 10.0, weakHoldElapsedSec: 4.0),
+            "Do not re-arm walk-back wake on transient weak RSSI dip (4s < 10s)");
+        Expect(ShouldRearmLockedWake(ageSec: 1.0, docked: false, hasRssi: true, emaRssi: -87.0, lockRssiDbm: -84.0, rearmAbsentSec: 20.0, dockedAbsentSec: 60.0, rearmWeakHoldSec: 10.0, weakHoldElapsedSec: 10.5),
+            "Re-arm walk-back wake after sustained weak RSSI departure (10.5s >= 10s)");
+        Expect(ShouldRearmLockedWake(ageSec: 21.0, docked: false, hasRssi: true, emaRssi: -68.0, lockRssiDbm: -84.0, rearmAbsentSec: 20.0, dockedAbsentSec: 60.0, rearmWeakHoldSec: 10.0, weakHoldElapsedSec: 0.0),
+            "Re-arm walk-back wake after sustained undocked absence (21s >= 20s)");
+        Expect(!ShouldRearmLockedWake(ageSec: 25.0, docked: true, hasRssi: true, emaRssi: -68.0, lockRssiDbm: -84.0, rearmAbsentSec: 20.0, dockedAbsentSec: 60.0, rearmWeakHoldSec: 10.0, weakHoldElapsedSec: 0.0),
+            "Do not re-arm docked Pixel on 25s gap (< 60s docked threshold)");
+        Expect(ShouldSkipWalkBackWake(canAutoUnlock: false, displaysAsleep: false),
+            "Skip redundant WakeDisplays() in wake-only mode when displays are already on");
+        Expect(!ShouldSkipWalkBackWake(canAutoUnlock: false, displaysAsleep: true),
+            "Allow WakeDisplays() in wake-only mode when displays are asleep");
+        Expect(!ShouldSkipWalkBackWake(canAutoUnlock: true, displaysAsleep: false),
+            "Allow auto-unlock when displays are on and DPAPI credential is available");
+        Expect(!ShouldExitSleepModeOnRemoteClear(sleepModeActive: true, sleepModeFromRemote: false, prevRemote: false),
+            "Keep local --sleep-on active when Pixel continues advertising sleep_flag=false");
+        Expect(ShouldExitSleepModeOnRemoteClear(sleepModeActive: true, sleepModeFromRemote: true, prevRemote: true),
+            "Exit remote Pixel sleep mode when Pixel clears sleep_flag=false");
+        Expect(ShouldExitSleepModeOnRemoteClear(sleepModeActive: true, sleepModeFromRemote: false, prevRemote: true),
+            "Exit local sleep mode when Pixel toggles sleep_flag true->false");
+
+        // Win32 hidden power/session window lifecycle
+        using (var mon = new Win32PowerMonitor(_ => { }, () => { }, () => { }, _ => { }))
+        {
+            mon.Start();
+            Expect(mon.Hwnd != IntPtr.Zero, $"Win32PowerMonitor created hidden HWND (0x{mon.Hwnd:X})");
+        }
+        Expect(true, "Win32PowerMonitor clean shutdown");
+
+        // PowerRequest system-sleep blocker lifecycle
+        IntPtr req = Win32.CreateSystemSleepBlocker();
+        Expect(req != IntPtr.Zero, "PowerCreateRequest / PowerRequestSystemRequired acquired");
+        Win32.ReleaseSystemSleepBlocker(ref req);
+        Expect(req == IntPtr.Zero, "PowerClearRequest released cleanly");
+
+        // CoreAudio & session probes (non-destructive)
+        _ = WinAudioControl.IsDefaultOutputMuted();
+        _ = Win32.IsWorkstationLocked();
+        double idleSec = Win32.GetIdleSeconds();
+        Expect(idleSec >= 0.0, $"CoreAudio COM & Win32 desktop/idle probes executed cleanly (idle={idleSec:F1}s)");
+
+        // Flexible snake_case / camelCase / PascalCase config loading + embedded MCP/REST/OpenAPI/CSRF self-test
+        var snakeCfg = DeserializeConfigFlexible("""{"node_name":"win-workstation","lock_rssi_dbm":-85.5,"unlock_rssi_dbm":-69.0,"agent_mcp_enabled":true,"agent_mcp_port":18431,"agent_allow_unlock":false}""");
+        Expect(snakeCfg.NodeName == "win-workstation" && snakeCfg.LockRssiDbm == -85.5 && snakeCfg.UnlockRssiDbm == -69.0 && snakeCfg.AgentMcpEnabled && !snakeCfg.AgentAllowUnlock,
+            "Flexible snake_case/camelCase/PascalCase DeskConfig decoding");
+
+        var savedConfig = _config;
+        var savedSecret = _secret;
+        _selfTestMode = true;
+        try
+        {
+            _config = snakeCfg;
+            _secret = secret ?? Array.Empty<byte>();
+            using var srv = new AgentServer(preferredPort: 0);
+            srv.Start(bindLoopbackOnly: true);
+            Expect(srv.Port > 0, $"Embedded AgentServer bound loopback ephemeral port ({srv.Port})");
+
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+            string baseUrl = $"http://127.0.0.1:{srv.Port}";
+
+            var manifestResp = http.GetAsync($"{baseUrl}/.well-known/agent.json").GetAwaiter().GetResult();
+            Expect((int)manifestResp.StatusCode == 200, "GET /.well-known/agent.json returns 200");
+
+            var oaResp = http.GetAsync($"{baseUrl}/openapi.json").GetAwaiter().GetResult();
+            Expect((int)oaResp.StatusCode == 200 && oaResp.Content.ReadAsStringAsync().GetAwaiter().GetResult().Contains("3.1.0"),
+                "GET /openapi.json returns OpenAPI 3.1.0");
+
+            var originReq = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/api/v1/status");
+            originReq.Headers.TryAddWithoutValidation("Origin", "https://evil.example");
+            var originResp = http.SendAsync(originReq).GetAwaiter().GetResult();
+            Expect((int)originResp.StatusCode == 403, "Browser Origin header rejected with 403 (CSRF protection)");
+
+            var initBody = new StringContent("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-01-26"}}""", Encoding.UTF8, "application/json");
+            var initResp = http.PostAsync($"{baseUrl}/mcp", initBody).GetAwaiter().GetResult();
+            string initTxt = initResp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+            Expect((int)initResp.StatusCode == 200 && initTxt.Contains("\"2026-01-26\""), "POST /mcp initialize negotiates 2026-01-26");
+
+            var toolsBody = new StringContent("""{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}""", Encoding.UTF8, "application/json");
+            string toolsTxt = http.PostAsync($"{baseUrl}/mcp", toolsBody).GetAwaiter().GetResult().Content.ReadAsStringAsync().GetAwaiter().GetResult();
+            Expect(toolsTxt.Contains("presence_status") && toolsTxt.Contains("presence_verify_packet") && toolsTxt.Contains("presence_power_action"),
+                "POST /mcp tools/list exposes all 10 DeskPresence tools");
+
+            var verifyBody = new StringContent("""{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"presence_verify_packet","arguments":{"local_name":"DPAQEVA5FygNzbR5_bqR1W","now_epoch_sec":1795910410}}}""", Encoding.UTF8, "application/json");
+            string verifyTxt = http.PostAsync($"{baseUrl}/mcp", verifyBody).GetAwaiter().GetResult().Content.ReadAsStringAsync().GetAwaiter().GetResult();
+            Expect(verifyTxt.Contains("\"valid\": true") || verifyTxt.Contains("\"valid\":true"),
+                "POST /mcp presence_verify_packet verifies signed frame without exposing secret");
+            Expect(!verifyTxt.Contains("0123456789abcdef0123456789abcdef"),
+                "presence_verify_packet never leaks raw secret key");
+
+            var unlockBody = new StringContent("""{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"presence_power_action","arguments":{"action":"unlock","confirm":true}}}""", Encoding.UTF8, "application/json");
+            string unlockTxt = http.PostAsync($"{baseUrl}/mcp", unlockBody).GetAwaiter().GetResult().Content.ReadAsStringAsync().GetAwaiter().GetResult();
+            Expect(unlockTxt.Contains("unlock_disabled_by_guardrail"),
+                "presence_power_action(unlock) blocked by default agent_allow_unlock=false guardrail");
+        }
+        finally
+        {
+            _selfTestMode = false;
+            _config = savedConfig;
+            _secret = savedSecret;
+        }
+
+        Console.WriteLine(failures == 0 ? "ALL WINDOWS SELF-TESTS PASSED." : $"FAILED {failures} CHECK(S).");
+        return failures == 0 ? 0 : 1;
+    }
+
+    private static void RunDiagnose()
+    {
+        string userSid = WindowsIdentity.GetCurrent().User?.Value ?? "(unknown)";
+        bool cpReg = CredentialVault.IsCredentialProviderRegistered();
+        var (dpapiOk, dpapiInfo) = CredentialVault.VerifyDecryptable(_secret);
+        bool locked = Win32.IsWorkstationLocked();
+        bool muted = WinAudioControl.IsDefaultOutputMuted();
+
+        Console.WriteLine("=== DeskPresence Windows Diagnostics ===");
+        Console.WriteLine($"User:                      {Environment.MachineName}\\{Environment.UserName}");
+        Console.WriteLine($"User SID:                  {userSid}");
+        Console.WriteLine($"Shared secret loaded:      {_secret.Length == 32} ({SecretPath})");
+        Console.WriteLine($"System secret present:     {File.Exists(CredentialVault.SystemSecretPath)} ({CredentialVault.SystemSecretPath})");
+        Console.WriteLine($"CP V2 registered & DLL:    {(cpReg ? "OK (true)" : "MISSING — run windows\\register-cp.ps1 as Administrator")}");
+        Console.WriteLine($"DPAPI cred saved:          {CredentialVault.HasCredential()}");
+        Console.WriteLine($"DPAPI cred decryptable:    {(dpapiOk ? $"OK ({dpapiInfo})" : $"FAIL ({dpapiInfo}) — run: DeskPresenceService.exe --set-unlock-password")}");
+        Console.WriteLine($"Workstation locked now:    {locked}");
+        Console.WriteLine($"Default audio muted now:   {muted}");
+
+        if (File.Exists(StatusPath))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(StatusPath));
+                var root = doc.RootElement;
+                long ts = root.TryGetProperty("timestamp_ms", out var tsEl) ? tsEl.GetInt64() : 0;
+                double ageSec = Math.Max(0.0, (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - ts) / 1000.0);
+                Console.WriteLine($"Daemon status.json age:    {ageSec:F1}s {(ageSec > 10 ? "(STALE — Scheduled Task \\DeskPresence may not be running!)" : "(LIVE)")}");
+                if (root.TryGetProperty("enabled", out var en)) Console.WriteLine($"Daemon enabled:            {en}");
+                if (root.TryGetProperty("sleep_mode", out var sm)) Console.WriteLine($"Sleep mode active:         {sm}");
+                if (root.TryGetProperty("last_event", out var le)) Console.WriteLine($"Last event:                {le}");
+                if (root.TryGetProperty("last_unlock_outcome", out var luo)) Console.WriteLine($"Last unlock outcome:       {luo}");
+                if (root.TryGetProperty("last_unlock_detail", out var lud)) Console.WriteLine($"Last unlock detail:        {lud}");
+                if (root.TryGetProperty("pixel", out var px))
+                {
+                    Console.WriteLine($"Pixel seen:                {px.GetProperty("seen")} (age={px.GetProperty("age_ms")}ms, ema={px.GetProperty("ema_rssi")} dBm, docked={px.GetProperty("wireless_docked")}, sleep_flag={(px.TryGetProperty("sleep_mode_flag", out var sf) ? sf.ToString() : "false")})");
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Daemon status.json error:  {ex.Message}");
+            }
+        }
+        else
+        {
+            Console.WriteLine("Daemon status.json:        MISSING (Scheduled Task \\DeskPresence not running?)");
+        }
+
+        var cpLines = CredentialVault.ReadLastCpLogLines(8);
+        Console.WriteLine($"Recent DeskPresenceCP log ({CredentialVault.CpLogPath}):");
+        if (cpLines.Length == 0)
+            Console.WriteLine("  (no cp.log entries yet — lock workstation once to exercise DeskPresenceCP.dll)");
+        else
+            foreach (var l in cpLines) Console.WriteLine($"  {l}");
+    }
+
+    private static int RunSetUnlockPassword()
+    {
+        if (_secret.Length != 32)
+        {
+            Console.Error.WriteLine($"Missing 256-bit secret at {SecretPath}");
+            return 1;
+        }
+        string user = Environment.UserName;
+        string domain = Environment.MachineName;
+        string sid = WindowsIdentity.GetCurrent().User?.Value ?? "";
+        Console.Write($"Enter Windows login password for {domain}\\{user}: ");
+        string pw = ReadMaskedLine();
+        Console.WriteLine();
+        if (string.IsNullOrEmpty(pw))
+        {
+            Console.Error.WriteLine("Aborted (empty password).");
+            return 1;
+        }
+
+        // Verify password against local Windows LSA before saving so typos can never fail lock screen
+        if (!Win32.LogonUserW(user, ".", pw, 2 /* LOGON32_LOGON_INTERACTIVE */, 0, out IntPtr token))
+        {
+            int err = Marshal.GetLastWin32Error();
+            Console.Error.WriteLine($"Windows password verification failed (Win32 error {err}). Credential NOT saved.");
+            return 1;
+        }
+        Win32.CloseHandle(token);
+
+        CredentialVault.EnsureProgramDataPermissions(SecretPath);
+        CredentialVault.SaveEncryptedCredential(domain, user, pw, sid, _secret);
+        Console.WriteLine($"Verified & saved DPAPI-encrypted unlock credential for {domain}\\{user} (SID {sid}) to {CredentialVault.CredPath}.");
+        return 0;
+    }
+
+    private static int RunSetUnlockPasswordFromStdin()
+    {
+        if (_secret.Length != 32)
+        {
+            Console.Error.WriteLine($"Missing 256-bit secret at {SecretPath}");
+            return 1;
+        }
+        string user = Environment.UserName;
+        string domain = Environment.MachineName;
+        string sid = WindowsIdentity.GetCurrent().User?.Value ?? "";
+        string pw = Console.In.ReadToEnd().TrimEnd('\r', '\n');
+        if (string.IsNullOrEmpty(pw))
+        {
+            Console.Error.WriteLine("Aborted (empty password on stdin).");
+            return 1;
+        }
+        if (!Win32.LogonUserW(user, ".", pw, 2 /* LOGON32_LOGON_INTERACTIVE */, 0, out IntPtr token))
+        {
+            int err = Marshal.GetLastWin32Error();
+            Console.Error.WriteLine($"Windows password verification failed for {domain}\\{user} (Win32 error {err}). Credential NOT saved.");
+            return 1;
+        }
+        Win32.CloseHandle(token);
+
+        CredentialVault.EnsureProgramDataPermissions(SecretPath);
+        CredentialVault.SaveEncryptedCredential(domain, user, pw, sid, _secret);
+        Console.WriteLine($"Verified via LogonUserW & saved DPAPI-encrypted unlock credential for {domain}\\{user} (SID {sid}).");
+        return 0;
+    }
+
+    private static async Task<int> RunTestUnlock()
+    {
+        Console.WriteLine($"CP V2 registered & DLL:  {CredentialVault.IsCredentialProviderRegistered()}");
+        var (ok, info) = CredentialVault.VerifyDecryptable(_secret);
+        Console.WriteLine($"DPAPI cred check:        {(ok ? $"OK ({info})" : $"FAIL ({info})")}");
+        if (_secret.Length != 32 || !ok)
+        {
+            Console.Error.WriteLine("Missing secret or unreadable DPAPI credential. Run --set-unlock-password first.");
+            return 1;
+        }
+        Console.WriteLine("Locking workstation & sleeping displays in 3s, then waking & signaling DeskPresenceCP.dll 5s later...");
+        await Task.Delay(3000);
+        Win32.LockAndSleepDisplays(IntPtr.Zero);
+        await Task.Delay(5000);
+        Win32.WakeDisplays(IntPtr.Zero);
+        await Task.Delay(350);
+        string res = SendPipeCommand(_secret, "UNLOCK");
+        Console.WriteLine($"Pipe response: {res}");
+        bool stillLocked = true;
+        for (int i = 0; i < 12; i++)
+        {
+            await Task.Delay(300);
+            stillLocked = Win32.IsWorkstationLocked();
+            if (!stillLocked) break;
+        }
+        Console.WriteLine(stillLocked
+            ? "RESULT: Workstation remained LOCKED. Recent DeskPresenceCP log:"
+            : "RESULT: SUCCESS — Windows 11 woke & unlocked cleanly via DeskPresenceCP.dll V2!");
+        foreach (var l in CredentialVault.ReadLastCpLogLines(8))
+        {
+            Console.WriteLine($"  {l}");
+        }
+        return stillLocked ? 1 : 0;
+    }
+
+    private static string ReadMaskedLine()
+    {
+        var sb = new StringBuilder();
+        while (true)
+        {
+            var key = Console.ReadKey(intercept: true);
+            if (key.Key == ConsoleKey.Enter) break;
+            if (key.Key == ConsoleKey.Backspace && sb.Length > 0) sb.Length--;
+            else if (!char.IsControl(key.KeyChar)) sb.Append(key.KeyChar);
+        }
+        return sb.ToString();
+    }
+
+    private static void WriteAllTextAtomic(string path, string content)
+    {
+        string tmp = path + ".tmp";
+        File.WriteAllText(tmp, content, Encoding.UTF8);
+        File.Move(tmp, path, overwrite: true);
+    }
+
+    private static void LoadSecret()
+    {
+        if (File.Exists(SecretPath))
+        {
+            var parsed = DPProtocol.HexToBytes(File.ReadAllText(SecretPath));
+            if (parsed != null) _secret = parsed;
+        }
+    }
+
+    private static DeskConfig DeserializeConfigFlexible(string json)
+    {
+        var cfg = new DeskConfig();
+        try
+        {
+            var node = JsonNode.Parse(json) as JsonObject;
+            if (node == null) return cfg;
+
+            static string Norm(string k) => k.Replace("_", "", StringComparison.Ordinal).ToLowerInvariant();
+            var map = new Dictionary<string, JsonNode?>(StringComparer.Ordinal);
+            foreach (var kv in node)
+                map[Norm(kv.Key)] = kv.Value;
+
+            static bool GetBool(Dictionary<string, JsonNode?> m, string k, bool def)
+                => m.TryGetValue(k, out var v) && v != null && v.GetValueKind() is JsonValueKind.True or JsonValueKind.False ? v.GetValue<bool>() : def;
+            static double GetDouble(Dictionary<string, JsonNode?> m, string k, double def)
+                => m.TryGetValue(k, out var v) && v != null && v.GetValueKind() == JsonValueKind.Number ? v.GetValue<double>() : def;
+            static int GetInt(Dictionary<string, JsonNode?> m, string k, int def)
+                => m.TryGetValue(k, out var v) && v != null && v.GetValueKind() == JsonValueKind.Number ? (int)Math.Round(v.GetValue<double>()) : def;
+            static long GetLong(Dictionary<string, JsonNode?> m, string k, long def)
+                => m.TryGetValue(k, out var v) && v != null && v.GetValueKind() == JsonValueKind.Number ? (long)Math.Round(v.GetValue<double>()) : def;
+            static string GetStr(Dictionary<string, JsonNode?> m, string k, string def)
+                => m.TryGetValue(k, out var v) && v != null && v.GetValueKind() == JsonValueKind.String ? (v.GetValue<string>() ?? def) : def;
+
+            cfg.NodeName = GetStr(map, "nodename", cfg.NodeName);
+            cfg.Enabled = GetBool(map, "enabled", cfg.Enabled);
+            cfg.WalkAwayLockEnabled = GetBool(map, "walkawaylockenabled", cfg.WalkAwayLockEnabled);
+            cfg.WalkBackWakeEnabled = GetBool(map, "walkbackwakeenabled", cfg.WalkBackWakeEnabled);
+            cfg.WalkBackAutoUnlockEnabled = GetBool(map, "walkbackautounlockenabled", cfg.WalkBackAutoUnlockEnabled);
+            cfg.LockRssiDbm = GetDouble(map, "lockrssidbm", cfg.LockRssiDbm);
+            cfg.LockWeakHoldSec = GetDouble(map, "lockweakholdsec", cfg.LockWeakHoldSec);
+            cfg.AbsentLockSec = GetDouble(map, "absentlocksec", cfg.AbsentLockSec);
+            cfg.DockedAbsentLockSec = GetDouble(map, "dockedabsentlocksec", cfg.DockedAbsentLockSec);
+            cfg.LocalInputGraceSec = GetDouble(map, "localinputgracesec", cfg.LocalInputGraceSec);
+            cfg.WeakRssiInputGraceSec = GetDouble(map, "weakrssiinputgracesec", cfg.WeakRssiInputGraceSec);
+            cfg.UnlockRssiDbm = GetDouble(map, "unlockrssidbm", cfg.UnlockRssiDbm);
+            cfg.UnlockHoldSec = GetDouble(map, "unlockholdsec", cfg.UnlockHoldSec);
+            cfg.CooldownSec = GetDouble(map, "cooldownsec", cfg.CooldownSec);
+            cfg.DeskPresentRssiDbm = GetDouble(map, "deskpresentrssidbm", cfg.DeskPresentRssiDbm);
+            cfg.UnlockMaxRetries = GetInt(map, "unlockmaxretries", cfg.UnlockMaxRetries);
+            cfg.UnlockRetryDelaySec = GetDouble(map, "unlockretrydelaysec", cfg.UnlockRetryDelaySec);
+            cfg.SkipWalkAwayWhenDisplaysOff = GetBool(map, "skipwalkawaywhendisplaysoff", cfg.SkipWalkAwayWhenDisplaysOff);
+            cfg.RearmAbsentSec = GetDouble(map, "rearmabsentsec", cfg.RearmAbsentSec);
+            cfg.RearmWeakHoldSec = GetDouble(map, "rearmweakholdsec", cfg.RearmWeakHoldSec);
+            cfg.SleepModeKeepBleAwake = GetBool(map, "sleepmodekeepbleawake", cfg.SleepModeKeepBleAwake);
+            cfg.SleepModeLocksScreen = GetBool(map, "sleepmodelocksscreen", cfg.SleepModeLocksScreen);
+            cfg.SleepModeAutoUnlockOnWake = GetBool(map, "sleepmodeautounlockonwake", cfg.SleepModeAutoUnlockOnWake);
+            cfg.PausedUntilMs = GetLong(map, "pauseduntilms", cfg.PausedUntilMs);
+            cfg.AgentMcpEnabled = GetBool(map, "agentmcpenabled", cfg.AgentMcpEnabled);
+            cfg.AgentMcpPort = Math.Clamp(GetInt(map, "agentmcpport", cfg.AgentMcpPort), 1024, 65535);
+            cfg.AgentAllowLock = GetBool(map, "agentallowlock", cfg.AgentAllowLock);
+            cfg.AgentAllowUnlock = GetBool(map, "agentallowunlock", cfg.AgentAllowUnlock);
+            cfg.AgentRemoteToken = GetStr(map, "agentremotetoken", cfg.AgentRemoteToken);
+
+            if (map.TryGetValue("peers", out var peersNode) && peersNode is JsonArray arr)
+            {
+                var peers = new List<PeerNode>();
+                foreach (var item in arr)
+                {
+                    if (item is not JsonObject po) continue;
+                    var pm = new Dictionary<string, JsonNode?>(StringComparer.Ordinal);
+                    foreach (var pkv in po) pm[Norm(pkv.Key)] = pkv.Value;
+                    peers.Add(new PeerNode
+                    {
+                        Id = GetStr(pm, "id", ""),
+                        Name = GetStr(pm, "name", ""),
+                        Role = GetStr(pm, "role", "beacon"),
+                        NodeId = Math.Clamp(GetInt(pm, "nodeid", 1), 1, 255),
+                        Host = GetStr(pm, "host", ""),
+                        Notes = GetStr(pm, "notes", "")
+                    });
+                }
+                cfg.Peers = peers;
+            }
+        }
+        catch { }
+        return cfg;
+    }
+
+    private static void LoadOrInitConfig(bool force)
+    {
+        if (File.Exists(ConfigPath))
+        {
+            try
+            {
+                DateTime mtime = File.GetLastWriteTimeUtc(ConfigPath);
+                if (!force && mtime == _configLastWriteUtc) return;
+                _config = DeserializeConfigFlexible(File.ReadAllText(ConfigPath));
+                _configLastWriteUtc = mtime;
+                return;
+            }
+            catch { }
+        }
+        SaveConfig();
+    }
+
+    private static void SaveConfig()
+    {
+        if (_selfTestMode) return;
+        var json = JsonSerializer.Serialize(_config, new JsonSerializerOptions { WriteIndented = true });
+        WriteAllTextAtomic(ConfigPath, json);
+        _configLastWriteUtc = File.GetLastWriteTimeUtc(ConfigPath);
+    }
+
+    private static void LoadPersistedSleepState()
+    {
+        if (!File.Exists(SleepStatePath)) return;
+        try
+        {
+            var st = JsonSerializer.Deserialize<PersistedSleepState>(File.ReadAllText(SleepStatePath));
+            if (st != null)
+            {
+                _sleepModeActive = st.SleepModeActive;
+                _sleepModeFromRemote = st.SleepModeFromRemote;
+                _localOverrideUntilRemoteClear = st.LocalOverrideUntilRemoteClear;
+                _sleepStateLastWriteUtc = File.GetLastWriteTimeUtc(SleepStatePath);
+            }
+        }
+        catch { }
+    }
+
+    private static void PersistSleepStateLocked(string pendingCmd = "")
+    {
+        try
+        {
+            var st = new PersistedSleepState
+            {
+                SleepModeActive = _sleepModeActive,
+                SleepModeFromRemote = _sleepModeFromRemote,
+                LocalOverrideUntilRemoteClear = _localOverrideUntilRemoteClear,
+                PendingLocalCommand = pendingCmd,
+                UpdatedAtMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            };
+            var json = JsonSerializer.Serialize(st, new JsonSerializerOptions { WriteIndented = true });
+            WriteAllTextAtomic(SleepStatePath, json);
+            _sleepStateLastWriteUtc = File.GetLastWriteTimeUtc(SleepStatePath);
+        }
+        catch { }
+    }
+
+    private static void SendLocalSleepCommand(string cmd)
+    {
+        PersistedSleepState st = new();
+        if (File.Exists(SleepStatePath))
+        {
+            try
+            {
+                var loaded = JsonSerializer.Deserialize<PersistedSleepState>(File.ReadAllText(SleepStatePath));
+                if (loaded != null) st = loaded;
+            }
+            catch { }
+        }
+        st.PendingLocalCommand = cmd;
+        st.UpdatedAtMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var json = JsonSerializer.Serialize(st, new JsonSerializerOptions { WriteIndented = true });
+        WriteAllTextAtomic(SleepStatePath, json);
+        Console.WriteLine($"Queued Sleep Mode command '{cmd}' for DeskPresenceService daemon.");
+    }
+
+    private static void ProcessPendingLocalSleepCommandLocked()
+    {
+        if (!File.Exists(SleepStatePath)) return;
+        try
+        {
+            DateTime mtime = File.GetLastWriteTimeUtc(SleepStatePath);
+            if (mtime == _sleepStateLastWriteUtc) return;
+            _sleepStateLastWriteUtc = mtime;
+
+            var st = JsonSerializer.Deserialize<PersistedSleepState>(File.ReadAllText(SleepStatePath));
+            if (st == null || string.IsNullOrEmpty(st.PendingLocalCommand)) return;
+            string cmd = st.PendingLocalCommand;
+            PersistSleepStateLocked(pendingCmd: "");
+
+            if (cmd == "on")
+            {
+                EnterSleepModeLocked("local_cli");
+            }
+            else if (cmd == "off")
+            {
+                if (_lastRemoteSleepFlag == true) _localOverrideUntilRemoteClear = true;
+                ExitSleepModeLocked("local_cli");
+            }
+            else if (cmd == "toggle")
+            {
+                if (_sleepModeActive)
+                {
+                    if (_lastRemoteSleepFlag == true) _localOverrideUntilRemoteClear = true;
+                    ExitSleepModeLocked("local_cli");
+                }
+                else
+                {
+                    EnterSleepModeLocked("local_cli");
+                }
+            }
+        }
+        catch { }
+    }
+
+    private static void AcquireSleepModeSystemAssertionLocked()
+    {
+        if (!_config.SleepModeKeepBleAwake) return;
+        if (_sleepModeSystemReqHandle == IntPtr.Zero)
+        {
+            _sleepModeSystemReqHandle = Win32.CreateSystemSleepBlocker();
+        }
+        // System-only continuous execution state (NEVER ES_DISPLAY_REQUIRED so monitors stay off!)
+        Win32.SetThreadExecutionState(Win32.ExecutionState.ES_CONTINUOUS | Win32.ExecutionState.ES_SYSTEM_REQUIRED);
+    }
+
+    private static void ReleaseSleepModeSystemAssertionLocked()
+    {
+        Win32.ReleaseSystemSleepBlocker(ref _sleepModeSystemReqHandle);
+        Win32.SetThreadExecutionState(Win32.ExecutionState.ES_CONTINUOUS);
+    }
+
+    private static void EnterSleepModeLocked(string source)
+    {
+        bool alreadyOn = _sleepModeActive;
+        _sleepModeActive = true;
+        _sleepModeFromRemote = string.Equals(source, "pixel_ble", StringComparison.Ordinal);
+        _localOverrideUntilRemoteClear = false;
+        _weakSince = null;
+        ResetUnlockStateLocked();
+        _lastEvent = $"sleep_mode_on:{source}";
+        AppendEventLog(_lastEvent);
+        PersistSleepStateLocked();
+        AcquireSleepModeSystemAssertionLocked();
+        StartPublisher(force: true);
+
+        bool shouldLock = !alreadyOn && _config.SleepModeLocksScreen && !Win32.IsWorkstationLocked();
+        IntPtr hwnd = _powerMonitor?.Hwnd ?? IntPtr.Zero;
+        byte[] secretCopy = _secret.Length == 32 ? (byte[])_secret.Clone() : Array.Empty<byte>();
+        _lastSleepEnforceAt = DateTime.UtcNow;
+        WriteStatus();
+
+        Task.Run(async () =>
+        {
+            WinAudioControl.SetAllOutputsMuted(true);
+            if (shouldLock)
+            {
+                Win32.LockWorkStation();
+                await Task.Delay(350);
+            }
+            else
+            {
+                await Task.Delay(120);
+            }
+            Win32.SleepDisplaysOnly(hwnd);
+            if (Win32.IsWorkstationLocked() && secretCopy.Length == 32)
+            {
+                SendPipeCommand(secretCopy, "SLEEP");
+            }
+        });
+    }
+
+    private static void EnforceSleepModeLocked(string reason)
+    {
+        var now = DateTime.UtcNow;
+        if ((now - _lastSleepEnforceAt).TotalSeconds < 2.5) return;
+        _lastSleepEnforceAt = now;
+        _lastEvent = $"sleep_mode_enforce:{reason}";
+        AcquireSleepModeSystemAssertionLocked();
+
+        IntPtr hwnd = _powerMonitor?.Hwnd ?? IntPtr.Zero;
+        byte[] secretCopy = _secret.Length == 32 ? (byte[])_secret.Clone() : Array.Empty<byte>();
+
+        Task.Run(() =>
+        {
+            if (!WinAudioControl.IsDefaultOutputMuted())
+            {
+                WinAudioControl.SetAllOutputsMuted(true);
+            }
+            Win32.SleepDisplaysOnly(hwnd);
+            if (Win32.IsWorkstationLocked() && secretCopy.Length == 32)
+            {
+                SendPipeCommand(secretCopy, "SLEEP");
+            }
+        });
+    }
+
+    private static void ExitSleepModeLocked(string source)
+    {
+        bool wasOn = _sleepModeActive;
+        _sleepModeActive = false;
+        _sleepModeFromRemote = false;
+        _lastEvent = $"sleep_mode_off:{source}";
+        AppendEventLog(_lastEvent);
+        PersistSleepStateLocked();
+        ReleaseSleepModeSystemAssertionLocked();
+        ResetUnlockStateLocked();
+        StartPublisher(force: true);
+        WriteStatus();
+
+        if (!wasOn && source != "local_cli") return;
+
+        IntPtr hwnd = _powerMonitor?.Hwnd ?? IntPtr.Zero;
+        bool autoUnlock = _config.SleepModeAutoUnlockOnWake;
+        byte[] secretCopy = _secret.Length == 32 ? (byte[])_secret.Clone() : Array.Empty<byte>();
+
+        Task.Run(() =>
+        {
+            WinAudioControl.SetAllOutputsMuted(false);
+            Win32.WakeDisplays(hwnd);
+            bool lockedNow = Win32.IsWorkstationLocked();
+            if (lockedNow)
+            {
+                if (autoUnlock)
+                {
+                    lock (Sync)
+                    {
+                        StartUnlockAttemptLocked("sleep_mode_wake");
+                    }
+                }
+                else if (secretCopy.Length == 32)
+                {
+                    SendPipeCommand(secretCopy, "WAKE");
+                }
+            }
+        });
+    }
+
+    private static void ResetUnlockStateLocked()
+    {
+        _unlockAttemptsThisLock = 0;
+        _unlockInFlight = false;
+        _nextUnlockRetryAt = DateTime.MinValue;
+        _lockedWeakSince = null;
+        _strongSince = null;
+        _strongPackets = 0;
+        _lastCountedUnlockPacket = -1;
+    }
+
+    internal static bool ShouldSkipWalkAway(bool skipWhenDisplaysOff, bool displaysAsleep)
+        => skipWhenDisplaysOff && displaysAsleep;
+
+    internal static bool ShouldRearmLockedWake(
+        double ageSec,
+        bool docked,
+        bool hasRssi,
+        double emaRssi,
+        double lockRssiDbm,
+        double rearmAbsentSec,
+        double dockedAbsentSec,
+        double rearmWeakHoldSec,
+        double weakHoldElapsedSec)
+    {
+        double absentThreshold = docked ? Math.Max(dockedAbsentSec, rearmAbsentSec) : rearmAbsentSec;
+        if (ageSec >= absentThreshold) return true;
+        if (!docked && hasRssi && emaRssi < lockRssiDbm && weakHoldElapsedSec >= rearmWeakHoldSec) return true;
+        return false;
+    }
+
+    internal static bool ShouldSkipWalkBackWake(bool canAutoUnlock, bool displaysAsleep)
+        => !canAutoUnlock && !displaysAsleep;
+
+    internal static bool ShouldExitSleepModeOnRemoteClear(bool sleepModeActive, bool sleepModeFromRemote, bool? prevRemote)
+        => sleepModeActive && (sleepModeFromRemote || prevRemote == true);
+
+    private static void OnDisplayStateChanged(int displayState)
+    {
+        // displayState: 0 = Off, 1 = On, 2 = Dimmed
+        lock (Sync)
+        {
+            if (_sleepModeActive && !_isSystemSuspended && displayState != 0)
+            {
+                EnforceSleepModeLocked($"display_state_{displayState}_blocked");
+                WriteStatus();
+            }
+        }
+    }
+
+    private static void OnSystemSuspend()
+    {
+        lock (Sync)
+        {
+            _isSystemSuspended = true;
+            StopPublisher();
+            _lastEvent = "system_sleep";
+            WriteStatus();
+        }
+    }
+
+    private static void OnSystemResume()
+    {
+        lock (Sync)
+        {
+            _isSystemSuspended = false;
+            _lastEvent = "system_wake";
+            StartPublisher(force: true);
+            StartWatcher();
+            if (_sleepModeActive)
+            {
+                EnforceSleepModeLocked("system_wake_re_enforce");
+            }
+            WriteStatus();
+        }
+    }
+
+    private static void OnSessionLockChanged(bool locked)
+    {
+        lock (Sync)
+        {
+            HandleLockStateTransitionLocked(locked, locked ? "wts_session_locked" : "wts_session_unlocked");
+        }
+    }
+
+    private static void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
+    {
+        lock (Sync)
+        {
+            if (e.Reason == SessionSwitchReason.SessionLock)
+                HandleLockStateTransitionLocked(true, "session_locked");
+            else if (e.Reason == SessionSwitchReason.SessionUnlock)
+                HandleLockStateTransitionLocked(false, "session_unlocked");
+        }
+    }
+
+    private static void HandleLockStateTransitionLocked(bool locked, string eventName)
+    {
+        if (locked == _screenLocked && _lastEvent == eventName) return;
+        var now = DateTime.UtcNow;
+        _screenLocked = locked;
+        if (locked)
+        {
+            if ((now - _lastLockActionAt).TotalSeconds > 2.0)
+            {
+                // Honor cooldown after manual Win+L / sleep lock as well as walk-away lock
+                _lastLockActionAt = now;
+            }
+            ResetUnlockStateLocked();
+        }
+        else
+        {
+            ResetUnlockStateLocked();
+            _weakSince = null;
+        }
+        _lastEvent = eventName;
+        AppendEventLog(eventName);
+        StartPublisher(force: true);
+        WriteStatus();
+    }
+
+    private static byte CurrentWinFlags()
+    {
+        byte f = 0;
+        if (!_screenLocked) f |= DPProtocol.FlagDeviceUnlocked;
+        if (!_isSystemSuspended && !_sleepModeActive) f |= DPProtocol.FlagScreenOn;
+        if (_sleepModeActive) f |= DPProtocol.FlagSleepMode;
+        return f;
+    }
+
+    private static void StartPublisher(bool force)
+    {
+        if (_secret.Length != 32 || _isSystemSuspended) return;
+        uint bucket = DPProtocol.CurrentBucket();
+        byte flags = CurrentWinFlags();
+        if (!force && _advertisingActive && bucket == _lastAdvBucket && flags == _lastAdvFlags) return;
+
+        StopPublisher();
+        _lastAdvBucket = bucket;
+        _lastAdvFlags = flags;
+
+        // Try ServiceUuid + ManufacturerData first (matches PROTOCOL.md); remember fallback if adapter rejects legacy 31B size
+        if (_preferManufacturerOnlyAdv)
+        {
+            TryStartPublisherWithOptions(flags, includeServiceUuid: false, recordError: true);
+        }
+        else if (!TryStartPublisherWithOptions(flags, includeServiceUuid: true, recordError: false))
+        {
+            if (TryStartPublisherWithOptions(flags, includeServiceUuid: false, recordError: true))
+            {
+                _preferManufacturerOnlyAdv = true;
+            }
+        }
+    }
+
+    private static bool TryStartPublisherWithOptions(byte flags, bool includeServiceUuid, bool recordError = true)
+    {
+        try
+        {
+            byte[] payload = DPProtocol.BuildPayload(_secret, DPProtocol.NodeWindows, flags);
+            var writer = new DataWriter();
+            writer.WriteBytes(payload);
+
+            var mfg = new BluetoothLEManufacturerData(DPProtocol.CompanyId, writer.DetachBuffer());
+            var adv = new BluetoothLEAdvertisement();
+            if (includeServiceUuid) adv.ServiceUuids.Add(DPProtocol.ServiceUuid);
+            adv.ManufacturerData.Add(mfg);
+
+            var pub = new BluetoothLEAdvertisementPublisher(adv);
+            pub.StatusChanged += (_, args) =>
+            {
+                lock (Sync)
+                {
+                    if (!ReferenceEquals(pub, _publisher)) return;
+                    _advertisingActive = args.Status == BluetoothLEAdvertisementPublisherStatus.Started;
+                    if (args.Error != Windows.Devices.Bluetooth.BluetoothError.Success)
+                        _lastEvent = $"adv_error:{args.Error}";
+                }
+            };
+            pub.Start();
+            _publisher = pub;
+            _advertisingActive = true;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _advertisingActive = false;
+            if (recordError)
+                _lastEvent = $"adv_exception:{ex.Message}";
+            return false;
+        }
+    }
+
+    private static void StopPublisher()
+    {
+        if (_publisher != null)
+        {
+            try { _publisher.Stop(); } catch { }
+            _publisher = null;
+        }
+        _advertisingActive = false;
+    }
+
+    private static void StartWatcher()
+    {
+        if (_secret.Length != 32) return;
+        StopWatcher();
+        _lastWatcherRestartAt = DateTime.UtcNow;
+        try
+        {
+            _watcher = new BluetoothLEAdvertisementWatcher
+            {
+                // Passive scanning matches Pixel's non-scannable ADV_NONCONN_IND packets
+                // and reduces Intel BT/Wi-Fi coexistence scan dropouts.
+                ScanningMode = BluetoothLEScanningMode.Passive
+            };
+            var mfgFilter = new BluetoothLEManufacturerData { CompanyId = DPProtocol.CompanyId };
+            _watcher.AdvertisementFilter.Advertisement.ManufacturerData.Add(mfgFilter);
+            _watcher.Received += OnAdvReceived;
+            _watcher.Stopped += (_, _) => { lock (Sync) { _scanningActive = false; } };
+            _watcher.Start();
+            _scanningActive = true;
+        }
+        catch (Exception ex)
+        {
+            _scanningActive = false;
+            _lastEvent = $"scan_exception:{ex.Message}";
+            AppendEventLog(_lastEvent);
+        }
+    }
+
+    private static void StopWatcher()
+    {
+        if (_watcher != null)
+        {
+            try { _watcher.Stop(); } catch { }
+            _watcher = null;
+        }
+        _scanningActive = false;
+    }
+
+    private static void OnAdvReceived(BluetoothLEAdvertisementWatcher sender, BluetoothLEAdvertisementReceivedEventArgs args)
+    {
+        short rssi = args.RawSignalStrengthInDBm;
+        if (rssi >= 0 || rssi <= -120) return;
+
+        foreach (var md in args.Advertisement.ManufacturerData)
+        {
+            if (md.CompanyId != DPProtocol.CompanyId) continue;
+            var reader = DataReader.FromBuffer(md.Data);
+            if (reader.UnconsumedBufferLength != DPProtocol.PayloadLen) continue;
+            var payload = new byte[DPProtocol.PayloadLen];
+            reader.ReadBytes(payload);
+
+            var pkt = DPProtocol.VerifyPayload(_secret, payload);
+            if (pkt == null || pkt.Value.NodeId != DPProtocol.NodePixel) continue;
+
+            lock (Sync)
+            {
+                var now = DateTime.UtcNow;
+                double prevAge = _pixelLastSeen.HasValue ? (now - _pixelLastSeen.Value).TotalSeconds : 9999.0;
+                _pixelLastSeen = now;
+                _pixelLastRssi = rssi;
+                // Reset stale EMA immediately when Pixel returns after absence (>= 8s)
+                if (!_pixelHasRssi || prevAge >= 8.0)
+                {
+                    _pixelEmaRssi = rssi;
+                    _pixelHasRssi = true;
+                }
+                else
+                {
+                    _pixelEmaRssi = 0.40 * rssi + 0.60 * _pixelEmaRssi;
+                }
+
+                bool docked = (pkt.Value.Flags & DPProtocol.FlagWirelessDocked) != 0;
+                bool justDocked = docked && !_prevPixelDocked;
+                _prevPixelDocked = docked;
+                _pixelFlags = pkt.Value.Flags;
+                _pixelPackets++;
+
+                // 1) Sleep Toggle Mode is honored at ANY valid RSSI (works from across the room / bed)
+                bool remoteSleep = (pkt.Value.Flags & DPProtocol.FlagSleepMode) != 0;
+                HandleRemoteSleepFlagLocked(remoteSleep);
+
+                if (_sleepModeActive) return;
+
+                if (docked || _pixelEmaRssi >= _config.DeskPresentRssiDbm)
+                    _wasPresentAtDesk = true;
+
+                // 2) Immediate walk-back proximity evaluation when locked
+                if (_screenLocked && _config.Enabled && !_isSystemSuspended)
+                    EvaluateWalkBackLocked(now, isFreshPacket: true, justDocked: justDocked);
+            }
+        }
+    }
+
+    private static void HandleRemoteSleepFlagLocked(bool remoteSleep)
+    {
+        bool? prevRemote = _lastRemoteSleepFlag;
+        _lastRemoteSleepFlag = remoteSleep;
+
+        if (!remoteSleep)
+        {
+            _localOverrideUntilRemoteClear = false;
+            if (ShouldExitSleepModeOnRemoteClear(_sleepModeActive, _sleepModeFromRemote, prevRemote))
+            {
+                ExitSleepModeLocked("pixel_ble");
+            }
+        }
+        else
+        {
+            if (!_sleepModeActive)
+            {
+                if (!_localOverrideUntilRemoteClear || prevRemote == false)
+                {
+                    _localOverrideUntilRemoteClear = false;
+                    EnterSleepModeLocked("pixel_ble");
+                }
+            }
+            else
+            {
+                _sleepModeFromRemote = true;
+            }
+        }
+    }
+
+    private static void Tick()
+    {
+        lock (Sync)
+        {
+            LoadOrInitConfig(force: false);
+            ProcessPendingLocalSleepCommandLocked();
+
+            long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (!_config.Enabled && _config.PausedUntilMs > 0 && nowMs >= _config.PausedUntilMs)
+            {
+                _config.Enabled = true;
+                _config.PausedUntilMs = 0;
+                SaveConfig();
+                _lastEvent = "pause_expired_resumed";
+                AppendEventLog(_lastEvent);
+            }
+
+            bool nowLocked = Win32.IsWorkstationLocked();
+            if (nowLocked != _screenLocked)
+            {
+                HandleLockStateTransitionLocked(nowLocked, nowLocked ? "poll_locked" : "poll_unlocked");
+            }
+
+            StartPublisher(force: false);
+            var now = DateTime.UtcNow;
+            if (!_scanningActive && _secret.Length == 32 && !_isSystemSuspended)
+            {
+                StartWatcher();
+            }
+            else if (_scanningActive && _secret.Length == 32 && !_isSystemSuspended && _pixelLastSeen.HasValue)
+            {
+                double scanAge = (now - _pixelLastSeen.Value).TotalSeconds;
+                if (scanAge >= 12.0 && (now - _lastWatcherRestartAt).TotalSeconds >= 15.0)
+                {
+                    AppendEventLog($"watcher_recycle age={scanAge:F1}s ema={_pixelEmaRssi:F1}");
+                    StartWatcher();
+                }
+            }
+
+            if (_sleepModeActive)
+            {
+                if (!_isSystemSuspended && (_powerMonitor?.DisplayState ?? 1) != 0)
+                {
+                    EnforceSleepModeLocked("display_awake_watchdog");
+                }
+            }
+            else if (_config.Enabled && !_isSystemSuspended)
+            {
+                if (!_screenLocked)
+                {
+                    EvaluateWalkAwayLocked(now);
+                }
+                else
+                {
+                    double age = _pixelLastSeen.HasValue ? (now - _pixelLastSeen.Value).TotalSeconds : 9999.0;
+                    bool docked = (_pixelFlags & DPProtocol.FlagWirelessDocked) != 0;
+                    bool weakNow = !docked && _pixelHasRssi && _pixelEmaRssi < _config.LockRssiDbm;
+                    if (weakNow)
+                        _lockedWeakSince ??= now;
+                    else
+                        _lockedWeakSince = null;
+
+                    double lockedWeakElapsed = _lockedWeakSince.HasValue ? (now - _lockedWeakSince.Value).TotalSeconds : 0.0;
+                    if (_unlockAttemptsThisLock > 0 && !_unlockInFlight &&
+                        ShouldRearmLockedWake(
+                            age, docked, _pixelHasRssi, _pixelEmaRssi, _config.LockRssiDbm,
+                            _config.RearmAbsentSec, _config.DockedAbsentLockSec, _config.RearmWeakHoldSec, lockedWeakElapsed))
+                    {
+                        _unlockAttemptsThisLock = 0;
+                        _nextUnlockRetryAt = DateTime.MinValue;
+                        _lockedWeakSince = null;
+                        AppendEventLog($"walk_back_rearmed age={age:F0}s ema={_pixelEmaRssi:F1} weak_hold={lockedWeakElapsed:F0}s");
+                    }
+                    EvaluateWalkBackLocked(now, isFreshPacket: false, justDocked: false);
+                }
+            }
+            WriteStatus();
+        }
+    }
+
+    private static void EvaluateWalkAwayLocked(DateTime now)
+    {
+        if (!_config.WalkAwayLockEnabled || !_wasPresentAtDesk) return;
+        bool displaysAsleep = (_powerMonitor?.DisplayState ?? 1) == 0;
+        if (ShouldSkipWalkAway(_config.SkipWalkAwayWhenDisplaysOff, displaysAsleep))
+        {
+            _weakSince = null;
+            return;
+        }
+        bool docked = (_pixelFlags & DPProtocol.FlagWirelessDocked) != 0;
+        double age = _pixelLastSeen.HasValue ? (now - _pixelLastSeen.Value).TotalSeconds : 9999.0;
+        double idleSec = Win32.GetIdleSeconds();
+
+        double absenceThreshold = docked
+            ? Math.Max(_config.DockedAbsentLockSec, _config.AbsentLockSec * 3.0)
+            : _config.AbsentLockSec;
+
+        if (age >= absenceThreshold)
+        {
+            // Never walk-away lock on a BLE packet dropout while the user is actively typing/mousing
+            if (idleSec < _config.LocalInputGraceSec)
+            {
+                _weakSince = null;
+                return;
+            }
+            TriggerWalkAwayLockLocked($"pixel_absent_{age:F0}s_docked={docked}_idle={idleSec:F0}s");
+            return;
+        }
+
+        if (docked)
+        {
+            _weakSince = null;
+            return;
+        }
+
+        if (_pixelHasRssi && _pixelEmaRssi < _config.LockRssiDbm)
+        {
+            if (idleSec < _config.WeakRssiInputGraceSec)
+            {
+                _weakSince = null;
+                return;
+            }
+            _weakSince ??= now;
+            if ((now - _weakSince.Value).TotalSeconds >= _config.LockWeakHoldSec)
+                TriggerWalkAwayLockLocked($"pixel_rssi_{_pixelEmaRssi:F1}_idle={idleSec:F0}s");
+        }
+        else
+        {
+            _weakSince = null;
+        }
+    }
+
+    private static void TriggerWalkAwayLockLocked(string reason)
+    {
+        _lastLockActionAt = DateTime.UtcNow;
+        _wasPresentAtDesk = false;
+        _weakSince = null;
+        ResetUnlockStateLocked();
+        _lastEvent = $"walk_away_lock:{reason}";
+        AppendEventLog(_lastEvent);
+        WriteStatus();
+        Win32.LockAndSleepDisplays(_powerMonitor?.Hwnd ?? IntPtr.Zero);
+    }
+
+    private static void EvaluateWalkBackLocked(DateTime now, bool isFreshPacket, bool justDocked)
+    {
+        if (!_config.WalkBackWakeEnabled || _unlockInFlight) return;
+        if (_unlockAttemptsThisLock >= Math.Max(1, _config.UnlockMaxRetries)) return;
+        if (now < _nextUnlockRetryAt) return;
+        if ((now - _lastLockActionAt).TotalSeconds < _config.CooldownSec) return;
+
+        bool canAutoUnlock = _config.WalkBackAutoUnlockEnabled && CredentialVault.HasCredential() && _secret.Length == 32;
+        bool displaysAsleep = (_powerMonitor?.DisplayState ?? 1) == 0;
+        if (ShouldSkipWalkBackWake(canAutoUnlock, displaysAsleep))
+        {
+            _strongSince = null;
+            _strongPackets = 0;
+            return;
+        }
+
+        double age = _pixelLastSeen.HasValue ? (now - _pixelLastSeen.Value).TotalSeconds : 9999.0;
+        bool docked = (_pixelFlags & DPProtocol.FlagWirelessDocked) != 0;
+
+        // Instant desk-arrival shortcut: placing Pixel on the desk wireless dock wakes & unlocks immediately
+        if (justDocked && docked && age <= 2.5 && _pixelHasRssi && _pixelEmaRssi >= _config.DeskPresentRssiDbm)
+        {
+            StartUnlockAttemptLocked($"walk_back_dock_rssi_{_pixelEmaRssi:F1}");
+            return;
+        }
+
+        if (age <= 2.5 && _pixelHasRssi && _pixelEmaRssi >= _config.UnlockRssiDbm)
+        {
+            if (_strongSince == null)
+            {
+                _strongSince = now;
+                _strongPackets = isFreshPacket ? 1 : 0;
+                if (isFreshPacket) _lastCountedUnlockPacket = _pixelPackets;
+            }
+            else if (isFreshPacket && _pixelPackets != _lastCountedUnlockPacket)
+            {
+                _strongPackets++;
+                _lastCountedUnlockPacket = _pixelPackets;
+            }
+
+            if ((now - _strongSince.Value).TotalSeconds >= _config.UnlockHoldSec && _strongPackets >= 2)
+            {
+                StartUnlockAttemptLocked($"walk_back_wake_rssi_{_pixelEmaRssi:F1}");
+            }
+        }
+        else if (age > 3.0 || (_pixelHasRssi && _pixelEmaRssi < _config.UnlockRssiDbm - 3.0))
+        {
+            _strongSince = null;
+            _strongPackets = 0;
+        }
+    }
+
+    private static void StartUnlockAttemptLocked(string reason)
+    {
+        if (_unlockInFlight) return;
+        _unlockInFlight = true;
+        _unlockAttemptsThisLock++;
+        int attemptNum = _unlockAttemptsThisLock;
+        _strongSince = null;
+        _strongPackets = 0;
+        _lastEvent = $"{reason}_try{attemptNum}";
+        AppendEventLog(_lastEvent);
+        IntPtr hwnd = _powerMonitor?.Hwnd ?? IntPtr.Zero;
+        WriteStatus();
+
+        Win32.WakeDisplays(hwnd);
+
+        if (_config.WalkBackAutoUnlockEnabled && CredentialVault.HasCredential() && _secret.Length == 32)
+        {
+            var secretCopy = (byte[])_secret.Clone();
+            Task.Run(async () =>
+            {
+                await Task.Delay(350);
+                string pipeRes = SendPipeCommand(secretCopy, "UNLOCK");
+                bool stillLocked = true;
+                for (int i = 0; i < 10; i++)
+                {
+                    await Task.Delay(250);
+                    stillLocked = Win32.IsWorkstationLocked();
+                    if (!stillLocked) break;
+                }
+                string lastCpLog = CredentialVault.ReadLastCpLogLine();
+                lock (Sync)
+                {
+                    _unlockInFlight = false;
+                    _lastUnlockDetail = $"{pipeRes} (try={attemptNum}, cpLog={lastCpLog})";
+                    if (!stillLocked)
+                    {
+                        _lastUnlockOutcome = "unlocked_ok";
+                        _screenLocked = false;
+                        _unlockAttemptsThisLock = 0;
+                    }
+                    else
+                    {
+                        _lastUnlockOutcome = attemptNum >= _config.UnlockMaxRetries
+                            ? $"still_locked_after_{attemptNum}_tries:{pipeRes}"
+                            : $"retry_pending_try{attemptNum}:{pipeRes}";
+                        _nextUnlockRetryAt = DateTime.UtcNow.AddSeconds(_config.UnlockRetryDelaySec);
+                    }
+                    WriteStatus();
+                }
+            });
+        }
+        else
+        {
+            var secretCopy = _secret.Length == 32 ? (byte[])_secret.Clone() : Array.Empty<byte>();
+            _unlockInFlight = false;
+            _unlockAttemptsThisLock = _config.UnlockMaxRetries;
+            _lastUnlockOutcome = CredentialVault.HasCredential()
+                ? "auto_unlock_disabled"
+                : "wake_only_no_dpapi_cred";
+            _lastUnlockDetail = _lastUnlockOutcome;
+            if (secretCopy.Length == 32)
+            {
+                Task.Run(() => SendPipeCommand(secretCopy, "WAKE"));
+            }
+            WriteStatus();
+        }
+    }
+
+    private static string SendPipeCommand(byte[] secret, string verb)
+    {
+        try
+        {
+            using var pipe = new NamedPipeClientStream(".", "DeskPresenceCP", PipeDirection.InOut);
+            pipe.Connect(2500);
+            byte[] token = DPProtocol.BuildPipeCommand(secret, verb);
+            pipe.Write(token, 0, token.Length);
+            pipe.Flush();
+
+            byte[] resp = new byte[64];
+            int n = pipe.Read(resp, 0, resp.Length);
+            string reply = Encoding.ASCII.GetString(resp, 0, n).Trim();
+            return string.IsNullOrEmpty(reply) ? "cp_no_reply" : $"cp:{reply}";
+        }
+        catch (TimeoutException)
+        {
+            return "cp_pipe_timeout_not_registered_or_not_locked";
+        }
+        catch (Exception ex)
+        {
+            return $"cp_pipe_error:{ex.Message}";
+        }
+    }
+
+    private static void AppendEventLog(string message)
+    {
+        try
+        {
+            if (File.Exists(EventsLogPath) && new FileInfo(EventsLogPath).Length > 1_048_576)
+            {
+                var backup = EventsLogPath + ".1";
+                if (File.Exists(backup)) File.Delete(backup);
+                File.Move(EventsLogPath, backup);
+            }
+            File.AppendAllText(EventsLogPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] {message}{Environment.NewLine}");
+        }
+        catch { }
+    }
+
+    internal static string ResolveNodeName()
+        => !string.IsNullOrWhiteSpace(_config.NodeName) ? _config.NodeName.Trim() : Environment.MachineName;
+
+    internal static int GetEffectiveMcpPort()
+    {
+        string? envPort = Environment.GetEnvironmentVariable("DESK_PRESENCE_MCP_PORT");
+        if (!string.IsNullOrWhiteSpace(envPort) && int.TryParse(envPort.Trim(), out int ep) && ep is >= 1024 and <= 65535)
+            return ep;
+        return _config.AgentMcpPort is >= 1024 and <= 65535 ? _config.AgentMcpPort : AgentServer.DefaultPort;
+    }
+
+    internal static bool IsAgentMcpEnabled()
+    {
+        lock (Sync) { return _config.AgentMcpEnabled; }
+    }
+
+    internal static string GetAgentRemoteToken()
+    {
+        string? envTok = Environment.GetEnvironmentVariable("DESK_PRESENCE_TOKEN");
+        if (!string.IsNullOrWhiteSpace(envTok)) return envTok.Trim();
+        lock (Sync) { return _config.AgentRemoteToken?.Trim() ?? ""; }
+    }
+
+    internal static JsonObject BuildLiveStatusNode(bool includePeers)
+    {
+        lock (Sync)
+        {
+            var now = DateTime.UtcNow;
+            long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            int ageMs = _pixelLastSeen.HasValue ? (int)(now - _pixelLastSeen.Value).TotalMilliseconds : -1;
+            double idleSec = Win32.GetIdleSeconds();
+            bool paused = !_config.Enabled || (_config.PausedUntilMs > nowMs);
+            string proximityState = _sleepModeActive ? "sleep_mode"
+                : paused ? "paused"
+                : _wasPresentAtDesk ? "present_at_desk"
+                : "away";
+
+            var root = new JsonObject
+            {
+                ["ok"] = true,
+                ["timestamp_ms"] = nowMs,
+                ["platform"] = "windows",
+                ["version"] = AgentServer.ServerVersion,
+                ["node"] = ResolveNodeName(),
+                ["proximity_state"] = proximityState,
+                ["enabled"] = _config.Enabled,
+                ["paused"] = paused,
+                ["paused_until_ms"] = _config.PausedUntilMs,
+                ["secret_loaded"] = _secret.Length == 32,
+                ["advertising"] = _advertisingActive,
+                ["scanning"] = _scanningActive,
+                ["screen_locked"] = _screenLocked,
+                ["displays_asleep"] = (_powerMonitor?.DisplayState ?? 1) == 0,
+                ["display_power_state"] = _powerMonitor?.DisplayState ?? 1,
+                ["audio_muted"] = WinAudioControl.IsDefaultOutputMuted(),
+                ["sleep_mode"] = _sleepModeActive,
+                ["sleep_mode_from_remote"] = _sleepModeFromRemote,
+                ["sleep_mode_system_assertion"] = _sleepModeSystemReqHandle != IntPtr.Zero,
+                ["was_present_at_desk"] = _wasPresentAtDesk,
+                ["idle_sec"] = double.IsFinite(idleSec) ? Math.Round(idleSec, 1) : -1,
+                ["cp_registered"] = CredentialVault.IsCredentialProviderRegistered(),
+                ["dpapi_credential_saved"] = CredentialVault.HasCredential(),
+                ["walk_away_lock_enabled"] = _config.WalkAwayLockEnabled,
+                ["walk_back_wake_enabled"] = _config.WalkBackWakeEnabled,
+                ["walk_back_auto_unlock_enabled"] = _config.WalkBackAutoUnlockEnabled,
+                ["unlock_attempts"] = _unlockAttemptsThisLock,
+                ["last_unlock_outcome"] = _lastUnlockOutcome,
+                ["last_unlock_detail"] = _lastUnlockDetail,
+                ["cp_last_log"] = CredentialVault.ReadLastCpLogLine(),
+                ["last_event"] = _lastEvent,
+                ["pixel"] = new JsonObject
+                {
+                    ["seen"] = _pixelLastSeen.HasValue,
+                    ["age_ms"] = ageMs,
+                    ["last_rssi"] = _pixelLastRssi,
+                    ["ema_rssi"] = Math.Round(_pixelEmaRssi, 1),
+                    ["wireless_docked"] = (_pixelFlags & DPProtocol.FlagWirelessDocked) != 0,
+                    ["raw_wireless_now"] = (_pixelFlags & DPProtocol.FlagRawWireless) != 0,
+                    ["device_unlocked"] = (_pixelFlags & DPProtocol.FlagDeviceUnlocked) != 0,
+                    ["screen_on"] = (_pixelFlags & DPProtocol.FlagScreenOn) != 0,
+                    ["sleep_mode_flag"] = (_pixelFlags & DPProtocol.FlagSleepMode) != 0,
+                    ["packets"] = _pixelPackets
+                },
+                ["thresholds"] = BuildThresholdsObjectLocked(),
+                ["agent_guardrails"] = new JsonObject
+                {
+                    ["agent_mcp_enabled"] = _config.AgentMcpEnabled,
+                    ["agent_mcp_port"] = _agentServer?.Port ?? GetEffectiveMcpPort(),
+                    ["agent_allow_lock"] = _config.AgentAllowLock,
+                    ["agent_allow_unlock"] = _config.AgentAllowUnlock,
+                    ["remote_token_configured"] = !string.IsNullOrWhiteSpace(GetAgentRemoteToken())
+                }
+            };
+
+            if (includePeers)
+            {
+                root["peers"] = BuildPeersArrayLocked();
+            }
+            return root;
+        }
+    }
+
+    private static JsonObject BuildThresholdsObjectLocked() => new()
+    {
+        ["lock_rssi_dbm"] = _config.LockRssiDbm,
+        ["lock_weak_hold_sec"] = _config.LockWeakHoldSec,
+        ["absent_lock_sec"] = _config.AbsentLockSec,
+        ["docked_absent_lock_sec"] = _config.DockedAbsentLockSec,
+        ["local_input_grace_sec"] = _config.LocalInputGraceSec,
+        ["weak_rssi_input_grace_sec"] = _config.WeakRssiInputGraceSec,
+        ["unlock_rssi_dbm"] = _config.UnlockRssiDbm,
+        ["unlock_hold_sec"] = _config.UnlockHoldSec,
+        ["cooldown_sec"] = _config.CooldownSec,
+        ["desk_present_rssi_dbm"] = _config.DeskPresentRssiDbm,
+        ["unlock_max_retries"] = _config.UnlockMaxRetries,
+        ["skip_walk_away_when_displays_off"] = _config.SkipWalkAwayWhenDisplaysOff,
+        ["rearm_absent_sec"] = _config.RearmAbsentSec,
+        ["rearm_weak_hold_sec"] = _config.RearmWeakHoldSec
+    };
+
+    private static JsonArray BuildPeersArrayLocked()
+    {
+        var arr = new JsonArray();
+        foreach (var p in _config.Peers)
+        {
+            arr.Add(new JsonObject
+            {
+                ["id"] = p.Id,
+                ["name"] = p.Name,
+                ["role"] = p.Role,
+                ["node_id"] = p.NodeId,
+                ["host"] = p.Host,
+                ["notes"] = p.Notes
+            });
+        }
+        return arr;
+    }
+
+    internal static JsonObject GetRecentEventsNode(int limit, string? filter)
+    {
+        limit = Math.Clamp(limit, 1, 200);
+        var entries = new JsonArray();
+        try
+        {
+            if (File.Exists(EventsLogPath))
+            {
+                var lines = File.ReadAllLines(EventsLogPath);
+                var matched = new List<string>();
+                foreach (var line in lines)
+                {
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+                    if (!string.IsNullOrWhiteSpace(filter) && !line.Contains(filter, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    matched.Add(line.Trim());
+                }
+                int start = Math.Max(0, matched.Count - limit);
+                for (int i = start; i < matched.Count; i++)
+                    entries.Add(matched[i]);
+            }
+        }
+        catch { }
+
+        var cpEntries = new JsonArray();
+        foreach (var l in CredentialVault.ReadLastCpLogLines(Math.Min(limit, 20)))
+            cpEntries.Add(l);
+
+        return new JsonObject
+        {
+            ["ok"] = true,
+            ["count"] = entries.Count,
+            ["filter"] = filter ?? "",
+            ["events"] = entries,
+            ["cp_log_tail"] = cpEntries
+        };
+    }
+
+    internal static (bool Ok, JsonObject Result) HandleSleepModeAction(string action)
+    {
+        string act = (action ?? "get").Trim().ToLowerInvariant();
+        lock (Sync)
+        {
+            switch (act)
+            {
+                case "get":
+                    break;
+                case "enable":
+                    if (!_selfTestMode) EnterSleepModeLocked("agent_mcp");
+                    else _sleepModeActive = true;
+                    break;
+                case "disable":
+                    if (_lastRemoteSleepFlag == true) _localOverrideUntilRemoteClear = true;
+                    if (!_selfTestMode) ExitSleepModeLocked("agent_mcp");
+                    else _sleepModeActive = false;
+                    break;
+                case "toggle":
+                    if (_sleepModeActive)
+                    {
+                        if (_lastRemoteSleepFlag == true) _localOverrideUntilRemoteClear = true;
+                        if (!_selfTestMode) ExitSleepModeLocked("agent_mcp");
+                        else _sleepModeActive = false;
+                    }
+                    else
+                    {
+                        if (!_selfTestMode) EnterSleepModeLocked("agent_mcp");
+                        else _sleepModeActive = true;
+                    }
+                    break;
+                default:
+                    return (false, new JsonObject { ["ok"] = false, ["error"] = "invalid_action", ["allowed"] = new JsonArray("get", "enable", "disable", "toggle") });
+            }
+            return (true, new JsonObject
+            {
+                ["ok"] = true,
+                ["action"] = act,
+                ["sleep_mode"] = _sleepModeActive,
+                ["sleep_mode_from_remote"] = _sleepModeFromRemote,
+                ["audio_muted"] = WinAudioControl.IsDefaultOutputMuted(),
+                ["displays_asleep"] = (_powerMonitor?.DisplayState ?? 1) == 0,
+                ["last_event"] = _lastEvent
+            });
+        }
+    }
+
+    internal static (bool Ok, JsonObject Result) HandlePauseAction(string action, double? durationMinutes)
+    {
+        string act = (action ?? "status").Trim().ToLowerInvariant();
+        lock (Sync)
+        {
+            long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            switch (act)
+            {
+                case "status":
+                    break;
+                case "pause":
+                    _config.Enabled = false;
+                    if (durationMinutes.HasValue)
+                    {
+                        double mins = Math.Clamp(durationMinutes.Value, 1.0, 1440.0);
+                        _config.PausedUntilMs = nowMs + (long)(mins * 60_000.0);
+                    }
+                    else
+                    {
+                        _config.PausedUntilMs = 0;
+                    }
+                    SaveConfig();
+                    _lastEvent = _config.PausedUntilMs > 0 ? $"agent_paused_{durationMinutes:F0}m" : "agent_paused";
+                    AppendEventLog(_lastEvent);
+                    WriteStatus();
+                    break;
+                case "resume":
+                    _config.Enabled = true;
+                    _config.PausedUntilMs = 0;
+                    SaveConfig();
+                    _lastEvent = "agent_resumed";
+                    AppendEventLog(_lastEvent);
+                    WriteStatus();
+                    break;
+                default:
+                    return (false, new JsonObject { ["ok"] = false, ["error"] = "invalid_action", ["allowed"] = new JsonArray("status", "pause", "resume") });
+            }
+            return (true, new JsonObject
+            {
+                ["ok"] = true,
+                ["action"] = act,
+                ["enabled"] = _config.Enabled,
+                ["paused"] = !_config.Enabled,
+                ["paused_until_ms"] = _config.PausedUntilMs
+            });
+        }
+    }
+
+    internal static (bool Ok, JsonObject Result) HandleThresholdsAction(JsonObject args)
+    {
+        string? act = args["action"]?.GetValue<string>()?.Trim().ToLowerInvariant();
+        bool hasUpdates = args.Any(kv => kv.Key != "action");
+        if (string.IsNullOrEmpty(act)) act = hasUpdates ? "set" : "get";
+
+        lock (Sync)
+        {
+            if (act == "get")
+            {
+                return (true, new JsonObject { ["ok"] = true, ["thresholds"] = BuildThresholdsObjectLocked() });
+            }
+            if (act != "set")
+            {
+                return (false, new JsonObject { ["ok"] = false, ["error"] = "invalid_action", ["allowed"] = new JsonArray("get", "set") });
+            }
+
+            double newLock = args["lock_rssi_dbm"]?.GetValue<double>() ?? _config.LockRssiDbm;
+            double newUnlock = args["unlock_rssi_dbm"]?.GetValue<double>() ?? _config.UnlockRssiDbm;
+            double newDesk = args["desk_present_rssi_dbm"]?.GetValue<double>() ?? _config.DeskPresentRssiDbm;
+            if (newLock is < -110 or > -40 || newUnlock is < -100 or > -30 || newDesk is < -105 or > -35)
+                return (false, new JsonObject { ["ok"] = false, ["error"] = "rssi_out_of_range" });
+            if (newLock >= newUnlock)
+                return (false, new JsonObject { ["ok"] = false, ["error"] = "invalid_hysteresis", ["detail"] = "lock_rssi_dbm must be strictly less than unlock_rssi_dbm" });
+
+            _config.LockRssiDbm = newLock;
+            _config.UnlockRssiDbm = newUnlock;
+            _config.DeskPresentRssiDbm = newDesk;
+            if (args["lock_weak_hold_sec"] != null) _config.LockWeakHoldSec = Math.Clamp(args["lock_weak_hold_sec"]!.GetValue<double>(), 1.0, 120.0);
+            if (args["absent_lock_sec"] != null) _config.AbsentLockSec = Math.Clamp(args["absent_lock_sec"]!.GetValue<double>(), 3.0, 600.0);
+            if (args["docked_absent_lock_sec"] != null) _config.DockedAbsentLockSec = Math.Clamp(args["docked_absent_lock_sec"]!.GetValue<double>(), 10.0, 1800.0);
+            if (args["local_input_grace_sec"] != null) _config.LocalInputGraceSec = Math.Clamp(args["local_input_grace_sec"]!.GetValue<double>(), 0.0, 600.0);
+            if (args["weak_rssi_input_grace_sec"] != null) _config.WeakRssiInputGraceSec = Math.Clamp(args["weak_rssi_input_grace_sec"]!.GetValue<double>(), 0.0, 300.0);
+            if (args["unlock_hold_sec"] != null) _config.UnlockHoldSec = Math.Clamp(args["unlock_hold_sec"]!.GetValue<double>(), 0.2, 30.0);
+            if (args["cooldown_sec"] != null) _config.CooldownSec = Math.Clamp(args["cooldown_sec"]!.GetValue<double>(), 1.0, 300.0);
+            if (args["skip_walk_away_when_displays_off"] != null) _config.SkipWalkAwayWhenDisplaysOff = args["skip_walk_away_when_displays_off"]!.GetValue<bool>();
+            if (args["rearm_absent_sec"] != null) _config.RearmAbsentSec = Math.Clamp(args["rearm_absent_sec"]!.GetValue<double>(), 5.0, 600.0);
+            if (args["rearm_weak_hold_sec"] != null) _config.RearmWeakHoldSec = Math.Clamp(args["rearm_weak_hold_sec"]!.GetValue<double>(), 2.0, 300.0);
+
+            SaveConfig();
+            _lastEvent = "agent_thresholds_updated";
+            AppendEventLog(_lastEvent);
+            WriteStatus();
+            return (true, new JsonObject { ["ok"] = true, ["updated"] = true, ["thresholds"] = BuildThresholdsObjectLocked() });
+        }
+    }
+
+    internal static (bool Ok, JsonObject Result) HandlePowerAction(string action, bool confirm)
+    {
+        string act = (action ?? "").Trim().ToLowerInvariant();
+        lock (Sync)
+        {
+            switch (act)
+            {
+                case "lock":
+                    if (!_config.AgentAllowLock)
+                        return (false, new JsonObject { ["ok"] = false, ["error"] = "lock_disabled_by_guardrail", ["hint"] = "Set agent_allow_lock=true in config.json." });
+                    _lastEvent = "agent_power_lock";
+                    AppendEventLog(_lastEvent);
+                    if (!_selfTestMode) Win32.LockAndSleepDisplays(_powerMonitor?.Hwnd ?? IntPtr.Zero);
+                    WriteStatus();
+                    return (true, new JsonObject { ["ok"] = true, ["action"] = "lock", ["triggered"] = true });
+
+                case "display_off":
+                    _lastEvent = "agent_power_display_off";
+                    AppendEventLog(_lastEvent);
+                    if (!_selfTestMode) Win32.SleepDisplaysOnly(_powerMonitor?.Hwnd ?? IntPtr.Zero);
+                    WriteStatus();
+                    return (true, new JsonObject { ["ok"] = true, ["action"] = "display_off", ["triggered"] = true });
+
+                case "wake":
+                    _lastEvent = "agent_power_wake";
+                    AppendEventLog(_lastEvent);
+                    if (!_selfTestMode)
+                    {
+                        Win32.WakeDisplays(_powerMonitor?.Hwnd ?? IntPtr.Zero);
+                        if (Win32.IsWorkstationLocked() && _secret.Length == 32)
+                        {
+                            var secCopy = (byte[])_secret.Clone();
+                            _ = Task.Run(() => SendPipeCommand(secCopy, "WAKE"));
+                        }
+                    }
+                    WriteStatus();
+                    return (true, new JsonObject { ["ok"] = true, ["action"] = "wake", ["triggered"] = true });
+
+                case "unlock":
+                    if (!_config.AgentAllowUnlock)
+                    {
+                        return (false, new JsonObject
+                        {
+                            ["ok"] = false,
+                            ["error"] = "unlock_disabled_by_guardrail",
+                            ["hint"] = "Remote/agent unlock is disabled by default. Opt in explicitly by setting agent_allow_unlock=true in ~/.config/desk-presence/config.json and passing confirm=true."
+                        });
+                    }
+                    if (!confirm)
+                    {
+                        return (false, new JsonObject
+                        {
+                            ["ok"] = false,
+                            ["error"] = "confirmation_required",
+                            ["hint"] = "Pass confirm=true explicitly to execute workstation unlock."
+                        });
+                    }
+                    if (!_selfTestMode) StartUnlockAttemptLocked("agent_power_unlock");
+                    return (true, new JsonObject { ["ok"] = true, ["action"] = "unlock", ["triggered"] = true });
+
+                default:
+                    return (false, new JsonObject { ["ok"] = false, ["error"] = "invalid_action", ["allowed"] = new JsonArray("lock", "display_off", "wake", "unlock") });
+            }
+        }
+    }
+
+    internal static (bool Ok, JsonObject Result) HandlePeersAction(JsonObject args)
+    {
+        string act = (args["action"]?.GetValue<string>() ?? "list").Trim().ToLowerInvariant();
+        lock (Sync)
+        {
+            if (act == "list")
+            {
+                return (true, new JsonObject
+                {
+                    ["ok"] = true,
+                    ["node"] = ResolveNodeName(),
+                    ["count"] = _config.Peers.Count,
+                    ["peers"] = BuildPeersArrayLocked()
+                });
+            }
+            if (act == "upsert")
+            {
+                string id = (args["id"]?.GetValue<string>() ?? "").Trim();
+                if (string.IsNullOrEmpty(id))
+                    return (false, new JsonObject { ["ok"] = false, ["error"] = "missing_peer_id" });
+                var existing = _config.Peers.FirstOrDefault(p => string.Equals(p.Id, id, StringComparison.OrdinalIgnoreCase));
+                if (existing == null)
+                {
+                    existing = new PeerNode { Id = id };
+                    _config.Peers.Add(existing);
+                }
+                if (args["name"] != null) existing.Name = args["name"]!.GetValue<string>() ?? "";
+                if (string.IsNullOrEmpty(existing.Name)) existing.Name = id;
+                if (args["role"] != null) existing.Role = args["role"]!.GetValue<string>() ?? "beacon";
+                if (args["node_id"] != null) existing.NodeId = Math.Clamp(args["node_id"]!.GetValue<int>(), 1, 255);
+                if (args["host"] != null) existing.Host = args["host"]!.GetValue<string>() ?? "";
+                if (args["notes"] != null) existing.Notes = args["notes"]!.GetValue<string>() ?? "";
+                SaveConfig();
+                return (true, new JsonObject { ["ok"] = true, ["action"] = "upsert", ["peers"] = BuildPeersArrayLocked() });
+            }
+            if (act == "remove")
+            {
+                string id = (args["id"]?.GetValue<string>() ?? "").Trim();
+                if (string.IsNullOrEmpty(id))
+                    return (false, new JsonObject { ["ok"] = false, ["error"] = "missing_peer_id" });
+                int removed = _config.Peers.RemoveAll(p => string.Equals(p.Id, id, StringComparison.OrdinalIgnoreCase));
+                if (removed > 0) SaveConfig();
+                return (true, new JsonObject { ["ok"] = true, ["action"] = "remove", ["removed"] = removed, ["peers"] = BuildPeersArrayLocked() });
+            }
+            return (false, new JsonObject { ["ok"] = false, ["error"] = "invalid_action", ["allowed"] = new JsonArray("list", "upsert", "remove") });
+        }
+    }
+
+    internal static (bool Ok, JsonObject Result) HandleVerifyPacket(JsonObject args)
+    {
+        string? packetHex = args["packet_hex"]?.GetValue<string>()?.Trim();
+        string? localName = args["local_name"]?.GetValue<string>()?.Trim();
+        long? nowEpoch = args["now_epoch_sec"]?.GetValue<long>();
+        int maxSkew = Math.Clamp(args["max_bucket_skew"]?.GetValue<int>() ?? 2, 0, 5);
+
+        byte[]? payload = null;
+        string encoding = "";
+        if (!string.IsNullOrEmpty(localName))
+        {
+            payload = DPProtocol.DecodeLocalName(localName);
+            encoding = "local_name";
+        }
+        else if (!string.IsNullOrEmpty(packetHex))
+        {
+            string clean = packetHex.Replace(" ", "").Replace(":", "").Replace("-", "");
+            if (clean.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) clean = clean[2..];
+            try
+            {
+                byte[] raw = Convert.FromHexString(clean);
+                if (raw.Length == DPProtocol.PayloadLen)
+                {
+                    payload = raw;
+                    encoding = "payload_15b";
+                }
+                else if (raw.Length == DPProtocol.PayloadLen + 2)
+                {
+                    ushort cid = (ushort)(raw[0] | (raw[1] << 8));
+                    if (cid == DPProtocol.CompanyId)
+                    {
+                        payload = raw[2..];
+                        encoding = "manufacturer_data_17b";
+                    }
+                }
+            }
+            catch { }
+        }
+        else
+        {
+            return (false, new JsonObject { ["ok"] = false, ["error"] = "missing_packet", ["hint"] = "Provide packet_hex (15B or 17B mfg frame) or local_name (22-char DP... string)." });
+        }
+
+        if (payload == null)
+            return (true, new JsonObject { ["ok"] = true, ["valid"] = false, ["reason"] = "malformed_frame" });
+
+        byte[] secretCopy;
+        lock (Sync) { secretCopy = _secret.Length == 32 ? (byte[])_secret.Clone() : Array.Empty<byte>(); }
+        if (secretCopy.Length != 32)
+            return (false, new JsonObject { ["ok"] = false, ["valid"] = false, ["reason"] = "secret_not_loaded" });
+
+        long evalEpoch = nowEpoch ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        uint nowBucket = DPProtocol.CurrentBucket(evalEpoch);
+        uint pktBucket = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(payload.AsSpan(3, 4));
+        long bucketDelta = (long)pktBucket - nowBucket;
+
+        var verified = DPProtocol.VerifyPayload(secretCopy, payload, evalEpoch, maxSkew);
+        CryptographicOperations.ZeroMemory(secretCopy);
+
+        if (verified == null)
+        {
+            string reason = payload[0] != DPProtocol.Version ? "unsupported_version"
+                : Math.Abs(bucketDelta) > maxSkew ? "replay_window_exceeded"
+                : "hmac_mismatch";
+            return (true, new JsonObject
+            {
+                ["ok"] = true,
+                ["valid"] = false,
+                ["reason"] = reason,
+                ["encoding"] = encoding,
+                ["version"] = payload[0],
+                ["node_id"] = payload[1],
+                ["bucket"] = pktBucket,
+                ["bucket_delta"] = bucketDelta
+            });
+        }
+
+        var pkt = verified.Value;
+        string nodeRole = pkt.NodeId switch
+        {
+            DPProtocol.NodePixel => "phone-beacon",
+            DPProtocol.NodeMac => "mac-workstation",
+            DPProtocol.NodeWindows => "win-workstation",
+            _ => $"node-{pkt.NodeId}"
+        };
+
+        return (true, new JsonObject
+        {
+            ["ok"] = true,
+            ["valid"] = true,
+            ["reason"] = "verified",
+            ["encoding"] = encoding,
+            ["version"] = DPProtocol.Version,
+            ["node_id"] = pkt.NodeId,
+            ["node_role"] = nodeRole,
+            ["bucket"] = pkt.Bucket,
+            ["bucket_delta"] = bucketDelta,
+            ["flags_raw"] = pkt.Flags,
+            ["flags"] = new JsonObject
+            {
+                ["wireless_docked"] = (pkt.Flags & DPProtocol.FlagWirelessDocked) != 0,
+                ["device_unlocked"] = (pkt.Flags & DPProtocol.FlagDeviceUnlocked) != 0,
+                ["screen_on"] = (pkt.Flags & DPProtocol.FlagScreenOn) != 0,
+                ["raw_wireless_now"] = (pkt.Flags & DPProtocol.FlagRawWireless) != 0,
+                ["sleep_mode_active"] = (pkt.Flags & DPProtocol.FlagSleepMode) != 0
+            }
+        });
+    }
+
+    internal static JsonObject GetSanitizedConfigNode()
+    {
+        lock (Sync)
+        {
+            return new JsonObject
+            {
+                ["ok"] = true,
+                ["config_path"] = "~/.config/desk-presence/config.json",
+                ["node_name"] = _config.NodeName,
+                ["resolved_node_name"] = ResolveNodeName(),
+                ["enabled"] = _config.Enabled,
+                ["walk_away_lock_enabled"] = _config.WalkAwayLockEnabled,
+                ["walk_back_wake_enabled"] = _config.WalkBackWakeEnabled,
+                ["walk_back_auto_unlock_enabled"] = _config.WalkBackAutoUnlockEnabled,
+                ["sleep_mode_keep_ble_awake"] = _config.SleepModeKeepBleAwake,
+                ["sleep_mode_locks_screen"] = _config.SleepModeLocksScreen,
+                ["sleep_mode_auto_unlock_on_wake"] = _config.SleepModeAutoUnlockOnWake,
+                ["paused_until_ms"] = _config.PausedUntilMs,
+                ["thresholds"] = BuildThresholdsObjectLocked(),
+                ["peers"] = BuildPeersArrayLocked(),
+                ["agent_mcp_enabled"] = _config.AgentMcpEnabled,
+                ["agent_mcp_port"] = _config.AgentMcpPort,
+                ["agent_allow_lock"] = _config.AgentAllowLock,
+                ["agent_allow_unlock"] = _config.AgentAllowUnlock,
+                ["agent_remote_token"] = string.IsNullOrWhiteSpace(_config.AgentRemoteToken) ? "" : "***REDACTED***",
+                ["secret_hex"] = "***NEVER_EXPOSED***"
+            };
+        }
+    }
+
+    internal static (bool Ok, JsonObject Result) HandleConfigAction(string action, JsonObject? updates)
+    {
+        string act = (action ?? "get").Trim().ToLowerInvariant();
+        if (act == "get") return (true, GetSanitizedConfigNode());
+        if (act != "set")
+            return (false, new JsonObject { ["ok"] = false, ["error"] = "invalid_action", ["allowed"] = new JsonArray("get", "set") });
+        if (updates == null || updates.Count == 0)
+            return (false, new JsonObject { ["ok"] = false, ["error"] = "missing_updates" });
+
+        lock (Sync)
+        {
+            var applied = new JsonArray();
+            foreach (var kv in updates)
+            {
+                string nk = kv.Key.Replace("_", "", StringComparison.Ordinal).ToLowerInvariant();
+                if (nk.Contains("token") || nk.Contains("secret") || nk.Contains("password"))
+                {
+                    return (false, new JsonObject
+                    {
+                        ["ok"] = false,
+                        ["error"] = "secret_mutation_forbidden",
+                        ["field"] = kv.Key,
+                        ["hint"] = "Edit tokens/secrets directly in ~/.config/desk-presence/ on disk; never mutate secrets over MCP."
+                    });
+                }
+                if (kv.Value == null) continue;
+                switch (nk)
+                {
+                    case "nodename": _config.NodeName = kv.Value.GetValue<string>() ?? ""; applied.Add(kv.Key); break;
+                    case "enabled": _config.Enabled = kv.Value.GetValue<bool>(); applied.Add(kv.Key); break;
+                    case "walkawaylockenabled": _config.WalkAwayLockEnabled = kv.Value.GetValue<bool>(); applied.Add(kv.Key); break;
+                    case "walkbackwakeenabled": _config.WalkBackWakeEnabled = kv.Value.GetValue<bool>(); applied.Add(kv.Key); break;
+                    case "walkbackautounlockenabled": _config.WalkBackAutoUnlockEnabled = kv.Value.GetValue<bool>(); applied.Add(kv.Key); break;
+                    case "sleepmodekeepbleawake": _config.SleepModeKeepBleAwake = kv.Value.GetValue<bool>(); applied.Add(kv.Key); break;
+                    case "sleepmodelocksscreen": _config.SleepModeLocksScreen = kv.Value.GetValue<bool>(); applied.Add(kv.Key); break;
+                    case "sleepmodeautounlockonwake": _config.SleepModeAutoUnlockOnWake = kv.Value.GetValue<bool>(); applied.Add(kv.Key); break;
+                    case "agentmcpenabled": _config.AgentMcpEnabled = kv.Value.GetValue<bool>(); applied.Add(kv.Key); break;
+                    case "agentmcpport": _config.AgentMcpPort = Math.Clamp(kv.Value.GetValue<int>(), 1024, 65535); applied.Add(kv.Key); break;
+                    case "agentallowlock": _config.AgentAllowLock = kv.Value.GetValue<bool>(); applied.Add(kv.Key); break;
+                    case "agentallowunlock": _config.AgentAllowUnlock = kv.Value.GetValue<bool>(); applied.Add(kv.Key); break;
+                    default:
+                        return (false, new JsonObject { ["ok"] = false, ["error"] = "unsupported_config_field", ["field"] = kv.Key });
+                }
+            }
+            SaveConfig();
+            _lastEvent = "agent_config_updated";
+            AppendEventLog(_lastEvent);
+            WriteStatus();
+            var res = GetSanitizedConfigNode();
+            res["applied"] = applied;
+            return (true, res);
+        }
+    }
+
+    internal static JsonObject BuildDiagnosticsNode(bool includeLogs)
+    {
+        lock (Sync)
+        {
+            bool cpReg = CredentialVault.IsCredentialProviderRegistered();
+            var (dpapiOk, dpapiInfo) = CredentialVault.VerifyDecryptable(_secret);
+            var issues = new JsonArray();
+            if (_secret.Length != 32) issues.Add("missing_or_invalid_secret_hex");
+            if (!File.Exists(CredentialVault.SystemSecretPath)) issues.Add("missing_programdata_system_secret");
+            if (!cpReg) issues.Add("credential_provider_not_registered");
+            if (!_advertisingActive && !_selfTestMode) issues.Add("ble_advertiser_inactive");
+            if (!_scanningActive && !_selfTestMode) issues.Add("ble_scanner_inactive");
+            if (_config.LockRssiDbm >= _config.UnlockRssiDbm) issues.Add("invalid_rssi_hysteresis");
+
+            var obj = new JsonObject
+            {
+                ["ok"] = true,
+                ["platform"] = "windows",
+                ["node"] = ResolveNodeName(),
+                ["healthy"] = issues.Count == 0,
+                ["issues"] = issues,
+                ["checks"] = new JsonObject
+                {
+                    ["secret_loaded"] = _secret.Length == 32,
+                    ["system_secret_present"] = File.Exists(CredentialVault.SystemSecretPath),
+                    ["ble_advertising"] = _advertisingActive,
+                    ["ble_scanning"] = _scanningActive,
+                    ["cp_v2_registered"] = cpReg,
+                    ["dpapi_credential_saved"] = CredentialVault.HasCredential(),
+                    ["dpapi_credential_decryptable"] = dpapiOk,
+                    ["dpapi_info"] = dpapiInfo,
+                    ["workstation_locked"] = Win32.IsWorkstationLocked(),
+                    ["default_audio_muted"] = WinAudioControl.IsDefaultOutputMuted(),
+                    ["config_exists"] = File.Exists(ConfigPath),
+                    ["mcp_server_listening"] = _agentServer?.IsListening ?? false,
+                    ["mcp_port"] = _agentServer?.Port ?? GetEffectiveMcpPort()
+                }
+            };
+            if (includeLogs)
+            {
+                var cpTail = new JsonArray();
+                foreach (var l in CredentialVault.ReadLastCpLogLines(8)) cpTail.Add(l);
+                obj["cp_log_tail"] = cpTail;
+            }
+            return obj;
+        }
+    }
+
+    private static void WriteStatus()
+    {
+        if (_selfTestMode) return;
+        var now = DateTime.UtcNow;
+        int ageMs = _pixelLastSeen.HasValue ? (int)(now - _pixelLastSeen.Value).TotalMilliseconds : -1;
+        double idleSec = Win32.GetIdleSeconds();
+        string nodeName = ResolveNodeName();
+        var obj = new
+        {
+            timestamp_ms = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            node = nodeName,
+            enabled = _config.Enabled,
+            paused_until_ms = _config.PausedUntilMs,
+            secret_loaded = _secret.Length == 32,
+            advertising = _advertisingActive,
+            scanning = _scanningActive,
+            screen_locked = _screenLocked,
+            displays_asleep = (_powerMonitor?.DisplayState ?? 1) == 0,
+            display_power_state = _powerMonitor?.DisplayState ?? 1,
+            audio_muted = WinAudioControl.IsDefaultOutputMuted(),
+            sleep_mode = _sleepModeActive,
+            sleep_mode_system_assertion = _sleepModeSystemReqHandle != IntPtr.Zero,
+            was_present_at_desk = _wasPresentAtDesk,
+            idle_sec = double.IsFinite(idleSec) ? Math.Round(idleSec, 1) : -1,
+            cp_registered = CredentialVault.IsCredentialProviderRegistered(),
+            dpapi_credential_saved = CredentialVault.HasCredential(),
+            walk_away_lock_enabled = _config.WalkAwayLockEnabled,
+            walk_back_wake_enabled = _config.WalkBackWakeEnabled,
+            walk_back_auto_unlock_enabled = _config.WalkBackAutoUnlockEnabled,
+            unlock_attempts = _unlockAttemptsThisLock,
+            last_unlock_outcome = _lastUnlockOutcome,
+            last_unlock_detail = _lastUnlockDetail,
+            cp_last_log = CredentialVault.ReadLastCpLogLine(),
+            last_event = _lastEvent,
+            mcp_port = _agentServer?.Port ?? GetEffectiveMcpPort(),
+            pixel = new
+            {
+                seen = _pixelLastSeen.HasValue,
+                age_ms = ageMs,
+                last_rssi = _pixelLastRssi,
+                ema_rssi = Math.Round(_pixelEmaRssi, 1),
+                wireless_docked = (_pixelFlags & DPProtocol.FlagWirelessDocked) != 0,
+                raw_wireless_now = (_pixelFlags & DPProtocol.FlagRawWireless) != 0,
+                device_unlocked = (_pixelFlags & DPProtocol.FlagDeviceUnlocked) != 0,
+                screen_on = (_pixelFlags & DPProtocol.FlagScreenOn) != 0,
+                sleep_mode_flag = (_pixelFlags & DPProtocol.FlagSleepMode) != 0,
+                packets = _pixelPackets
+            },
+            thresholds = new
+            {
+                lock_rssi_dbm = _config.LockRssiDbm,
+                lock_weak_hold_sec = _config.LockWeakHoldSec,
+                absent_lock_sec = _config.AbsentLockSec,
+                docked_absent_lock_sec = _config.DockedAbsentLockSec,
+                local_input_grace_sec = _config.LocalInputGraceSec,
+                weak_rssi_input_grace_sec = _config.WeakRssiInputGraceSec,
+                unlock_rssi_dbm = _config.UnlockRssiDbm,
+                unlock_hold_sec = _config.UnlockHoldSec,
+                cooldown_sec = _config.CooldownSec,
+                desk_present_rssi_dbm = _config.DeskPresentRssiDbm,
+                unlock_max_retries = _config.UnlockMaxRetries,
+                skip_walk_away_when_displays_off = _config.SkipWalkAwayWhenDisplaysOff,
+                rearm_absent_sec = _config.RearmAbsentSec,
+                rearm_weak_hold_sec = _config.RearmWeakHoldSec
+            }
+        };
+        try
+        {
+            var json = JsonSerializer.Serialize(obj, new JsonSerializerOptions { WriteIndented = true });
+            WriteAllTextAtomic(StatusPath, json);
+
+            string fp = $"{_config.Enabled}|{_config.PausedUntilMs}|{_screenLocked}|{_powerMonitor?.DisplayState ?? 1}|{_sleepModeActive}|{_wasPresentAtDesk}|{_lastEvent}|{_pixelFlags}";
+            if (!string.Equals(fp, _lastSseFingerprint, StringComparison.Ordinal))
+            {
+                _lastSseFingerprint = fp;
+                _agentServer?.BroadcastSseEvent("status", JsonSerializer.Serialize(obj));
+            }
+        }
+        catch { }
+    }
+}

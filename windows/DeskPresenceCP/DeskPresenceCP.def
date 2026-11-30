@@ -1,0 +1,4 @@
+LIBRARY DeskPresenceCP
+EXPORTS
+    DllCanUnloadNow     PRIVATE
+    DllGetClassObject   PRIVATE

@@ -1,0 +1,965 @@
+package us.thisness.deskbeacon;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.app.KeyguardManager;
+import android.app.admin.DevicePolicyManager;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothManager;
+import android.bluetooth.le.AdvertiseData;
+import android.bluetooth.le.AdvertisingSet;
+import android.bluetooth.le.AdvertisingSetCallback;
+import android.bluetooth.le.AdvertisingSetParameters;
+import android.bluetooth.le.BluetoothLeAdvertiser;
+import android.bluetooth.le.BluetoothLeScanner;
+import android.bluetooth.le.ScanCallback;
+import android.bluetooth.le.ScanFilter;
+import android.bluetooth.le.ScanRecord;
+import android.bluetooth.le.ScanResult;
+import android.bluetooth.le.ScanSettings;
+import android.content.BroadcastReceiver;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.content.pm.ServiceInfo;
+import android.graphics.drawable.Icon;
+import android.hardware.Sensor;
+import android.hardware.SensorManager;
+import android.hardware.TriggerEvent;
+import android.hardware.TriggerEventListener;
+import android.os.BatteryManager;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.os.SystemClock;
+import android.provider.Settings;
+import android.util.Log;
+
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.Locale;
+
+public class DeskBeaconService extends Service {
+    private static final String TAG = "DeskBeacon";
+    private static final String CHANNEL_ID = "deskbeacon_status";
+    private static final int NOTIF_ID = 4301;
+
+    private static final String PREFS_NAME = "deskbeacon_prefs";
+    private static final String KEY_SLEEP_MODE = "sleep_mode";
+    private static final String KEY_SLEEP_MODE_CHANGED_MS = "sleep_mode_changed_ms";
+    private static final String KEY_PROXIMAL_PEERS = "proximal_peers";
+
+    public static final String ACTION_TOGGLE_PAUSE = "us.thisness.deskbeacon.TOGGLE_PAUSE";
+    public static final String ACTION_RELOAD_CONFIG = "us.thisness.deskbeacon.RELOAD_CONFIG";
+    public static final String ACTION_TOGGLE_SLEEP_MODE = "us.thisness.deskbeacon.TOGGLE_SLEEP_MODE";
+    public static final String ACTION_SET_SLEEP_MODE = "us.thisness.deskbeacon.SET_SLEEP_MODE";
+    public static final String EXTRA_SLEEP_MODE = "sleep_mode";
+    public static final String ACTION_STATUS_UPDATED = "us.thisness.deskbeacon.STATUS_UPDATED";
+
+    public static void start(Context ctx) {
+        Intent i = new Intent(ctx, DeskBeaconService.class);
+        try {
+            ctx.startForegroundService(i);
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to start foreground service", e);
+        }
+    }
+
+    public static void toggleSleepMode(Context ctx) {
+        Intent i = new Intent(ctx, DeskBeaconService.class);
+        i.setAction(ACTION_TOGGLE_SLEEP_MODE);
+        try {
+            ctx.startForegroundService(i);
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to send toggle sleep mode", e);
+        }
+    }
+
+    public static void setSleepMode(Context ctx, boolean active) {
+        Intent i = new Intent(ctx, DeskBeaconService.class);
+        i.setAction(ACTION_SET_SLEEP_MODE);
+        i.putExtra(EXTRA_SLEEP_MODE, active);
+        try {
+            ctx.startForegroundService(i);
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to send set sleep mode", e);
+        }
+    }
+
+    private static SharedPreferences dpPrefs(Context ctx) {
+        return ctx.createDeviceProtectedStorageContext()
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+    }
+
+    public static boolean isSleepModeActive(Context ctx) {
+        return dpPrefs(ctx).getBoolean(KEY_SLEEP_MODE, false);
+    }
+
+    public static int getProximalPeerCount(Context ctx) {
+        return dpPrefs(ctx).getInt(KEY_PROXIMAL_PEERS, 0);
+    }
+
+    private static final class PeerState {
+        long lastSeenElapsedMs = 0L;
+        int lastRssi = -127;
+        double emaRssi = -127.0;
+        boolean hasRssi = false;
+        int flags = 0;
+        long verifiedPackets = 0L;
+
+        void record(int rssi, int pktFlags, long nowElapsed) {
+            boolean stale = lastSeenElapsedMs == 0L || (nowElapsed - lastSeenElapsedMs) >= 8_000L;
+            lastSeenElapsedMs = nowElapsed;
+            lastRssi = rssi;
+            if (!hasRssi || stale) {
+                emaRssi = rssi;
+                hasRssi = true;
+            } else {
+                emaRssi = 0.45 * rssi + 0.55 * emaRssi;
+            }
+            flags = pktFlags;
+            verifiedPackets++;
+        }
+
+        boolean isProximal(long nowElapsed, long staleMs, int thresholdDbm) {
+            return hasRssi
+                    && lastSeenElapsedMs > 0
+                    && (nowElapsed - lastSeenElapsedMs) <= staleMs
+                    && emaRssi >= thresholdDbm;
+        }
+    }
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private byte[] secretKey;
+
+    // Config (overridable via external config.json)
+    private boolean enabled = true;
+    private int dockUnlockRssiDbm = -78;
+    private long peerStaleMs = 20_000L;
+    private int extendedTimeoutMs = 86_400_000; // 24 hours
+    private int normalTimeoutMs = 5_000;        // 5 seconds
+    private long trickleHysteresisMs = 300_000L; // 5 min when >= 98% & stationary
+    private boolean keepScreenAwakeFallback = false;
+    private String macNodeName = "mac-workstation";
+    private String windowsNodeName = "win-workstation";
+
+    // Live device state
+    private boolean sleepMode = false;
+    private long sleepModeChangedMs = 0L;
+    private int lastWidgetPeerCount = -1;
+    private boolean rawWirelessNow = false;
+    private boolean wirelessDocked = false;
+    private long trickleHoldUntilElapsedMs = 0L;
+    private int batteryLevel = -1;
+    private boolean deviceUnlocked = false;
+    private boolean screenOn = false;
+    private boolean dockUnlockActive = false;
+    private boolean advertisingActive = false;
+    private boolean advertisingStarting = false;
+    private boolean scanningActive = false;
+    private int currentScanMode = -1;
+    private int lastFlagsSent = -1;
+    private long lastBucketSent = -1L;
+    private String lastError = "";
+
+    private final PeerState peerMac = new PeerState();
+    private final PeerState peerWin = new PeerState();
+
+    private BluetoothManager btManager;
+    private BluetoothAdapter btAdapter;
+    private BluetoothLeAdvertiser advertiser;
+    private BluetoothLeScanner scanner;
+    private AdvertisingSet currentAdvSet;
+    private KeyguardManager keyguardManager;
+    private PowerManager powerManager;
+    private DevicePolicyManager dpm;
+    private ComponentName adminComponent;
+    private SensorManager sensorManager;
+    private Sensor sigMotionSensor;
+
+    private final TriggerEventListener sigMotionListener = new TriggerEventListener() {
+        @Override
+        public void onTrigger(TriggerEvent event) {
+            Log.i(TAG, "Significant motion detected during trickle-full hold -> undocking");
+            handler.post(() -> {
+                if (!rawWirelessNow && wirelessDocked) {
+                    trickleHoldUntilElapsedMs = 0L;
+                    wirelessDocked = false;
+                    evaluateState("motion_undock");
+                }
+            });
+        }
+    };
+
+    private final AdvertisingSetCallback advSetCallback = new AdvertisingSetCallback() {
+        @Override
+        public void onAdvertisingSetStarted(AdvertisingSet advertisingSet, int txPower, int status) {
+            advertisingStarting = false;
+            if (status == ADVERTISE_SUCCESS) {
+                currentAdvSet = advertisingSet;
+                advertisingActive = true;
+                lastError = "";
+                Log.i(TAG, "BLE advertising started (txPower=" + txPower + ")");
+                // Immediately flush if sleepMode or any flag changed while advertising was starting
+                refreshAdvertisement(false);
+            } else {
+                advertisingActive = false;
+                lastError = "adv_start_failed:" + status;
+                Log.e(TAG, "BLE advertising start failed: " + status);
+            }
+            writeStatusJson();
+            updateNotification();
+        }
+
+        @Override
+        public void onAdvertisingSetStopped(AdvertisingSet advertisingSet) {
+            advertisingStarting = false;
+            advertisingActive = false;
+            currentAdvSet = null;
+            writeStatusJson();
+        }
+    };
+
+    private final ScanCallback scanCallback = new ScanCallback() {
+        @Override
+        public void onScanResult(int callbackType, ScanResult result) {
+            handleScanResult(result);
+        }
+
+        @Override
+        public void onBatchScanResults(java.util.List<ScanResult> results) {
+            for (ScanResult r : results) handleScanResult(r);
+        }
+
+        @Override
+        public void onScanFailed(int errorCode) {
+            scanningActive = false;
+            lastError = "scan_failed:" + errorCode;
+            Log.e(TAG, "BLE scan failed: " + errorCode);
+            writeStatusJson();
+        }
+    };
+
+    private final BroadcastReceiver systemReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent == null || intent.getAction() == null) return;
+            String action = intent.getAction();
+            switch (action) {
+                case Intent.ACTION_BATTERY_CHANGED:
+                    updateBatteryFromIntent(intent);
+                    break;
+                case Intent.ACTION_POWER_CONNECTED:
+                case Intent.ACTION_POWER_DISCONNECTED:
+                    pollBatterySticky();
+                    break;
+                case Intent.ACTION_SCREEN_ON:
+                case Intent.ACTION_SCREEN_OFF:
+                case Intent.ACTION_USER_PRESENT:
+                    updateScreenAndLockState();
+                    evaluateState("screen_or_lock");
+                    if (Intent.ACTION_SCREEN_ON.equals(action)) {
+                        refreshAdvertisement(true);
+                    }
+                    break;
+                case BluetoothAdapter.ACTION_STATE_CHANGED:
+                    int st = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
+                    if (st == BluetoothAdapter.STATE_ON) {
+                        handler.postDelayed(() -> {
+                            startAdvertising();
+                            ensureScanning(true);
+                        }, 800);
+                    } else if (st == BluetoothAdapter.STATE_OFF || st == BluetoothAdapter.STATE_TURNING_OFF) {
+                        stopAdvertising();
+                        stopScanning();
+                    }
+                    break;
+            }
+        }
+    };
+
+    private final Runnable periodicTick = new Runnable() {
+        @Override
+        public void run() {
+            try {
+                ingestSeedSecretIfPresent();
+                loadConfig();
+                pollBatterySticky();
+                updateScreenAndLockState();
+                evaluateState("tick");
+                refreshAdvertisement(false);
+                writeStatusJson();
+            } catch (Exception e) {
+                Log.e(TAG, "Tick error", e);
+            }
+            handler.postDelayed(this, 5_000L);
+        }
+    };
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        btManager = (BluetoothManager) getSystemService(BLUETOOTH_SERVICE);
+        btAdapter = btManager != null ? btManager.getAdapter() : null;
+        keyguardManager = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
+        powerManager = (PowerManager) getSystemService(POWER_SERVICE);
+        dpm = (DevicePolicyManager) getSystemService(DEVICE_POLICY_SERVICE);
+        adminComponent = new ComponentName(this, DeskAdminReceiver.class);
+        sensorManager = (SensorManager) getSystemService(SENSOR_SERVICE);
+        if (sensorManager != null) {
+            sigMotionSensor = sensorManager.getDefaultSensor(Sensor.TYPE_SIGNIFICANT_MOTION);
+        }
+
+        SharedPreferences prefs = dpPrefs(this);
+        sleepMode = prefs.getBoolean(KEY_SLEEP_MODE, false);
+        sleepModeChangedMs = prefs.getLong(KEY_SLEEP_MODE_CHANGED_MS, 0L);
+
+        createNotificationChannel();
+        startForeground(NOTIF_ID, buildNotification("Starting DeskBeacon..."),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+
+        ingestSeedSecretIfPresent();
+        loadSecret();
+        loadConfig();
+        registerReceivers();
+        pollBatterySticky();
+        updateScreenAndLockState();
+        startAdvertising();
+        ensureScanning(true);
+        evaluateState("startup");
+        writeStatusJson();
+        updateNotification();
+        SleepToggleWidgetProvider.updateAllWidgets(this);
+        SleepModeTileService.requestSync(this);
+
+        handler.postDelayed(periodicTick, 5_000L);
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && intent.getAction() != null) {
+            String action = intent.getAction();
+            if (ACTION_TOGGLE_PAUSE.equals(action)) {
+                enabled = !enabled;
+                saveConfigOverride("enabled", enabled);
+                evaluateState("toggle_pause");
+                writeStatusJson();
+                updateNotification();
+            } else if (ACTION_TOGGLE_SLEEP_MODE.equals(action)) {
+                applySleepModeChange(!sleepMode, "toggle");
+            } else if (ACTION_SET_SLEEP_MODE.equals(action)) {
+                boolean target = intent.getBooleanExtra(EXTRA_SLEEP_MODE, false);
+                applySleepModeChange(target, "set");
+            } else if (ACTION_RELOAD_CONFIG.equals(action)) {
+                ingestSeedSecretIfPresent();
+                loadSecret();
+                loadConfig();
+                if (!advertisingActive) startAdvertising();
+                if (!scanningActive) ensureScanning(true);
+                refreshAdvertisement(true);
+                evaluateState("reload");
+                writeStatusJson();
+                updateNotification();
+                SleepToggleWidgetProvider.updateAllWidgets(this);
+                SleepModeTileService.requestSync(this);
+            }
+        }
+        return START_STICKY;
+    }
+
+    private void applySleepModeChange(boolean active, String reason) {
+        sleepMode = active;
+        sleepModeChangedMs = System.currentTimeMillis();
+        dpPrefs(this).edit()
+                .putBoolean(KEY_SLEEP_MODE, sleepMode)
+                .putLong(KEY_SLEEP_MODE_CHANGED_MS, sleepModeChangedMs)
+                .apply();
+        saveConfigOverride("sleepMode", sleepMode);
+        Log.i(TAG, "Sleep Mode -> " + sleepMode + " (reason=" + reason + ")");
+
+        // Push updated FLAG_SLEEP_MODE over BLE immediately (0 restart gap on AdvertisingSet)
+        refreshAdvertisement(true);
+        writeStatusJson();
+        updateNotification();
+        SleepToggleWidgetProvider.updateAllWidgets(this);
+        SleepModeTileService.requestSync(this);
+    }
+
+    @Override
+    public void onDestroy() {
+        handler.removeCallbacks(periodicTick);
+        try { unregisterReceiver(systemReceiver); } catch (Exception ignored) {}
+        stopAdvertising();
+        stopScanning();
+        if (dockUnlockActive) {
+            applyDockUnlock(false, false);
+        }
+        super.onDestroy();
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    private void registerReceivers() {
+        IntentFilter f = new IntentFilter();
+        f.addAction(Intent.ACTION_BATTERY_CHANGED);
+        f.addAction(Intent.ACTION_POWER_CONNECTED);
+        f.addAction(Intent.ACTION_POWER_DISCONNECTED);
+        f.addAction(Intent.ACTION_SCREEN_ON);
+        f.addAction(Intent.ACTION_SCREEN_OFF);
+        f.addAction(Intent.ACTION_USER_PRESENT);
+        f.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
+        registerReceiver(systemReceiver, f, Context.RECEIVER_NOT_EXPORTED);
+    }
+
+    private File privateSecretFile() {
+        Context dpCtx = createDeviceProtectedStorageContext();
+        return new File(dpCtx.getFilesDir(), "secret.hex");
+    }
+
+    private void ingestSeedSecretIfPresent() {
+        File extDir = getExternalFilesDir(null);
+        if (extDir == null) return;
+        File seed = new File(extDir, ".seed_secret.hex");
+        if (!seed.exists()) return;
+        try {
+            String content = new String(Files.readAllBytes(seed.toPath()), StandardCharsets.UTF_8).trim();
+            byte[] parsed = Protocol.hexToBytes(content);
+            if (parsed != null) {
+                File dest = privateSecretFile();
+                try (FileOutputStream fos = new FileOutputStream(dest)) {
+                    fos.write((content + "\n").getBytes(StandardCharsets.UTF_8));
+                }
+                dest.setReadable(false, false);
+                dest.setReadable(true, true);
+                dest.setWritable(false, false);
+                dest.setWritable(true, true);
+                secretKey = parsed;
+                Log.i(TAG, "Ingested shared HMAC secret into device-protected storage");
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to ingest seed secret", e);
+        } finally {
+            // Always wipe temporary staged seed file
+            if (!seed.delete()) {
+                Log.w(TAG, "Could not delete seed file");
+            }
+        }
+    }
+
+    private void loadSecret() {
+        File f = privateSecretFile();
+        if (!f.exists()) {
+            lastError = "missing_secret";
+            return;
+        }
+        try {
+            String hex = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8).trim();
+            secretKey = Protocol.hexToBytes(hex);
+            if (secretKey == null) {
+                lastError = "invalid_secret_length";
+            } else if ("missing_secret".equals(lastError)) {
+                lastError = "";
+            }
+        } catch (Exception e) {
+            lastError = "secret_read_err:" + e.getMessage();
+        }
+    }
+
+    private void loadConfig() {
+        File extDir = getExternalFilesDir(null);
+        if (extDir == null) return;
+        File cfg = new File(extDir, "config.json");
+        if (!cfg.exists()) return;
+        try {
+            String txt = new String(Files.readAllBytes(cfg.toPath()), StandardCharsets.UTF_8);
+            JSONObject obj = new JSONObject(txt);
+            if (obj.has("enabled")) enabled = obj.getBoolean("enabled");
+            if (obj.has("dockUnlockRssiDbm")) dockUnlockRssiDbm = obj.getInt("dockUnlockRssiDbm");
+            if (obj.has("peerStaleMs")) peerStaleMs = obj.getLong("peerStaleMs");
+            if (obj.has("extendedTimeoutMs")) extendedTimeoutMs = obj.getInt("extendedTimeoutMs");
+            if (obj.has("normalTimeoutMs")) normalTimeoutMs = obj.getInt("normalTimeoutMs");
+            if (obj.has("trickleHysteresisMs")) trickleHysteresisMs = obj.getLong("trickleHysteresisMs");
+            if (obj.has("keepScreenAwakeFallback")) keepScreenAwakeFallback = obj.getBoolean("keepScreenAwakeFallback");
+            if (obj.has("macNodeName")) macNodeName = obj.optString("macNodeName", macNodeName);
+            if (obj.has("windowsNodeName")) windowsNodeName = obj.optString("windowsNodeName", windowsNodeName);
+        } catch (Exception e) {
+            Log.w(TAG, "Invalid config.json: " + e.getMessage());
+        }
+    }
+
+    private void saveConfigOverride(String key, boolean val) {
+        File extDir = getExternalFilesDir(null);
+        if (extDir == null) return;
+        File cfg = new File(extDir, "config.json");
+        try {
+            JSONObject obj = cfg.exists()
+                    ? new JSONObject(new String(Files.readAllBytes(cfg.toPath()), StandardCharsets.UTF_8))
+                    : new JSONObject();
+            obj.put(key, val);
+            try (FileOutputStream fos = new FileOutputStream(cfg)) {
+                fos.write(obj.toString(2).getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Failed saving config.json", e);
+        }
+    }
+
+    private void pollBatterySticky() {
+        Intent bat = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        if (bat != null) updateBatteryFromIntent(bat);
+    }
+
+    private void updateBatteryFromIntent(Intent intent) {
+        int plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
+        int level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+        int scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+        if (level >= 0 && scale > 0) {
+            batteryLevel = (level * 100) / scale;
+        }
+
+        boolean newRawWireless = (plugged & BatteryManager.BATTERY_PLUGGED_WIRELESS) != 0;
+        long now = SystemClock.elapsedRealtime();
+
+        if (newRawWireless) {
+            rawWirelessNow = true;
+            wirelessDocked = true;
+            trickleHoldUntilElapsedMs = 0L;
+            if (sensorManager != null && sigMotionSensor != null) {
+                sensorManager.cancelTriggerSensor(sigMotionListener, sigMotionSensor);
+            }
+        } else {
+            boolean wasRaw = rawWirelessNow;
+            rawWirelessNow = false;
+            if (wasRaw && batteryLevel >= 98 && trickleHysteresisMs > 0) {
+                // Full battery Qi trickle cutoff hysteresis — canceled immediately if phone moves
+                trickleHoldUntilElapsedMs = now + trickleHysteresisMs;
+                wirelessDocked = true;
+                if (sensorManager != null && sigMotionSensor != null) {
+                    sensorManager.requestTriggerSensor(sigMotionListener, sigMotionSensor);
+                }
+                Log.i(TAG, "Full-battery trickle hold armed (" + (trickleHysteresisMs / 1000) + "s)");
+            } else if (wirelessDocked && trickleHoldUntilElapsedMs > 0 && now < trickleHoldUntilElapsedMs) {
+                // Still holding stationary at 100%
+            } else {
+                trickleHoldUntilElapsedMs = 0L;
+                wirelessDocked = false;
+            }
+        }
+
+        evaluateState("battery");
+    }
+
+    private void updateScreenAndLockState() {
+        if (powerManager != null) {
+            screenOn = powerManager.isInteractive();
+        }
+        if (keyguardManager != null) {
+            deviceUnlocked = !keyguardManager.isDeviceLocked();
+        }
+    }
+
+    private int currentFlags() {
+        int f = 0;
+        if (wirelessDocked) f |= Protocol.FLAG_WIRELESS_DOCKED;
+        if (deviceUnlocked) f |= Protocol.FLAG_DEVICE_UNLOCKED;
+        if (screenOn) f |= Protocol.FLAG_SCREEN_ON;
+        if (rawWirelessNow) f |= Protocol.FLAG_RAW_WIRELESS;
+        if (sleepMode) f |= Protocol.FLAG_SLEEP_MODE;
+        return f;
+    }
+
+    private AdvertiseData buildAdvertiseData(int flags, long epochSec) {
+        byte[] payload = Protocol.buildPayload(secretKey, Protocol.NODE_PHONE, flags, epochSec);
+        return new AdvertiseData.Builder()
+                .setIncludeDeviceName(false)
+                .setIncludeTxPowerLevel(false)
+                .addServiceUuid(Protocol.SERVICE_UUID)
+                .addManufacturerData(Protocol.COMPANY_ID, payload)
+                .build();
+    }
+
+    private void startAdvertising() {
+        if (secretKey == null || btAdapter == null || !btAdapter.isEnabled()) return;
+        if (advertisingStarting) return;
+        if (checkSelfPermission(android.Manifest.permission.BLUETOOTH_ADVERTISE)
+                != PackageManager.PERMISSION_GRANTED) {
+            lastError = "missing_bt_advertise_perm";
+            return;
+        }
+        advertiser = btAdapter.getBluetoothLeAdvertiser();
+        if (advertiser == null) {
+            lastError = "no_ble_advertiser";
+            return;
+        }
+        stopAdvertising();
+        advertisingStarting = true;
+        long epochSec = System.currentTimeMillis() / 1000L;
+        int flags = currentFlags();
+        lastFlagsSent = flags;
+        lastBucketSent = Protocol.currentBucket(epochSec);
+
+        AdvertisingSetParameters params = new AdvertisingSetParameters.Builder()
+                .setLegacyMode(true)
+                .setConnectable(false)
+                .setScannable(false)
+                .setInterval(400) // 250ms (units of 0.625ms)
+                .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_MEDIUM)
+                .build();
+
+        try {
+            advertiser.startAdvertisingSet(params, buildAdvertiseData(flags, epochSec),
+                    null, null, null, advSetCallback);
+        } catch (Exception e) {
+            advertisingStarting = false;
+            lastError = "adv_exception:" + e.getMessage();
+            Log.e(TAG, "startAdvertisingSet failed", e);
+        }
+    }
+
+    private void refreshAdvertisement(boolean force) {
+        if (secretKey == null || advertisingStarting) return;
+        if (!advertisingActive || currentAdvSet == null) {
+            if (btAdapter != null && btAdapter.isEnabled()) startAdvertising();
+            return;
+        }
+        long epochSec = System.currentTimeMillis() / 1000L;
+        long bucket = Protocol.currentBucket(epochSec);
+        int flags = currentFlags();
+        if (!force && flags == lastFlagsSent && bucket == lastBucketSent) {
+            return;
+        }
+        lastFlagsSent = flags;
+        lastBucketSent = bucket;
+        try {
+            currentAdvSet.setAdvertisingData(buildAdvertiseData(flags, epochSec));
+        } catch (Exception e) {
+            Log.w(TAG, "setAdvertisingData failed, restarting", e);
+            startAdvertising();
+        }
+    }
+
+    private void stopAdvertising() {
+        if (advertiser != null && currentAdvSet != null) {
+            try {
+                advertiser.stopAdvertisingSet(advSetCallback);
+            } catch (Exception ignored) {}
+        }
+        currentAdvSet = null;
+        advertisingActive = false;
+    }
+
+    private void ensureScanning(boolean forceRestart) {
+        if (secretKey == null || btAdapter == null || !btAdapter.isEnabled()) return;
+        if (checkSelfPermission(android.Manifest.permission.BLUETOOTH_SCAN)
+                != PackageManager.PERMISSION_GRANTED) {
+            lastError = "missing_bt_scan_perm";
+            return;
+        }
+        int desiredMode = wirelessDocked
+                ? ScanSettings.SCAN_MODE_BALANCED
+                : ScanSettings.SCAN_MODE_LOW_POWER;
+        if (!forceRestart && scanningActive && currentScanMode == desiredMode) return;
+
+        scanner = btAdapter.getBluetoothLeScanner();
+        if (scanner == null) return;
+        stopScanning();
+
+        ScanFilter filterUuid = new ScanFilter.Builder()
+                .setServiceUuid(Protocol.SERVICE_UUID)
+                .build();
+        ScanFilter filterMfg = new ScanFilter.Builder()
+                .setManufacturerData(Protocol.COMPANY_ID, new byte[0])
+                .build();
+        ScanSettings settings = new ScanSettings.Builder()
+                .setScanMode(desiredMode)
+                .setReportDelay(0)
+                .build();
+        try {
+            scanner.startScan(java.util.Arrays.asList(filterUuid, filterMfg), settings, scanCallback);
+            scanningActive = true;
+            currentScanMode = desiredMode;
+        } catch (Exception e) {
+            scanningActive = false;
+            lastError = "scan_exception:" + e.getMessage();
+            Log.e(TAG, "startScan failed", e);
+        }
+    }
+
+    private void stopScanning() {
+        if (scanner != null && scanningActive) {
+            try {
+                scanner.stopScan(scanCallback);
+            } catch (Exception ignored) {}
+        }
+        scanningActive = false;
+        currentScanMode = -1;
+    }
+
+    private void handleScanResult(ScanResult result) {
+        if (secretKey == null || result == null) return;
+        ScanRecord rec = result.getScanRecord();
+        if (rec == null) return;
+
+        byte[] payload = rec.getManufacturerSpecificData(Protocol.COMPANY_ID);
+        if (payload == null) {
+            String devName = rec.getDeviceName();
+            if (devName == null && result.getDevice() != null) {
+                try { devName = result.getDevice().getName(); } catch (SecurityException ignored) {}
+            }
+            payload = Protocol.decodeLocalName(devName);
+        }
+        if (payload == null) return;
+
+        long nowEpoch = System.currentTimeMillis() / 1000L;
+        Protocol.DecodedPacket pkt = Protocol.verifyPayload(secretKey, payload, nowEpoch);
+        if (pkt == null) return;
+
+        long nowElapsed = SystemClock.elapsedRealtime();
+        int rssi = result.getRssi();
+        if (pkt.nodeId == Protocol.NODE_MAC) {
+            peerMac.record(rssi, pkt.flags, nowElapsed);
+        } else if (pkt.nodeId == Protocol.NODE_WINDOWS) {
+            peerWin.record(rssi, pkt.flags, nowElapsed);
+        } else {
+            return;
+        }
+
+        evaluateState("ble_peer_" + Protocol.nodeName(pkt.nodeId));
+    }
+
+    private boolean hasWriteSecureSettings() {
+        return checkSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean isAdminActive() {
+        return dpm != null && dpm.isAdminActive(adminComponent);
+    }
+
+    private void evaluateState(String reason) {
+        long nowElapsed = SystemClock.elapsedRealtime();
+
+        // Check trickle hold expiry
+        if (!rawWirelessNow && wirelessDocked && trickleHoldUntilElapsedMs > 0
+                && nowElapsed >= trickleHoldUntilElapsedMs) {
+            trickleHoldUntilElapsedMs = 0L;
+            wirelessDocked = false;
+        }
+
+        ensureScanning(false);
+
+        boolean macProx = peerMac.isProximal(nowElapsed, peerStaleMs, dockUnlockRssiDbm);
+        boolean winProx = peerWin.isProximal(nowElapsed, peerStaleMs, dockUnlockRssiDbm);
+        boolean anyLaptopProx = macProx || winProx;
+
+        int peerCount = (macProx ? 1 : 0) + (winProx ? 1 : 0);
+        if (peerCount != lastWidgetPeerCount) {
+            lastWidgetPeerCount = peerCount;
+            dpPrefs(this).edit().putInt(KEY_PROXIMAL_PEERS, peerCount).apply();
+            SleepToggleWidgetProvider.updateAllWidgets(this);
+        }
+
+        boolean shouldKeepUnlocked = enabled && wirelessDocked && anyLaptopProx;
+
+        if (shouldKeepUnlocked != dockUnlockActive) {
+            applyDockUnlock(shouldKeepUnlocked, !shouldKeepUnlocked);
+            updateNotification();
+            writeStatusJson();
+            Log.i(TAG, "DockUnlock -> " + shouldKeepUnlocked
+                    + " (reason=" + reason + ", docked=" + wirelessDocked
+                    + ", mac=" + macProx + ", win=" + winProx + ")");
+        } else if (shouldKeepUnlocked) {
+            // Re-assert if external actor reset lock_screen_lock_after_timeout
+            ensureExtendedSettingApplied();
+        }
+
+        refreshAdvertisement(false);
+    }
+
+    private void ensureExtendedSettingApplied() {
+        if (!hasWriteSecureSettings()) return;
+        try {
+            int cur = Settings.Secure.getInt(getContentResolver(), "lock_screen_lock_after_timeout", -1);
+            if (cur != extendedTimeoutMs) {
+                Settings.Secure.putInt(getContentResolver(), "lock_screen_lock_after_timeout", extendedTimeoutMs);
+            }
+            if (keepScreenAwakeFallback) {
+                int stay = Settings.Global.getInt(getContentResolver(), Settings.Global.STAY_ON_WHILE_PLUGGED_IN, 0);
+                if (stay != 4) {
+                    Settings.Global.putInt(getContentResolver(), Settings.Global.STAY_ON_WHILE_PLUGGED_IN, 4);
+                }
+            }
+        } catch (Exception e) {
+            lastError = "settings_write_err:" + e.getMessage();
+        }
+    }
+
+    private void applyDockUnlock(boolean active, boolean lockIfScreenOff) {
+        if (!hasWriteSecureSettings()) {
+            lastError = "missing_write_secure_settings";
+            dockUnlockActive = false;
+            return;
+        }
+        try {
+            if (active) {
+                Settings.Secure.putInt(getContentResolver(),
+                        "lock_screen_lock_after_timeout", extendedTimeoutMs);
+                if (keepScreenAwakeFallback) {
+                    Settings.Global.putInt(getContentResolver(),
+                            Settings.Global.STAY_ON_WHILE_PLUGGED_IN, 4);
+                }
+                dockUnlockActive = true;
+            } else {
+                Settings.Secure.putInt(getContentResolver(),
+                        "lock_screen_lock_after_timeout", normalTimeoutMs);
+                if (keepScreenAwakeFallback) {
+                    Settings.Global.putInt(getContentResolver(),
+                            Settings.Global.STAY_ON_WHILE_PLUGGED_IN, 0);
+                }
+                dockUnlockActive = false;
+                // If screen is already off while lifted/departed, cancel pending delayed-lock alarm silently
+                if (lockIfScreenOff && powerManager != null && !powerManager.isInteractive() && isAdminActive()) {
+                    Log.i(TAG, "Screen is off on undock/departure -> dpm.lockNow()");
+                    dpm.lockNow();
+                }
+            }
+        } catch (Exception e) {
+            lastError = "apply_err:" + e.getMessage();
+            Log.e(TAG, "applyDockUnlock failed", e);
+        }
+    }
+
+    private void createNotificationChannel() {
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm == null) return;
+        NotificationChannel ch = new NotificationChannel(
+                CHANNEL_ID, "DeskBeacon Status", NotificationManager.IMPORTANCE_MIN);
+        ch.setShowBadge(false);
+        ch.setSound(null, null);
+        nm.createNotificationChannel(ch);
+    }
+
+    private Notification buildNotification(String text) {
+        Intent open = new Intent(this, MainActivity.class);
+        PendingIntent pi = PendingIntent.getActivity(
+                this, 0, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+
+        Intent sleepIntent = new Intent(this, DeskBeaconService.class);
+        sleepIntent.setAction(ACTION_TOGGLE_SLEEP_MODE);
+        PendingIntent sleepPi = PendingIntent.getForegroundService(
+                this, 1, sleepIntent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+
+        Notification.Action sleepAction = new Notification.Action.Builder(
+                Icon.createWithResource(this, sleepMode ? R.drawable.ic_sleep_active : R.drawable.ic_sleep_moon),
+                sleepMode ? "Wake Desk" : "Sleep Desk",
+                sleepPi).build();
+
+        return new Notification.Builder(this, CHANNEL_ID)
+                .setContentTitle(sleepMode ? "DeskBeacon · SLEEP MODE ON" : "DeskBeacon")
+                .setContentText(text)
+                .setSmallIcon(sleepMode ? R.drawable.ic_sleep_active : android.R.drawable.stat_sys_data_bluetooth)
+                .setOngoing(true)
+                .setContentIntent(pi)
+                .addAction(sleepAction)
+                .build();
+    }
+
+    private void updateNotification() {
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm == null) return;
+        long now = SystemClock.elapsedRealtime();
+        StringBuilder sb = new StringBuilder();
+        if (sleepMode) {
+            sb.append("Screens off & muted · Tap Wake Desk to resume");
+        } else if (!enabled) {
+            sb.append("Paused");
+        } else if (dockUnlockActive) {
+            sb.append("Docked · Stay Unlocked");
+        } else if (wirelessDocked) {
+            sb.append("Docked · Waiting for laptop BLE");
+        } else {
+            sb.append("Beacon Active");
+        }
+        if (peerMac.isProximal(now, peerStaleMs, dockUnlockRssiDbm)) {
+            sb.append(String.format(Locale.US, " · %s %.0f dBm", macNodeName, peerMac.emaRssi));
+        }
+        if (peerWin.isProximal(now, peerStaleMs, dockUnlockRssiDbm)) {
+            sb.append(String.format(Locale.US, " · %s %.0f dBm", windowsNodeName, peerWin.emaRssi));
+        }
+        nm.notify(NOTIF_ID, buildNotification(sb.toString()));
+    }
+
+    private void writeStatusJson() {
+        File extDir = getExternalFilesDir(null);
+        if (extDir == null) return;
+        long nowElapsed = SystemClock.elapsedRealtime();
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("timestamp_ms", System.currentTimeMillis());
+            obj.put("enabled", enabled);
+            obj.put("sleep_mode", sleepMode);
+            obj.put("sleep_mode_changed_ms", sleepModeChangedMs);
+            obj.put("secret_loaded", secretKey != null);
+            obj.put("advertising", advertisingActive);
+            obj.put("scanning", scanningActive);
+            obj.put("has_write_secure_settings", hasWriteSecureSettings());
+            obj.put("device_admin_active", isAdminActive());
+            obj.put("battery_level", batteryLevel);
+            obj.put("raw_wireless_now", rawWirelessNow);
+            obj.put("wireless_docked", wirelessDocked);
+            obj.put("trickle_hold_active", trickleHoldUntilElapsedMs > nowElapsed);
+            obj.put("device_unlocked", deviceUnlocked);
+            obj.put("screen_on", screenOn);
+            obj.put("dock_unlock_active", dockUnlockActive);
+            obj.put("dock_unlock_rssi_threshold", dockUnlockRssiDbm);
+            obj.put("extended_timeout_ms", extendedTimeoutMs);
+            obj.put("normal_timeout_ms", normalTimeoutMs);
+            obj.put("keep_screen_awake_fallback", keepScreenAwakeFallback);
+            obj.put("current_lock_after_timeout_ms",
+                    Settings.Secure.getInt(getContentResolver(), "lock_screen_lock_after_timeout", -1));
+            obj.put("last_error", lastError);
+
+            JSONObject macObj = new JSONObject();
+            macObj.put("name", macNodeName);
+            macObj.put("proximal", peerMac.isProximal(nowElapsed, peerStaleMs, dockUnlockRssiDbm));
+            macObj.put("last_rssi", peerMac.lastRssi);
+            macObj.put("ema_rssi", Math.round(peerMac.emaRssi * 10.0) / 10.0);
+            macObj.put("age_ms", peerMac.lastSeenElapsedMs > 0 ? (nowElapsed - peerMac.lastSeenElapsedMs) : -1);
+            macObj.put("sleep_mode_flag", (peerMac.flags & Protocol.FLAG_SLEEP_MODE) != 0);
+            macObj.put("packets", peerMac.verifiedPackets);
+            obj.put("mac", macObj);
+
+            JSONObject winObj = new JSONObject();
+            winObj.put("name", windowsNodeName);
+            winObj.put("proximal", peerWin.isProximal(nowElapsed, peerStaleMs, dockUnlockRssiDbm));
+            winObj.put("last_rssi", peerWin.lastRssi);
+            winObj.put("ema_rssi", Math.round(peerWin.emaRssi * 10.0) / 10.0);
+            winObj.put("age_ms", peerWin.lastSeenElapsedMs > 0 ? (nowElapsed - peerWin.lastSeenElapsedMs) : -1);
+            winObj.put("sleep_mode_flag", (peerWin.flags & Protocol.FLAG_SLEEP_MODE) != 0);
+            winObj.put("packets", peerWin.verifiedPackets);
+            obj.put("windows", winObj);
+
+            File f = new File(extDir, "status.json");
+            try (FileOutputStream fos = new FileOutputStream(f)) {
+                fos.write(obj.toString(2).getBytes(StandardCharsets.UTF_8));
+            }
+            sendBroadcast(new Intent(ACTION_STATUS_UPDATED).setPackage(getPackageName()));
+        } catch (Exception e) {
+            Log.w(TAG, "writeStatusJson error", e);
+        }
+    }
+}

@@ -1,0 +1,57 @@
+{
+  "node_name": "win-workstation",
+  "enabled": true,
+  "walk_away_lock_enabled": true,
+  "walk_back_wake_enabled": true,
+  "walk_back_auto_unlock_enabled": true,
+  "lock_rssi_dbm": -84.0,
+  "lock_weak_hold_sec": 4.0,
+  "absent_lock_sec": 15.0,
+  "docked_absent_lock_sec": 60.0,
+  "local_input_grace_sec": 45.0,
+  "weak_rssi_input_grace_sec": 10.0,
+  "unlock_rssi_dbm": -70.0,
+  "unlock_hold_sec": 1.5,
+  "cooldown_sec": 10.0,
+  "desk_present_rssi_dbm": -78.0,
+  "unlock_max_retries": 3,
+  "unlock_retry_delay_sec": 3.0,
+  "skip_walk_away_when_displays_off": true,
+  "rearm_absent_sec": 20.0,
+  "rearm_weak_hold_sec": 10.0,
+  "sleep_mode_keep_ble_awake": true,
+  "sleep_mode_locks_screen": false,
+  "sleep_mode_auto_unlock_on_wake": true,
+  "paused_until_ms": 0,
+  "peers": [
+    {
+      "id": "phone-beacon",
+      "name": "My Phone",
+      "role": "android",
+      "node_id": 1,
+      "host": "192.168.1.30",
+      "notes": "Primary BLE proximity beacon and wireless dock sensor"
+    },
+    {
+      "id": "mac-workstation",
+      "name": "Studio Mac",
+      "role": "mac",
+      "node_id": 2,
+      "host": "192.168.1.20",
+      "notes": "macOS DeskPresence node"
+    },
+    {
+      "id": "win-workstation",
+      "name": "Desk PC",
+      "role": "windows",
+      "node_id": 3,
+      "host": "192.168.1.21",
+      "notes": "Windows 11 DeskPresence node"
+    }
+  ],
+  "agent_mcp_enabled": true,
+  "agent_mcp_port": 18431,
+  "agent_allow_lock": true,
+  "agent_allow_unlock": false,
+  "agent_remote_token": ""
+}

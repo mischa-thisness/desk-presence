@@ -1,0 +1,1870 @@
+#!/usr/bin/env python3
+"""
+desk_presence_mcp.py — Universal Zero-Dependency MCP, REST, OpenAPI 3.1 & SSE Server for DeskPresence (v1.2.0).
+
+Pure Python 3.9+ stdlib (zero pip packages required). Works on macOS, Windows 11, and Linux:
+  1. Stdio MCP (default):
+     - Fast Path: Proxies MCP JSON-RPC 2.0 to the embedded Streamable HTTP MCP server inside
+       DeskPresence.app (macOS) or DeskPresenceService.exe (Windows) at http://127.0.0.1:18431/mcp
+       (override via DESK_PRESENCE_URL, DESK_PRESENCE_MCP_PORT, and optional DESK_PRESENCE_TOKEN).
+     - Standalone Fallback (daemon closed / headless / Linux): Reads/writes ~/.config/desk-presence/config.json,
+       inspects live status.json & events.log, cryptographically verifies HMAC-SHA256 BLE frames,
+       and executes safe OS sleep-mode/pause/lock/display actions with identical security guardrails.
+  2. Streamable HTTP + REST + OpenAPI 3.1 + SSE Mode (--http):
+     - Serves /mcp, /.well-known/agent.json, /openapi.json, /api/v1/status, /api/v1/events (SSE),
+       /api/v1/history, /api/v1/peers, /api/v1/config, /api/v1/diagnostics, and /api/v1/tool/<name>.
+
+Usage:
+  python3 mcp/desk_presence_mcp.py                              # Start stdio MCP server
+  python3 mcp/desk_presence_mcp.py --http --port 18431          # Start Streamable HTTP MCP + REST + SSE server
+  python3 mcp/desk_presence_mcp.py --print-config http          # Print MCP client JSON snippet
+  python3 mcp/desk_presence_mcp.py --self-test                  # Run isolated self-tests (zero mutation to real config)
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import ctypes
+import hashlib
+import hmac
+import http.server
+import json
+import os
+import platform
+import secrets
+import shutil
+import socket
+import socketserver
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+SERVER_VERSION = "1.2.0"
+DEFAULT_PORT = 18431
+MAX_REQUEST_BYTES = 262_144
+SUPPORTED_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"}
+
+# Wire protocol v1 constants (protocol/PROTOCOL.md)
+DP_COMPANY_ID = 0x4D47
+DP_VERSION = 0x01
+DP_PAYLOAD_LEN = 15
+DP_NODE_PHONE = 0x01
+DP_NODE_MAC = 0x02
+DP_NODE_WINDOWS = 0x03
+DP_FLAG_WIRELESS_DOCKED = 0x01
+DP_FLAG_DEVICE_UNLOCKED = 0x02
+DP_FLAG_SCREEN_ON = 0x04
+DP_FLAG_RAW_WIRELESS = 0x08
+DP_FLAG_SLEEP_MODE = 0x10
+
+# Canonical snake_case <-> camelCase <-> PascalCase config key map
+CONFIG_KEY_MAP: Dict[str, Tuple[str, str, Any]] = {
+    "node_name": ("nodeName", "NodeName", ""),
+    "enabled": ("enabled", "Enabled", True),
+    "walk_away_lock_enabled": ("walkAwayLockEnabled", "WalkAwayLockEnabled", True),
+    "walk_back_wake_enabled": ("walkBackWakeEnabled", "WalkBackWakeEnabled", True),
+    "walk_back_auto_unlock_enabled": ("walkBackAutoUnlockEnabled", "WalkBackAutoUnlockEnabled", True),
+    "lock_rssi_dbm": ("lockRssiDbm", "LockRssiDbm", -84.0),
+    "lock_weak_hold_sec": ("lockWeakHoldSec", "LockWeakHoldSec", 4.0),
+    "absent_lock_sec": ("absentLockSec", "AbsentLockSec", 15.0),
+    "docked_absent_lock_sec": ("dockedAbsentLockSec", "DockedAbsentLockSec", 60.0),
+    "local_input_grace_sec": ("localInputGraceSec", "LocalInputGraceSec", 45.0),
+    "weak_rssi_input_grace_sec": ("weakRssiInputGraceSec", "WeakRssiInputGraceSec", 10.0),
+    "unlock_rssi_dbm": ("unlockRssiDbm", "UnlockRssiDbm", -70.0),
+    "unlock_hold_sec": ("unlockHoldSec", "UnlockHoldSec", 1.5),
+    "cooldown_sec": ("cooldownSec", "CooldownSec", 10.0),
+    "desk_present_rssi_dbm": ("deskPresentRssiDbm", "DeskPresentRssiDbm", -78.0),
+    "unlock_max_retries": ("unlockMaxRetries", "UnlockMaxRetries", 3),
+    "unlock_retry_delay_sec": ("unlockRetryDelaySec", "UnlockRetryDelaySec", 3.0),
+    "skip_walk_away_when_displays_off": ("skipWalkAwayWhenDisplaysOff", "SkipWalkAwayWhenDisplaysOff", True),
+    "rearm_absent_sec": ("rearmAbsentSec", "RearmAbsentSec", 20.0),
+    "rearm_weak_hold_sec": ("rearmWeakHoldSec", "RearmWeakHoldSec", 10.0),
+    "sleep_mode_keep_ble_awake": ("sleepModeKeepBleAwake", "SleepModeKeepBleAwake", True),
+    "sleep_mode_locks_screen": ("sleepModeLocksScreen", "SleepModeLocksScreen", False),
+    "sleep_mode_auto_unlock_on_wake": ("sleepModeAutoUnlockOnWake", "SleepModeAutoUnlockOnWake", True),
+    "paused_until_ms": ("pausedUntilMs", "PausedUntilMs", 0),
+    "peers": ("peers", "Peers", []),
+    "agent_mcp_enabled": ("agentMcpEnabled", "AgentMcpEnabled", True),
+    "agent_mcp_port": ("agentMcpPort", "AgentMcpPort", DEFAULT_PORT),
+    "agent_allow_lock": ("agentAllowLock", "AgentAllowLock", True),
+    "agent_allow_unlock": ("agentAllowUnlock", "AgentAllowUnlock", False),
+    "agent_remote_token": ("agentRemoteToken", "AgentRemoteToken", ""),
+}
+
+_NORM_TO_SNAKE = {k.replace("_", "").lower(): k for k in CONFIG_KEY_MAP}
+
+THRESHOLD_KEYS = (
+    "lock_rssi_dbm",
+    "lock_weak_hold_sec",
+    "absent_lock_sec",
+    "docked_absent_lock_sec",
+    "local_input_grace_sec",
+    "weak_rssi_input_grace_sec",
+    "unlock_rssi_dbm",
+    "unlock_hold_sec",
+    "cooldown_sec",
+    "desk_present_rssi_dbm",
+    "unlock_max_retries",
+    "skip_walk_away_when_displays_off",
+    "rearm_absent_sec",
+    "rearm_weak_hold_sec",
+)
+
+MUTABLE_CONFIG_KEYS = {
+    "node_name",
+    "enabled",
+    "walk_away_lock_enabled",
+    "walk_back_wake_enabled",
+    "walk_back_auto_unlock_enabled",
+    "sleep_mode_keep_ble_awake",
+    "sleep_mode_locks_screen",
+    "sleep_mode_auto_unlock_on_wake",
+    "agent_mcp_enabled",
+    "agent_mcp_port",
+    "agent_allow_lock",
+    "agent_allow_unlock",
+}
+
+SECRET_FIELD_FRAGMENTS = ("token", "secret", "password", "passphrase", "private_key", "dpapi")
+
+
+def current_platform() -> str:
+    sys_name = platform.system().lower()
+    if sys_name == "darwin":
+        return "macos"
+    if sys_name == "windows":
+        return "windows"
+    return sys_name or "linux"
+
+
+def config_dir() -> Path:
+    env = os.environ.get("DESK_PRESENCE_CONFIG_DIR", "").strip()
+    if env:
+        return Path(env)
+    return Path.home() / ".config" / "desk-presence"
+
+
+def state_dir() -> Path:
+    env = os.environ.get("DESK_PRESENCE_STATE_DIR", "").strip()
+    if env:
+        return Path(env)
+    if current_platform() == "macos":
+        return Path.home() / ".local" / "state" / "desk-presence"
+    return config_dir()
+
+
+def config_path() -> Path:
+    return config_dir() / "config.json"
+
+
+def secret_path() -> Path:
+    return config_dir() / "secret.hex"
+
+
+def status_path() -> Path:
+    return state_dir() / "status.json"
+
+
+def events_log_path() -> Path:
+    return state_dir() / "events.log"
+
+
+def sleep_state_path() -> Path:
+    return state_dir() / "sleep_mode.json"
+
+
+def effective_port(cfg: Optional[Dict[str, Any]] = None) -> int:
+    env_port = os.environ.get("DESK_PRESENCE_MCP_PORT", "").strip()
+    if env_port.isdigit():
+        p = int(env_port)
+        if 1024 <= p <= 65535:
+            return p
+    if cfg is not None:
+        try:
+            p = int(cfg.get("agent_mcp_port", DEFAULT_PORT))
+            if 1024 <= p <= 65535:
+                return p
+        except Exception:
+            pass
+    return DEFAULT_PORT
+
+
+def resolved_remote_token(cfg: Optional[Dict[str, Any]] = None) -> str:
+    env_tok = os.environ.get("DESK_PRESENCE_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    c = cfg if cfg is not None else load_config()
+    return str(c.get("agent_remote_token", "") or "").strip()
+
+
+def _detect_config_style(raw: Dict[str, Any]) -> str:
+    if not raw:
+        return "snake"
+    pascal = sum(1 for k in raw if k and k[0].isupper())
+    snake = sum(1 for k in raw if "_" in k)
+    camel = sum(1 for k in raw if k and k[0].islower() and any(ch.isupper() for ch in k))
+    if pascal > max(snake, camel):
+        return "pascal"
+    if camel > max(snake, pascal):
+        return "camel"
+    return "snake"
+
+
+def _normalize_peer(p: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(p, dict):
+        return None
+    norm_map = {str(k).replace("_", "").lower(): v for k, v in p.items()}
+    pid = str(norm_map.get("id", "") or "").strip()
+    if not pid:
+        return None
+    try:
+        nid = max(1, min(255, int(norm_map.get("nodeid", 1))))
+    except Exception:
+        nid = 1
+    return {
+        "id": pid,
+        "name": str(norm_map.get("name", pid) or pid),
+        "role": str(norm_map.get("role", "beacon") or "beacon"),
+        "node_id": nid,
+        "host": str(norm_map.get("host", "") or ""),
+        "notes": str(norm_map.get("notes", "") or ""),
+    }
+
+
+def load_config_with_style() -> Tuple[Dict[str, Any], str, Dict[str, Any]]:
+    raw: Dict[str, Any] = {}
+    p = config_path()
+    try:
+        if p.exists():
+            parsed = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                raw = parsed
+    except Exception:
+        raw = {}
+
+    style = _detect_config_style(raw)
+    cfg: Dict[str, Any] = {k: (list(v[2]) if isinstance(v[2], list) else v[2]) for k, v in CONFIG_KEY_MAP.items()}
+    for rk, rv in raw.items():
+        nk = str(rk).replace("_", "").lower()
+        sk = _NORM_TO_SNAKE.get(nk)
+        if not sk:
+            continue
+        if sk == "peers" and isinstance(rv, list):
+            peers = []
+            for item in rv:
+                np = _normalize_peer(item)
+                if np:
+                    peers.append(np)
+            cfg["peers"] = peers
+        else:
+            cfg[sk] = rv
+    return cfg, style, raw
+
+
+def load_config() -> Dict[str, Any]:
+    return load_config_with_style()[0]
+
+
+def save_config(cfg: Dict[str, Any], preserve_style: Optional[str] = None) -> None:
+    _, existing_style, existing_raw = load_config_with_style()
+    style = preserve_style or (existing_style if existing_raw else "snake")
+
+    out: Dict[str, Any] = {}
+    # Preserve any unrecognized user keys verbatim
+    for rk, rv in existing_raw.items():
+        if str(rk).replace("_", "").lower() not in _NORM_TO_SNAKE:
+            out[rk] = rv
+
+    for sk, (camel_k, pascal_k, _) in CONFIG_KEY_MAP.items():
+        val = cfg.get(sk)
+        if style == "pascal":
+            out_key = pascal_k
+            if sk == "peers" and isinstance(val, list):
+                val = [
+                    {
+                        "Id": p.get("id", ""),
+                        "Name": p.get("name", ""),
+                        "Role": p.get("role", "beacon"),
+                        "NodeId": int(p.get("node_id", 1)),
+                        "Host": p.get("host", ""),
+                        "Notes": p.get("notes", ""),
+                    }
+                    for p in val
+                ]
+        elif style == "camel":
+            out_key = camel_k
+            if sk == "peers" and isinstance(val, list):
+                val = [
+                    {
+                        "id": p.get("id", ""),
+                        "name": p.get("name", ""),
+                        "role": p.get("role", "beacon"),
+                        "nodeId": int(p.get("node_id", 1)),
+                        "host": p.get("host", ""),
+                        "notes": p.get("notes", ""),
+                    }
+                    for p in val
+                ]
+        else:
+            out_key = sk
+        out[out_key] = val
+
+    p = config_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def _append_event(msg: str) -> None:
+    try:
+        lp = events_log_path()
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        ts = time.strftime("%Y-%m-%d %H:%M:%S.000", time.localtime())
+        with lp.open("a", encoding="utf-8") as fh:
+            fh.write(f"[{ts}] {msg}\n")
+    except Exception:
+        pass
+
+
+def _load_secret_bytes() -> Optional[bytes]:
+    """Reads secret.hex strictly in memory for HMAC verification. Never returned or logged."""
+    sp = secret_path()
+    if not sp.exists():
+        return None
+    try:
+        raw = sp.read_text(encoding="utf-8").strip()
+        if len(raw) != 64:
+            return None
+        return bytes.fromhex(raw)
+    except Exception:
+        return None
+
+
+def redact_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k, v in cfg.items():
+        kl = str(k).lower()
+        if any(frag in kl for frag in SECRET_FIELD_FRAGMENTS):
+            out[k] = "***REDACTED***" if v else ""
+        else:
+            out[k] = v
+    out["secret_hex"] = "***NEVER_EXPOSED***"
+    out["config_path"] = "~/.config/desk-presence/config.json"
+    out["resolved_node_name"] = resolve_node_name(cfg)
+    return out
+
+
+def resolve_node_name(cfg: Dict[str, Any]) -> str:
+    n = str(cfg.get("node_name", "") or "").strip()
+    if n:
+        return n
+    host = socket.gethostname().strip()
+    if host:
+        return host
+    plat = current_platform()
+    if plat == "macos":
+        return "mac-workstation"
+    if plat == "windows":
+        return "win-workstation"
+    return "desk-node"
+
+
+def _read_status_file() -> Tuple[Dict[str, Any], float]:
+    sp = status_path()
+    if not sp.exists():
+        return {}, -1.0
+    try:
+        data = json.loads(sp.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            ts_ms = data.get("timestamp_ms")
+            if isinstance(ts_ms, (int, float)) and ts_ms > 0:
+                age = max(0.0, time.time() - (float(ts_ms) / 1000.0))
+            else:
+                age = max(0.0, time.time() - sp.stat().st_mtime)
+            return data, round(age, 2)
+    except Exception:
+        pass
+    return {}, -1.0
+
+
+def _read_sleep_state() -> Dict[str, Any]:
+    sp = sleep_state_path()
+    if not sp.exists():
+        return {"sleep_mode_active": False, "sleep_mode_from_remote": False}
+    try:
+        raw = json.loads(sp.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            norm = {str(k).replace("_", "").lower(): v for k, v in raw.items()}
+            return {
+                "sleep_mode_active": bool(norm.get("sleepmodeactive", False)),
+                "sleep_mode_from_remote": bool(norm.get("sleepmodefromremote", False)),
+                "pending_local_command": str(norm.get("pendinglocalcommand", "") or ""),
+                "updated_at_ms": int(norm.get("updatedatms", 0) or 0),
+            }
+    except Exception:
+        pass
+    return {"sleep_mode_active": False, "sleep_mode_from_remote": False}
+
+
+def _write_sleep_state(active: bool, pending_cmd: str = "") -> None:
+    sp = sleep_state_path()
+    sp.parent.mkdir(parents=True, exist_ok=True)
+    now_ms = int(time.time() * 1000)
+    if current_platform() == "windows":
+        payload = {
+            "SleepModeActive": active,
+            "SleepModeFromRemote": False,
+            "LocalOverrideUntilRemoteClear": not active,
+            "PendingLocalCommand": pending_cmd,
+            "UpdatedAtMs": now_ms,
+        }
+    else:
+        payload = {
+            "sleepModeActive": active,
+            "sleepModeFromRemote": False,
+            "localOverrideUntilRemoteClear": not active,
+            "pendingLocalCommand": pending_cmd,
+            "updatedAtMs": now_ms,
+        }
+    tmp = sp.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, sp)
+
+
+# ---------------------------------------------------------------------------
+# Protocol v1 HMAC-SHA256 BLE Frame Decoder & Constant-Time Verifier
+# ---------------------------------------------------------------------------
+
+def decode_local_name(local_name: str) -> Optional[bytes]:
+    if not local_name or not local_name.startswith("DP") or len(local_name) != 22:
+        return None
+    b64 = local_name[2:]
+    pad = "=" * ((4 - (len(b64) % 4)) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(b64 + pad)
+        return raw if len(raw) == DP_PAYLOAD_LEN else None
+    except Exception:
+        return None
+
+
+def compute_ble_tag(secret_32b: bytes, node_id: int, flags: int, bucket: int) -> bytes:
+    msg = b"DP1" + struct.pack(">BBI", node_id & 0xFF, flags & 0xFF, bucket & 0xFFFFFFFF)
+    return hmac.new(secret_32b, msg, hashlib.sha256).digest()[:8]
+
+
+def build_ble_payload(secret_32b: bytes, node_id: int, flags: int, epoch_sec: Optional[int] = None) -> bytes:
+    ep = int(time.time()) if epoch_sec is None else int(epoch_sec)
+    bucket = max(0, ep // 30)
+    tag = compute_ble_tag(secret_32b, node_id, flags, bucket)
+    return struct.pack(">BBBI", DP_VERSION, node_id & 0xFF, flags & 0xFF, bucket) + tag
+
+
+def verify_ble_packet(
+    packet_hex: Optional[str] = None,
+    local_name: Optional[str] = None,
+    now_epoch_sec: Optional[int] = None,
+    max_bucket_skew: int = 2,
+) -> Tuple[bool, Dict[str, Any]]:
+    payload: Optional[bytes] = None
+    encoding = ""
+    if local_name and str(local_name).strip():
+        payload = decode_local_name(str(local_name).strip())
+        encoding = "local_name"
+    elif packet_hex and str(packet_hex).strip():
+        clean = str(packet_hex).strip().replace(" ", "").replace(":", "").replace("-", "")
+        if clean.lower().startswith("0x"):
+            clean = clean[2:]
+        try:
+            raw = bytes.fromhex(clean)
+            if len(raw) == DP_PAYLOAD_LEN:
+                payload = raw
+                encoding = "payload_15b"
+            elif len(raw) == DP_PAYLOAD_LEN + 2:
+                cid = raw[0] | (raw[1] << 8)
+                if cid == DP_COMPANY_ID:
+                    payload = raw[2:]
+                    encoding = "manufacturer_data_17b"
+        except Exception:
+            payload = None
+    else:
+        return False, {
+            "ok": False,
+            "error": "missing_packet",
+            "hint": "Provide packet_hex (15B payload or 17B manufacturer data) or local_name (22-char DP... string).",
+        }
+
+    if payload is None:
+        return True, {"ok": True, "valid": False, "reason": "malformed_frame"}
+
+    secret_bytes = _load_secret_bytes()
+    if not secret_bytes or len(secret_bytes) != 32:
+        return False, {"ok": False, "valid": False, "reason": "secret_not_loaded"}
+
+    version, node_id, flags, pkt_bucket = struct.unpack(">BBBI", payload[:7])
+    recv_tag = payload[7:15]
+    eval_epoch = int(time.time()) if now_epoch_sec is None else int(now_epoch_sec)
+    now_bucket = max(0, eval_epoch // 30)
+    skew = max(0, min(5, int(max_bucket_skew)))
+    delta = pkt_bucket - now_bucket
+
+    if version != DP_VERSION:
+        return True, {
+            "ok": True,
+            "valid": False,
+            "reason": "unsupported_version",
+            "encoding": encoding,
+            "version": version,
+            "node_id": node_id,
+            "bucket": pkt_bucket,
+            "bucket_delta": delta,
+        }
+
+    if abs(delta) > skew:
+        return True, {
+            "ok": True,
+            "valid": False,
+            "reason": "replay_window_exceeded",
+            "encoding": encoding,
+            "version": version,
+            "node_id": node_id,
+            "bucket": pkt_bucket,
+            "bucket_delta": delta,
+        }
+
+    expected_tag = compute_ble_tag(secret_bytes, node_id, flags, pkt_bucket)
+    if not hmac.compare_digest(recv_tag, expected_tag):
+        return True, {
+            "ok": True,
+            "valid": False,
+            "reason": "hmac_mismatch",
+            "encoding": encoding,
+            "version": version,
+            "node_id": node_id,
+            "bucket": pkt_bucket,
+            "bucket_delta": delta,
+        }
+
+    role_map = {
+        DP_NODE_PHONE: "phone-beacon",
+        DP_NODE_MAC: "mac-workstation",
+        DP_NODE_WINDOWS: "win-workstation",
+    }
+    return True, {
+        "ok": True,
+        "valid": True,
+        "reason": "verified",
+        "encoding": encoding,
+        "version": version,
+        "node_id": node_id,
+        "node_role": role_map.get(node_id, f"node-{node_id}"),
+        "bucket": pkt_bucket,
+        "bucket_delta": delta,
+        "flags_raw": flags,
+        "flags": {
+            "wireless_docked": bool(flags & DP_FLAG_WIRELESS_DOCKED),
+            "device_unlocked": bool(flags & DP_FLAG_DEVICE_UNLOCKED),
+            "screen_on": bool(flags & DP_FLAG_SCREEN_ON),
+            "raw_wireless_now": bool(flags & DP_FLAG_RAW_WIRELESS),
+            "sleep_mode_active": bool(flags & DP_FLAG_SLEEP_MODE),
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Fast-Path Proxy to Live Embedded Desktop MCP Server
+# ---------------------------------------------------------------------------
+
+def desktop_mcp_base_url() -> str:
+    env_url = os.environ.get("DESK_PRESENCE_URL", "").strip()
+    if env_url:
+        return env_url.rstrip("/")
+    return f"http://127.0.0.1:{effective_port()}"
+
+
+def proxy_to_desktop_mcp(raw_line: str) -> Optional[Tuple[int, str]]:
+    if os.environ.get("DESK_PRESENCE_STANDALONE", "").strip() == "1":
+        return None
+    base_url = desktop_mcp_base_url()
+    token = os.environ.get("DESK_PRESENCE_TOKEN", "").strip()
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(
+        f"{base_url}/mcp",
+        data=raw_line.encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8.0) as resp:
+            return resp.status, resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        if e.code in (400, 401, 403, 503):
+            return e.code, body
+        return None
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Standalone / Offline Fallback Implementations of All 10 Tools
+# ---------------------------------------------------------------------------
+
+def _thresholds_view(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: cfg.get(k, CONFIG_KEY_MAP[k][2]) for k in THRESHOLD_KEYS}
+
+
+def standalone_status(include_peers: bool = True) -> Dict[str, Any]:
+    cfg = load_config()
+    now_ms = int(time.time() * 1000)
+    paused_until = int(cfg.get("paused_until_ms", 0) or 0)
+    if not cfg.get("enabled", True) and paused_until > 0 and now_ms >= paused_until:
+        cfg["enabled"] = True
+        cfg["paused_until_ms"] = 0
+        paused_until = 0
+        save_config(cfg)
+
+    live, status_age = _read_status_file()
+    sleep_st = _read_sleep_state()
+    daemon_live = bool(live) and 0.0 <= status_age <= 15.0
+    sleep_mode = bool(live.get("sleep_mode", sleep_st.get("sleep_mode_active", False)))
+    paused = (not bool(cfg.get("enabled", True))) or (paused_until > now_ms)
+    was_present = bool(live.get("was_present_at_desk", False))
+    proximity_state = (
+        "sleep_mode" if sleep_mode
+        else "paused" if paused
+        else "present_at_desk" if was_present
+        else "away"
+    )
+
+    out: Dict[str, Any] = {
+        "ok": True,
+        "mode": "standalone_fallback",
+        "platform": current_platform(),
+        "version": SERVER_VERSION,
+        "timestamp_ms": now_ms,
+        "node": resolve_node_name(cfg),
+        "daemon_running": daemon_live,
+        "status_file_age_sec": status_age,
+        "proximity_state": proximity_state,
+        "enabled": bool(cfg.get("enabled", True)),
+        "paused": paused,
+        "paused_until_ms": paused_until,
+        "secret_loaded": _load_secret_bytes() is not None,
+        "screen_locked": bool(live.get("screen_locked", False)),
+        "displays_asleep": bool(live.get("displays_asleep", False)),
+        "audio_muted": bool(live.get("audio_muted", False)),
+        "sleep_mode": sleep_mode,
+        "was_present_at_desk": was_present,
+        "last_event": str(live.get("last_event", "standalone")),
+        "pixel": live.get("pixel", {
+            "seen": False,
+            "age_ms": -1,
+            "last_rssi": -127,
+            "ema_rssi": -127.0,
+            "wireless_docked": False,
+            "raw_wireless_now": False,
+            "device_unlocked": False,
+            "screen_on": False,
+            "sleep_mode_flag": False,
+            "packets": 0,
+        }),
+        "thresholds": _thresholds_view(cfg),
+        "agent_guardrails": {
+            "agent_mcp_enabled": bool(cfg.get("agent_mcp_enabled", True)),
+            "agent_mcp_port": effective_port(cfg),
+            "agent_allow_lock": bool(cfg.get("agent_allow_lock", True)),
+            "agent_allow_unlock": bool(cfg.get("agent_allow_unlock", False)),
+            "remote_token_configured": bool(resolved_remote_token(cfg)),
+        },
+    }
+    if include_peers:
+        out["peers"] = cfg.get("peers", [])
+    return out
+
+
+def standalone_events(limit: int = 50, flt: Optional[str] = None) -> Dict[str, Any]:
+    lim = max(1, min(200, int(limit)))
+    entries: List[str] = []
+    lp = events_log_path()
+    if lp.exists():
+        try:
+            f_low = (flt or "").strip().lower()
+            matched = []
+            for line in lp.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = line.strip()
+                if not s:
+                    continue
+                if f_low and f_low not in s.lower():
+                    continue
+                matched.append(s)
+            entries = matched[-lim:]
+        except Exception:
+            pass
+    return {
+        "ok": True,
+        "count": len(entries),
+        "filter": flt or "",
+        "events": entries,
+    }
+
+
+def _find_native_cli() -> Optional[str]:
+    if current_platform() == "macos":
+        for cand in (
+            Path("/Applications/DeskPresence.app/Contents/MacOS/DeskPresence"),
+            Path.home() / ".local" / "bin" / "desk-presence",
+        ):
+            if cand.exists():
+                return str(cand)
+        return shutil.which("desk-presence")
+    if current_platform() == "windows":
+        repo_exe = Path(__file__).resolve().parent.parent / "windows" / "publish" / "service" / "DeskPresenceService.exe"
+        if repo_exe.exists():
+            return str(repo_exe)
+        return shutil.which("DeskPresenceService.exe")
+    return None
+
+
+def _execute_os_power_action(action: str, dry_run: bool = False) -> Tuple[bool, str]:
+    if dry_run or os.environ.get("DESK_PRESENCE_DRY_RUN", "") == "1":
+        return True, f"dry_run:{action}"
+    plat = current_platform()
+    try:
+        if plat == "windows":
+            user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+            if action == "lock":
+                user32.LockWorkStation()
+                return True, "win32_lock_workstation"
+            if action == "display_off":
+                user32.PostMessageW(0xFFFF, 0x0112, 0xF170, 2)
+                return True, "win32_monitor_off"
+            if action == "wake":
+                user32.PostMessageW(0xFFFF, 0x0112, 0xF170, -1)
+                return True, "win32_monitor_on"
+            if action == "unlock":
+                cli = _find_native_cli()
+                if not cli:
+                    return False, "native_service_required_for_unlock"
+                return False, "start_deskpresence_service_for_cp_unlock"
+        elif plat == "macos":
+            if action == "lock":
+                subprocess.Popen(["/usr/bin/pmset", "displaysleepnow"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return True, "macos_displaysleepnow"
+            if action == "display_off":
+                subprocess.Popen(["/usr/bin/pmset", "displaysleepnow"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return True, "macos_displaysleepnow"
+            if action == "wake":
+                subprocess.Popen(["/usr/bin/caffeinate", "-u", "-t", "5"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return True, "macos_caffeinate_wake"
+            if action == "unlock":
+                return False, "start_deskpresence_app_for_unlock"
+        else:
+            if action == "lock" and shutil.which("loginctl"):
+                subprocess.Popen(["loginctl", "lock-session"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return True, "loginctl_lock_session"
+            return False, f"unsupported_on_{plat}"
+    except Exception as e:
+        return False, f"os_error:{e}"
+    return False, "unknown_action"
+
+
+def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
+    cfg = load_config()
+    dry_run = os.environ.get("DESK_PRESENCE_DRY_RUN", "") == "1"
+
+    if name == "presence_status":
+        return True, standalone_status(bool(args.get("include_peers", True)))
+
+    if name == "presence_events":
+        lim = int(args.get("limit", 50) or 50)
+        flt = args.get("filter")
+        return True, standalone_events(lim, str(flt) if flt is not None else None)
+
+    if name == "presence_sleep_mode":
+        act = str(args.get("action", "get") or "get").strip().lower()
+        st = _read_sleep_state()
+        cur = bool(st.get("sleep_mode_active", False))
+        if act == "get":
+            return True, {"ok": True, "action": "get", "sleep_mode": cur, "sleep_mode_from_remote": bool(st.get("sleep_mode_from_remote", False))}
+        if act not in ("enable", "disable", "toggle"):
+            return False, {"ok": False, "error": "invalid_action", "allowed": ["get", "enable", "disable", "toggle"]}
+        nxt = (not cur) if act == "toggle" else (act == "enable")
+        cmd = "on" if nxt else "off"
+        _write_sleep_state(active=nxt, pending_cmd=cmd)
+        _append_event(f"sleep_mode_{cmd}:agent_mcp_standalone")
+        if not dry_run:
+            cli = _find_native_cli()
+            if cli:
+                try:
+                    subprocess.run([cli, f"--sleep-{cmd}"], timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except Exception:
+                    pass
+        return True, {"ok": True, "action": act, "sleep_mode": nxt, "queued_command": cmd}
+
+    if name == "presence_pause":
+        act = str(args.get("action", "status") or "status").strip().lower()
+        now_ms = int(time.time() * 1000)
+        if act == "status":
+            pu = int(cfg.get("paused_until_ms", 0) or 0)
+            return True, {"ok": True, "action": "status", "enabled": bool(cfg.get("enabled", True)), "paused": not bool(cfg.get("enabled", True)), "paused_until_ms": pu}
+        if act == "pause":
+            cfg["enabled"] = False
+            dur = args.get("duration_minutes")
+            if dur is not None:
+                mins = max(1.0, min(1440.0, float(dur)))
+                cfg["paused_until_ms"] = now_ms + int(mins * 60_000)
+                _append_event(f"agent_paused_{int(mins)}m")
+            else:
+                cfg["paused_until_ms"] = 0
+                _append_event("agent_paused")
+            save_config(cfg)
+            return True, {"ok": True, "action": "pause", "enabled": False, "paused": True, "paused_until_ms": cfg["paused_until_ms"]}
+        if act == "resume":
+            cfg["enabled"] = True
+            cfg["paused_until_ms"] = 0
+            save_config(cfg)
+            _append_event("agent_resumed")
+            return True, {"ok": True, "action": "resume", "enabled": True, "paused": False, "paused_until_ms": 0}
+        return False, {"ok": False, "error": "invalid_action", "allowed": ["status", "pause", "resume"]}
+
+    if name == "presence_thresholds":
+        raw_act = str(args.get("action", "") or "").strip().lower()
+        has_updates = any(k != "action" for k in args)
+        act = raw_act or ("set" if has_updates else "get")
+        if act == "get":
+            return True, {"ok": True, "thresholds": _thresholds_view(cfg)}
+        if act != "set":
+            return False, {"ok": False, "error": "invalid_action", "allowed": ["get", "set"]}
+
+        new_lock = float(args.get("lock_rssi_dbm", cfg["lock_rssi_dbm"]))
+        new_unlock = float(args.get("unlock_rssi_dbm", cfg["unlock_rssi_dbm"]))
+        new_desk = float(args.get("desk_present_rssi_dbm", cfg["desk_present_rssi_dbm"]))
+        if not (-110.0 <= new_lock <= -40.0 and -100.0 <= new_unlock <= -30.0 and -105.0 <= new_desk <= -35.0):
+            return False, {"ok": False, "error": "rssi_out_of_range"}
+        if new_lock >= new_unlock:
+            return False, {"ok": False, "error": "invalid_hysteresis", "detail": "lock_rssi_dbm must be strictly less than unlock_rssi_dbm"}
+
+        cfg["lock_rssi_dbm"] = new_lock
+        cfg["unlock_rssi_dbm"] = new_unlock
+        cfg["desk_present_rssi_dbm"] = new_desk
+        bounds = {
+            "lock_weak_hold_sec": (1.0, 120.0),
+            "absent_lock_sec": (3.0, 600.0),
+            "docked_absent_lock_sec": (10.0, 1800.0),
+            "local_input_grace_sec": (0.0, 600.0),
+            "weak_rssi_input_grace_sec": (0.0, 300.0),
+            "unlock_hold_sec": (0.2, 30.0),
+            "cooldown_sec": (1.0, 300.0),
+            "rearm_absent_sec": (5.0, 600.0),
+            "rearm_weak_hold_sec": (2.0, 300.0),
+        }
+        for k, (lo, hi) in bounds.items():
+            if k in args and args[k] is not None:
+                cfg[k] = max(lo, min(hi, float(args[k])))
+        if "skip_walk_away_when_displays_off" in args and args["skip_walk_away_when_displays_off"] is not None:
+            cfg["skip_walk_away_when_displays_off"] = bool(args["skip_walk_away_when_displays_off"])
+        save_config(cfg)
+        _append_event("agent_thresholds_updated")
+        return True, {"ok": True, "updated": True, "thresholds": _thresholds_view(cfg)}
+
+    if name == "presence_power_action":
+        act = str(args.get("action", "") or "").strip().lower()
+        confirm = bool(args.get("confirm", False))
+        if act == "lock":
+            if not bool(cfg.get("agent_allow_lock", True)):
+                return False, {"ok": False, "error": "lock_disabled_by_guardrail", "hint": "Set agent_allow_lock=true in config.json."}
+            ok, detail = _execute_os_power_action("lock", dry_run=dry_run)
+            _append_event(f"agent_power_lock:{detail}")
+            return ok, {"ok": ok, "action": "lock", "triggered": ok, "detail": detail}
+        if act in ("display_off", "wake"):
+            ok, detail = _execute_os_power_action(act, dry_run=dry_run)
+            _append_event(f"agent_power_{act}:{detail}")
+            return ok, {"ok": ok, "action": act, "triggered": ok, "detail": detail}
+        if act == "unlock":
+            if not bool(cfg.get("agent_allow_unlock", False)):
+                return False, {
+                    "ok": False,
+                    "error": "unlock_disabled_by_guardrail",
+                    "hint": "Remote/agent unlock is disabled by default. Opt in explicitly by setting agent_allow_unlock=true in ~/.config/desk-presence/config.json and passing confirm=true.",
+                }
+            if not confirm:
+                return False, {
+                    "ok": False,
+                    "error": "confirmation_required",
+                    "hint": "Pass confirm=true explicitly to execute workstation unlock.",
+                }
+            ok, detail = _execute_os_power_action("unlock", dry_run=dry_run)
+            _append_event(f"agent_power_unlock:{detail}")
+            return ok, {"ok": ok, "action": "unlock", "triggered": ok, "detail": detail}
+        return False, {"ok": False, "error": "invalid_action", "allowed": ["lock", "display_off", "wake", "unlock"]}
+
+    if name == "presence_peers":
+        act = str(args.get("action", "list") or "list").strip().lower()
+        peers: List[Dict[str, Any]] = list(cfg.get("peers", []))
+        if act == "list":
+            return True, {"ok": True, "node": resolve_node_name(cfg), "count": len(peers), "peers": peers}
+        if act == "upsert":
+            pid = str(args.get("id", "") or "").strip()
+            if not pid:
+                return False, {"ok": False, "error": "missing_peer_id"}
+            idx = next((i for i, p in enumerate(peers) if str(p.get("id", "")).lower() == pid.lower()), None)
+            entry = dict(peers[idx]) if idx is not None else {"id": pid, "name": pid, "role": "beacon", "node_id": 1, "host": "", "notes": ""}
+            if "name" in args and args["name"] is not None:
+                entry["name"] = str(args["name"]) or pid
+            if "role" in args and args["role"] is not None:
+                entry["role"] = str(args["role"])
+            if "node_id" in args and args["node_id"] is not None:
+                entry["node_id"] = max(1, min(255, int(args["node_id"])))
+            if "host" in args and args["host"] is not None:
+                entry["host"] = str(args["host"])
+            if "notes" in args and args["notes"] is not None:
+                entry["notes"] = str(args["notes"])
+            if idx is not None:
+                peers[idx] = entry
+            else:
+                peers.append(entry)
+            cfg["peers"] = peers
+            save_config(cfg)
+            return True, {"ok": True, "action": "upsert", "peers": peers}
+        if act == "remove":
+            pid = str(args.get("id", "") or "").strip()
+            if not pid:
+                return False, {"ok": False, "error": "missing_peer_id"}
+            new_peers = [p for p in peers if str(p.get("id", "")).lower() != pid.lower()]
+            removed = len(peers) - len(new_peers)
+            if removed > 0:
+                cfg["peers"] = new_peers
+                save_config(cfg)
+            return True, {"ok": True, "action": "remove", "removed": removed, "peers": new_peers}
+        return False, {"ok": False, "error": "invalid_action", "allowed": ["list", "upsert", "remove"]}
+
+    if name == "presence_verify_packet":
+        return verify_ble_packet(
+            packet_hex=args.get("packet_hex"),
+            local_name=args.get("local_name"),
+            now_epoch_sec=args.get("now_epoch_sec"),
+            max_bucket_skew=int(args.get("max_bucket_skew", 2) or 2),
+        )
+
+    if name == "presence_config":
+        act = str(args.get("action", "get") or "get").strip().lower()
+        if act == "get":
+            return True, {"ok": True, **redact_config(cfg)}
+        if act != "set":
+            return False, {"ok": False, "error": "invalid_action", "allowed": ["get", "set"]}
+        updates = args.get("updates")
+        if not isinstance(updates, dict) or not updates:
+            return False, {"ok": False, "error": "missing_updates"}
+        applied: List[str] = []
+        for k, v in updates.items():
+            kl = str(k).lower()
+            if any(frag in kl for frag in SECRET_FIELD_FRAGMENTS):
+                return False, {
+                    "ok": False,
+                    "error": "secret_mutation_forbidden",
+                    "field": k,
+                    "hint": "Edit tokens/secrets directly on disk in ~/.config/desk-presence/; never mutate secrets over MCP.",
+                }
+            sk = _NORM_TO_SNAKE.get(str(k).replace("_", "").lower())
+            if not sk or sk not in MUTABLE_CONFIG_KEYS:
+                return False, {"ok": False, "error": "unsupported_config_field", "field": k}
+            if sk == "agent_mcp_port":
+                cfg[sk] = max(1024, min(65535, int(v)))
+            elif sk == "node_name":
+                cfg[sk] = str(v)
+            else:
+                cfg[sk] = bool(v)
+            applied.append(k)
+        save_config(cfg)
+        _append_event("agent_config_updated")
+        return True, {"ok": True, "applied": applied, **redact_config(cfg)}
+
+    if name == "presence_diagnostics":
+        live, age = _read_status_file()
+        sec_ok = _load_secret_bytes() is not None
+        sp = secret_path()
+        perm_ok = True
+        if sp.exists() and current_platform() != "windows":
+            try:
+                mode = stat.S_IMODE(sp.stat().st_mode)
+                perm_ok = (mode & 0o077) == 0
+            except Exception:
+                perm_ok = True
+        issues: List[str] = []
+        if not sec_ok:
+            issues.append("missing_or_invalid_secret_hex")
+        if not perm_ok:
+            issues.append("secret_hex_permissions_too_open")
+        if float(cfg["lock_rssi_dbm"]) >= float(cfg["unlock_rssi_dbm"]):
+            issues.append("invalid_rssi_hysteresis")
+        daemon_live = bool(live) and 0.0 <= age <= 15.0
+        checks: Dict[str, Any] = {
+            "secret_loaded": sec_ok,
+            "secret_permissions_strict": perm_ok,
+            "config_exists": config_path().exists(),
+            "daemon_status_live": daemon_live,
+            "status_age_sec": age,
+            "ble_advertising": bool(live.get("advertising", False)),
+            "ble_scanning": bool(live.get("scanning", False)),
+            "native_cli_found": _find_native_cli() is not None,
+        }
+        if current_platform() == "windows":
+            checks["cp_dll_installed"] = Path(r"C:\Windows\System32\DeskPresenceCP.dll").exists()
+            checks["programdata_secret_present"] = Path(r"C:\ProgramData\DeskPresence\secret.hex").exists()
+        elif current_platform() == "macos":
+            checks["launch_agent_installed"] = (Path.home() / "Library" / "LaunchAgents" / "us.thisness.deskpresence.plist").exists()
+        res: Dict[str, Any] = {
+            "ok": True,
+            "mode": "standalone_fallback",
+            "platform": current_platform(),
+            "node": resolve_node_name(cfg),
+            "healthy": len(issues) == 0,
+            "issues": issues,
+            "checks": checks,
+        }
+        if bool(args.get("include_logs", True)):
+            res["recent_events"] = standalone_events(8).get("events", [])
+        return True, res
+
+    return False, {"ok": False, "error": "unknown_tool", "tool": name}
+
+
+# ---------------------------------------------------------------------------
+# MCP Tool, Resource, Prompt, OpenAPI 3.1 & Agent Manifest Specifications
+# ---------------------------------------------------------------------------
+
+def _tool(
+    name: str,
+    title: str,
+    desc: str,
+    props: Dict[str, Any],
+    required: Optional[List[str]] = None,
+    read_only: bool = False,
+    destructive: bool = False,
+    idempotent: bool = True,
+) -> Dict[str, Any]:
+    schema: Dict[str, Any] = {"type": "object", "properties": props}
+    if required:
+        schema["required"] = required
+    return {
+        "name": name,
+        "title": title,
+        "description": desc,
+        "inputSchema": schema,
+        "annotations": {
+            "title": title,
+            "readOnlyHint": read_only,
+            "destructiveHint": destructive,
+            "idempotentHint": idempotent,
+            "openWorldHint": False,
+        },
+    }
+
+
+TOOLS_SPEC: List[Dict[str, Any]] = [
+    _tool(
+        "presence_status",
+        "Get Live DeskPresence Status",
+        "Read live proximity state, smoothed BLE RSSI, last verified beacon age, lock/sleep mode state, configured peers, thresholds, and guardrails.",
+        {"include_peers": {"type": "boolean"}},
+        read_only=True,
+    ),
+    _tool(
+        "presence_events",
+        "Read Recent Proximity Events",
+        "Inspect recent proximity transitions, walk-away locks, walk-back wakes/unlocks, sleep mode changes, and anomaly logs.",
+        {"limit": {"type": "integer", "minimum": 1, "maximum": 200}, "filter": {"type": "string"}},
+        read_only=True,
+    ),
+    _tool(
+        "presence_sleep_mode",
+        "Control Bedtime Sleep Mode",
+        "Inspect or control Bedtime Sleep Mode (mutes all audio outputs, powers off displays, keeps BLE awake, blocks accidental display wake).",
+        {"action": {"type": "string", "enum": ["get", "enable", "disable", "toggle"]}},
+        required=["action"],
+        idempotent=False,
+    ),
+    _tool(
+        "presence_pause",
+        "Pause or Resume Proximity Automation",
+        "Inspect, temporarily pause (optionally for duration_minutes), or resume proximity walk-away lock and walk-back wake automation.",
+        {
+            "action": {"type": "string", "enum": ["status", "pause", "resume"]},
+            "duration_minutes": {"type": "number", "minimum": 1, "maximum": 1440},
+        },
+        required=["action"],
+    ),
+    _tool(
+        "presence_thresholds",
+        "Inspect or Tune RSSI & Timer Thresholds",
+        "Read or tune BLE RSSI hysteresis thresholds, walk-away hold/absent timers, input grace periods, and dark-display policies.",
+        {
+            "action": {"type": "string", "enum": ["get", "set"]},
+            "lock_rssi_dbm": {"type": "number"},
+            "unlock_rssi_dbm": {"type": "number"},
+            "desk_present_rssi_dbm": {"type": "number"},
+            "lock_weak_hold_sec": {"type": "number"},
+            "absent_lock_sec": {"type": "number"},
+            "docked_absent_lock_sec": {"type": "number"},
+            "local_input_grace_sec": {"type": "number"},
+            "weak_rssi_input_grace_sec": {"type": "number"},
+            "unlock_hold_sec": {"type": "number"},
+            "cooldown_sec": {"type": "number"},
+            "skip_walk_away_when_displays_off": {"type": "boolean"},
+            "rearm_absent_sec": {"type": "number"},
+            "rearm_weak_hold_sec": {"type": "number"},
+        },
+    ),
+    _tool(
+        "presence_power_action",
+        "Execute Workstation Power / Lock Action",
+        "Lock workstation, turn displays off, wake displays, or unlock workstation (unlock strictly requires agent_allow_unlock=true AND confirm=true).",
+        {
+            "action": {"type": "string", "enum": ["lock", "display_off", "wake", "unlock"]},
+            "confirm": {"type": "boolean"},
+        },
+        required=["action"],
+        destructive=True,
+        idempotent=False,
+    ),
+    _tool(
+        "presence_peers",
+        "Manage Configured Peer Nodes",
+        "List, add/update, or remove workstation and mobile beacon peer nodes in config.json.",
+        {
+            "action": {"type": "string", "enum": ["list", "upsert", "remove"]},
+            "id": {"type": "string"},
+            "name": {"type": "string"},
+            "role": {"type": "string", "enum": ["android", "mac", "windows", "linux", "beacon"]},
+            "node_id": {"type": "integer", "minimum": 1, "maximum": 255},
+            "host": {"type": "string"},
+            "notes": {"type": "string"},
+        },
+        required=["action"],
+    ),
+    _tool(
+        "presence_verify_packet",
+        "Cryptographically Verify BLE Beacon Frame",
+        "Verify a 15-byte payload hex, 17-byte manufacturer-data hex, or 22-char macOS DP... LocalName against HMAC-SHA256 & replay window (never returns secret key).",
+        {
+            "packet_hex": {"type": "string"},
+            "local_name": {"type": "string"},
+            "now_epoch_sec": {"type": "integer"},
+            "max_bucket_skew": {"type": "integer", "minimum": 0, "maximum": 5},
+        },
+        read_only=True,
+    ),
+    _tool(
+        "presence_config",
+        "Read or Update Non-Secret Configuration",
+        "Read sanitized ~/.config/desk-presence/config.json (secrets redacted) or update non-secret daemon & guardrail settings.",
+        {
+            "action": {"type": "string", "enum": ["get", "set"]},
+            "updates": {"type": "object"},
+        },
+        required=["action"],
+    ),
+    _tool(
+        "presence_diagnostics",
+        "Run DeskPresence Diagnostics Self-Check",
+        "Check BLE scanning/advertising, secret presence & file permissions (never prints secret), Credential Provider / LaunchAgent health, and config hygiene.",
+        {"include_logs": {"type": "boolean"}},
+        read_only=True,
+    ),
+]
+
+RESOURCES_SPEC = [
+    {"uri": "presence://status", "name": "Live Proximity & Power Status", "mimeType": "application/json"},
+    {"uri": "presence://events", "name": "Recent Proximity Transition Log", "mimeType": "application/json"},
+    {"uri": "presence://peers", "name": "Configured Workstation & Beacon Peers", "mimeType": "application/json"},
+    {"uri": "presence://config", "name": "Sanitized Configuration (Secrets Redacted)", "mimeType": "application/json"},
+]
+
+PROMPTS_SPEC = [
+    {"name": "tune-rssi-thresholds", "description": "Inspect live BLE RSSI margins and safely calibrate lock/unlock hysteresis thresholds."},
+    {"name": "bedtime-lockdown", "description": "Engage Bedtime Sleep Mode to mute audio and keep all displays dark while preserving BLE scanning."},
+    {"name": "diagnose-proximity", "description": "Run full BLE, Credential Provider / Keychain, and proximity event diagnostics."},
+]
+
+PROMPT_BODIES = {
+    "tune-rssi-thresholds": (
+        "1. Call `presence_status` and `presence_events(limit=30)` to inspect current EMA RSSI, packet age, and recent walk-away/walk-back triggers.\n"
+        "2. Verify at least a 10 dB hysteresis margin between `lock_rssi_dbm` (e.g. -84 dBm) and `unlock_rssi_dbm` (e.g. -70 dBm).\n"
+        "3. Propose and apply calibrated values via `presence_thresholds(action='set', ...)`."
+    ),
+    "bedtime-lockdown": (
+        "1. Call `presence_status` to check whether the workstation is unlocked or active.\n"
+        "2. Call `presence_sleep_mode(action='enable')` to mute all outputs, power off displays, and hold the BLE system-only wake assertion.\n"
+        "3. Verify `sleep_mode == true` and `displays_asleep == true` via `presence_status`."
+    ),
+    "diagnose-proximity": (
+        "1. Call `presence_diagnostics(include_logs=true)`, `presence_status`, and `presence_events(limit=50)`.\n"
+        "2. Report BLE advertiser/scanner health, shared secret presence, Credential Provider / Keychain readiness, and any false-lock or retry patterns.\n"
+        "3. Recommend exact remediations without exposing any secrets."
+    ),
+}
+
+
+def build_agent_manifest(port: int) -> Dict[str, Any]:
+    cfg = load_config()
+    return {
+        "schema_version": "1.0",
+        "name": "desk-presence",
+        "title": "DeskPresence — Signed BLE Proximity & Sleep-Mode Controller",
+        "version": SERVER_VERSION,
+        "platform": current_platform(),
+        "mcp": {
+            "transport": "streamable-http",
+            "endpoint": f"http://127.0.0.1:{port}/mcp",
+            "protocol_versions": sorted(SUPPORTED_PROTOCOLS),
+            "enabled": bool(cfg.get("agent_mcp_enabled", True)),
+        },
+        "rest": {
+            "openapi": f"http://127.0.0.1:{port}/openapi.json",
+            "status": f"http://127.0.0.1:{port}/api/v1/status",
+            "events_sse": f"http://127.0.0.1:{port}/api/v1/events",
+            "history": f"http://127.0.0.1:{port}/api/v1/history",
+            "peers": f"http://127.0.0.1:{port}/api/v1/peers",
+            "config": f"http://127.0.0.1:{port}/api/v1/config",
+            "diagnostics": f"http://127.0.0.1:{port}/api/v1/diagnostics",
+        },
+        "security": {
+            "loopback_only_default": True,
+            "rejects_browser_origin": True,
+            "cache_control": "no-store",
+            "unlock_requires_opt_in_and_confirm": True,
+            "secrets_redacted": True,
+        },
+    }
+
+
+def build_openapi_schema(port: int) -> Dict[str, Any]:
+    return {
+        "openapi": "3.1.0",
+        "info": {
+            "title": "DeskPresence Local Agent API",
+            "version": SERVER_VERSION,
+            "description": "Loopback-only REST, SSE, and Streamable HTTP MCP control plane for DeskPresence.",
+        },
+        "servers": [{"url": f"http://127.0.0.1:{port}"}],
+        "paths": {
+            "/mcp": {"post": {"summary": "Streamable HTTP MCP JSON-RPC 2.0 endpoint"}},
+            "/.well-known/agent.json": {"get": {"summary": "Agent discovery manifest"}},
+            "/api/v1/status": {"get": {"summary": "Live proximity, lock, and sleep-mode status"}},
+            "/api/v1/events": {"get": {"summary": "Live Server-Sent Events (SSE) status stream"}},
+            "/api/v1/history": {"get": {"summary": "Recent proximity transitions and anomaly log"}},
+            "/api/v1/peers": {
+                "get": {"summary": "List configured peers"},
+                "post": {"summary": "Upsert or remove configured peer"},
+            },
+            "/api/v1/config": {
+                "get": {"summary": "Read sanitized config.json (secrets redacted)"},
+                "post": {"summary": "Update non-secret configuration fields"},
+            },
+            "/api/v1/diagnostics": {"get": {"summary": "Run BLE, service, and config diagnostics"}},
+            "/api/v1/sleep-mode": {"post": {"summary": "Get, enable, disable, or toggle Bedtime Sleep Mode"}},
+            "/api/v1/pause": {"post": {"summary": "Pause (timed or indefinite) or resume proximity automation"}},
+            "/api/v1/thresholds": {"post": {"summary": "Inspect or tune RSSI & timer thresholds"}},
+            "/api/v1/power": {"post": {"summary": "Execute lock, display_off, wake, or gated unlock"}},
+            "/api/v1/verify-packet": {"post": {"summary": "Cryptographically verify a BLE advertisement frame"}},
+            "/api/v1/tool/{name}": {"post": {"summary": "Invoke any MCP tool directly over HTTP JSON"}},
+        },
+    }
+
+
+def handle_standalone_rpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    method = str(req.get("method", ""))
+    if "id" not in req or method.startswith("notifications/"):
+        return None
+    rid = req["id"]
+    params = req.get("params") or {}
+
+    if method == "initialize":
+        ver = str(params.get("protocolVersion", "2025-11-25"))
+        return {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": ver if ver in SUPPORTED_PROTOCOLS else "2025-11-25",
+                "capabilities": {
+                    "tools": {"listChanged": False},
+                    "resources": {"subscribe": False, "listChanged": False},
+                    "prompts": {"listChanged": False},
+                },
+                "serverInfo": {"name": "desk-presence", "version": SERVER_VERSION},
+            },
+        }
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": rid, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS_SPEC}}
+    if method == "resources/list":
+        return {"jsonrpc": "2.0", "id": rid, "result": {"resources": RESOURCES_SPEC}}
+    if method == "resources/read":
+        uri = str(params.get("uri", ""))
+        if uri == "presence://status":
+            data = standalone_status(include_peers=True)
+        elif uri == "presence://events":
+            data = standalone_events(50)
+        elif uri == "presence://peers":
+            _, data = execute_standalone_tool("presence_peers", {"action": "list"})
+        elif uri == "presence://config":
+            data = {"ok": True, **redact_config(load_config())}
+        else:
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": f"Unknown resource URI: {uri}"}}
+        return {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(data, indent=2)}]},
+        }
+    if method == "prompts/list":
+        return {"jsonrpc": "2.0", "id": rid, "result": {"prompts": PROMPTS_SPEC}}
+    if method == "prompts/get":
+        pname = str(params.get("name", ""))
+        body = PROMPT_BODIES.get(pname)
+        if not body:
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": f"Unknown prompt: {pname}"}}
+        return {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "description": f"DeskPresence workflow: {pname}",
+                "messages": [{"role": "user", "content": {"type": "text", "text": body}}],
+            },
+        }
+    if method == "tools/call":
+        tname = str(params.get("name", ""))
+        targs = params.get("arguments") or {}
+        if not isinstance(targs, dict):
+            targs = {}
+        ok, payload = execute_standalone_tool(tname, targs)
+        return {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "content": [{"type": "text", "text": json.dumps(payload, indent=2)}],
+                "structuredContent": payload,
+                "isError": not ok,
+            },
+        }
+    return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+# ---------------------------------------------------------------------------
+# Streamable HTTP MCP + REST API v1 + OpenAPI 3.1 + SSE Server (--http)
+# ---------------------------------------------------------------------------
+
+class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def _make_http_handler(session_id: str):
+    class DeskPresenceHTTPHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _send_json(self, code: int, obj: Any, extra_headers: Optional[Dict[str, str]] = None) -> None:
+            data = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+
+        def _authorize(self) -> bool:
+            if self.headers.get("Origin") is not None:
+                self._send_json(403, {"ok": False, "error": "browser_origin_forbidden"})
+                return False
+            client_ip = (self.client_address[0] if self.client_address else "")
+            is_loopback = client_ip in ("127.0.0.1", "::1")
+            expected = resolved_remote_token()
+            auth = (self.headers.get("Authorization") or "").strip()
+            provided = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+            if is_loopback:
+                if expected and provided and not hmac.compare_digest(provided, expected):
+                    self._send_json(401, {"ok": False, "error": "unauthorized"})
+                    return False
+                return True
+            if not expected or not provided or not hmac.compare_digest(provided, expected):
+                self._send_json(401, {"ok": False, "error": "unauthorized"})
+                return False
+            return True
+
+        def _read_body(self) -> Optional[bytes]:
+            cl_hdr = self.headers.get("Content-Length", "0").strip()
+            try:
+                cl = int(cl_hdr)
+            except Exception:
+                cl = 0
+            if cl < 0 or cl > MAX_REQUEST_BYTES:
+                self._send_json(413, {"ok": False, "error": "payload_too_large"})
+                return None
+            return self.rfile.read(cl) if cl > 0 else b""
+
+        def _server_port(self) -> int:
+            return int(self.server.server_address[1])
+
+        def do_DELETE(self) -> None:
+            if not self._authorize():
+                return
+            route = urllib.parse.urlsplit(self.path).path.strip("/")
+            if route == "mcp":
+                self.send_response(204)
+                self.send_header("Mcp-Session-Id", session_id)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            self._send_json(404, {"ok": False, "error": "not_found"})
+
+        def do_HEAD(self) -> None:
+            self.do_GET()
+
+        def do_GET(self) -> None:
+            if not self._authorize():
+                return
+            parsed = urllib.parse.urlsplit(self.path)
+            route = parsed.path.strip("/")
+            qs = urllib.parse.parse_qs(parsed.query)
+            port = self._server_port()
+
+            if route == ".well-known/agent.json":
+                self._send_json(200, build_agent_manifest(port))
+                return
+            if route == "openapi.json":
+                self._send_json(200, build_openapi_schema(port))
+                return
+
+            if not bool(load_config().get("agent_mcp_enabled", True)):
+                self._send_json(503, {"ok": False, "error": "agent_mcp_disabled", "hint": "Set agent_mcp_enabled=true in ~/.config/desk-presence/config.json."})
+                return
+
+            if route == "mcp":
+                self._send_json(200, {
+                    "name": "desk-presence",
+                    "version": SERVER_VERSION,
+                    "platform": current_platform(),
+                    "transport": "streamable-http",
+                    "endpoint": f"http://127.0.0.1:{port}/mcp",
+                    "events_sse": f"http://127.0.0.1:{port}/api/v1/events",
+                    "openapi": f"http://127.0.0.1:{port}/openapi.json",
+                }, extra_headers={"Mcp-Session-Id": session_id})
+                return
+
+            if route == "api/v1/status":
+                self._send_json(200, standalone_status(include_peers=True))
+                return
+            if route in ("api/v1/history", "api/v1/events/log"):
+                lim = int(qs.get("limit", ["50"])[0]) if qs.get("limit", ["50"])[0].isdigit() else 50
+                flt = qs.get("filter", [None])[0]
+                self._send_json(200, standalone_events(lim, flt))
+                return
+            if route == "api/v1/peers":
+                _, res = execute_standalone_tool("presence_peers", {"action": "list"})
+                self._send_json(200, res)
+                return
+            if route == "api/v1/config":
+                self._send_json(200, {"ok": True, **redact_config(load_config())})
+                return
+            if route == "api/v1/diagnostics":
+                _, res = execute_standalone_tool("presence_diagnostics", {"include_logs": True})
+                self._send_json(200, res)
+                return
+            if route == "api/v1/events":
+                once = qs.get("once", ["0"])[0] == "1"
+                self.close_connection = True
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-store, no-cache, no-transform")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Connection", "close" if once else "keep-alive")
+                self.end_headers()
+                try:
+                    last_fp = ""
+                    for tick in range(1 if once else 3600):
+                        st = standalone_status(include_peers=True)
+                        fp = json.dumps({k: st.get(k) for k in ("proximity_state", "enabled", "sleep_mode", "screen_locked", "last_event")}, sort_keys=True)
+                        if tick == 0 or fp != last_fp:
+                            last_fp = fp
+                            frame = f"event: status\ndata: {json.dumps(st, separators=(',', ':'))}\n\n".encode("utf-8")
+                            self.wfile.write(frame)
+                            self.wfile.flush()
+                        elif tick % 15 == 0:
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                        if once:
+                            break
+                        time.sleep(1.0)
+                except Exception:
+                    return
+                return
+
+            self._send_json(404, {"ok": False, "error": "not_found", "path": "/" + route})
+
+        def do_POST(self) -> None:
+            if not self._authorize():
+                return
+            if not bool(load_config().get("agent_mcp_enabled", True)):
+                self._send_json(503, {"ok": False, "error": "agent_mcp_disabled", "hint": "Set agent_mcp_enabled=true in ~/.config/desk-presence/config.json."})
+                return
+            raw = self._read_body()
+            if raw is None:
+                return
+            route = urllib.parse.urlsplit(self.path).path.strip("/")
+
+            if route == "mcp":
+                extra = {"Mcp-Session-Id": session_id}
+                if not raw:
+                    self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Empty payload"}}, extra)
+                    return
+                try:
+                    req = json.loads(raw.decode("utf-8"))
+                except Exception as e:
+                    self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(e)}}, extra)
+                    return
+                if not isinstance(req, dict):
+                    self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid JSON-RPC request"}}, extra)
+                    return
+                resp = handle_standalone_rpc(req)
+                if resp is None:
+                    self.send_response(202)
+                    self.send_header("Mcp-Session-Id", session_id)
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    return
+                self._send_json(200, resp, extra)
+                return
+
+            tool_map = {
+                "api/v1/sleep-mode": "presence_sleep_mode",
+                "api/v1/pause": "presence_pause",
+                "api/v1/thresholds": "presence_thresholds",
+                "api/v1/power": "presence_power_action",
+                "api/v1/peers": "presence_peers",
+                "api/v1/verify-packet": "presence_verify_packet",
+                "api/v1/config": "presence_config",
+            }
+            tool = tool_map.get(route)
+            if tool is None and route.startswith("api/v1/tool/"):
+                tool = route[len("api/v1/tool/"):]
+            if tool is not None:
+                try:
+                    args = json.loads(raw.decode("utf-8")) if raw else {}
+                    if not isinstance(args, dict):
+                        raise ValueError("JSON body must be an object")
+                except Exception as e:
+                    self._send_json(400, {"ok": False, "error": "invalid_json", "detail": str(e)})
+                    return
+                ok, res = execute_standalone_tool(tool, args)
+                self._send_json(200 if ok else 400, res)
+                return
+
+            self._send_json(404, {"ok": False, "error": "not_found", "path": "/" + route})
+
+    return DeskPresenceHTTPHandler
+
+
+def serve_http(host: str, port: int) -> int:
+    if host not in ("127.0.0.1", "localhost", "::1") and not resolved_remote_token():
+        sys.stderr.write("Refusing to bind non-loopback host without DESK_PRESENCE_TOKEN or agent_remote_token configured.\n")
+        return 2
+    session_id = "deskpresence-py-" + secrets.token_hex(6)
+    srv = _ThreadingHTTPServer((host, port), _make_http_handler(session_id))
+    actual_port = srv.server_address[1]
+    sys.stderr.write(f"DeskPresence MCP/REST/SSE server listening on http://{host}:{actual_port}/mcp\n")
+    sys.stderr.flush()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+    return 0
+
+
+def serve_stdio() -> int:
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        proxied = proxy_to_desktop_mcp(line)
+        if proxied is not None:
+            status, body = proxied
+            if status == 202 or not body.strip():
+                continue
+            sys.stdout.write(body.strip() + "\n")
+            sys.stdout.flush()
+            continue
+
+        try:
+            req = json.loads(line)
+        except Exception as e:
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(e)}}) + "\n")
+            sys.stdout.flush()
+            continue
+
+        if not isinstance(req, dict):
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid JSON-RPC request"}}) + "\n")
+            sys.stdout.flush()
+            continue
+
+        resp = handle_standalone_rpc(req)
+        if resp is not None:
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+    return 0
+
+
+def print_client_config(client: str) -> None:
+    script_path = str(Path(__file__).resolve())
+    port = effective_port()
+    c = client.lower()
+    if c == "vscode":
+        out: Dict[str, Any] = {"servers": {"desk-presence": {"type": "http", "url": f"http://127.0.0.1:{port}/mcp"}}}
+    elif c in ("claude", "stdio"):
+        out = {"mcpServers": {"desk-presence": {"command": "python3", "args": [script_path]}}}
+    else:
+        out = {"mcpServers": {"desk-presence": {"url": f"http://127.0.0.1:{port}/mcp"}}}
+    print(json.dumps(out, indent=2))
+
+
+# ---------------------------------------------------------------------------
+# Isolated Self-Test Suite (Zero Mutation to User's Real ~/.config)
+# ---------------------------------------------------------------------------
+
+def run_self_test() -> int:
+    failures = 0
+
+    def expect(cond: bool, label: str) -> None:
+        nonlocal failures
+        if cond:
+            print(f"  [PASS] {label}")
+        else:
+            sys.stderr.write(f"  [FAIL] {label}\n")
+            failures += 1
+
+    print("=== DeskPresence Python MCP Self-Test (Isolated Temp Dir) ===")
+    saved_env = {k: os.environ.get(k) for k in ("DESK_PRESENCE_CONFIG_DIR", "DESK_PRESENCE_STATE_DIR", "DESK_PRESENCE_DRY_RUN", "DESK_PRESENCE_STANDALONE", "DESK_PRESENCE_TOKEN")}
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="desk-presence-selftest-") as td:
+            td_path = Path(td)
+            os.environ["DESK_PRESENCE_CONFIG_DIR"] = str(td_path)
+            os.environ["DESK_PRESENCE_STATE_DIR"] = str(td_path)
+            os.environ["DESK_PRESENCE_DRY_RUN"] = "1"
+            os.environ["DESK_PRESENCE_STANDALONE"] = "1"
+            os.environ.pop("DESK_PRESENCE_TOKEN", None)
+
+            test_secret_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            (td_path / "secret.hex").write_text(test_secret_hex + "\n", encoding="utf-8")
+            (td_path / "config.json").write_text(json.dumps({
+                "node_name": "test-workstation",
+                "enabled": True,
+                "lock_rssi_dbm": -84.0,
+                "unlock_rssi_dbm": -70.0,
+                "desk_present_rssi_dbm": -78.0,
+                "agent_mcp_enabled": True,
+                "agent_allow_lock": True,
+                "agent_allow_unlock": False,
+                "agent_remote_token": "super-secret-remote-token-xyz",
+            }, indent=2), encoding="utf-8")
+
+            # 1) MCP protocol handshake, ping, notifications, lists
+            r_init = handle_standalone_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2026-01-26"}}) or {}
+            expect(r_init.get("result", {}).get("protocolVersion") == "2026-01-26", "initialize negotiates 2026-01-26")
+
+            r_notif = handle_standalone_rpc({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            expect(r_notif is None, "notifications/initialized returns no JSON-RPC reply")
+
+            r_ping = handle_standalone_rpc({"jsonrpc": "2.0", "id": 2, "method": "ping"}) or {}
+            expect(r_ping.get("result") == {}, "ping returns empty result object")
+
+            r_tools = handle_standalone_rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}) or {}
+            tools = r_tools.get("result", {}).get("tools", [])
+            expect(len(tools) == 10 and all("annotations" in t for t in tools), f"tools/list exposes all 10 tools with annotations ({len(tools)})")
+
+            r_res = handle_standalone_rpc({"jsonrpc": "2.0", "id": 4, "method": "resources/list"}) or {}
+            expect(len(r_res.get("result", {}).get("resources", [])) == 4, "resources/list exposes 4 resources")
+
+            r_cfg_res = handle_standalone_rpc({"jsonrpc": "2.0", "id": 5, "method": "resources/read", "params": {"uri": "presence://config"}}) or {}
+            cfg_txt = r_cfg_res.get("result", {}).get("contents", [{}])[0].get("text", "")
+            expect("***REDACTED***" in cfg_txt and "super-secret-remote-token-xyz" not in cfg_txt and test_secret_hex not in cfg_txt,
+                   "resources/read presence://config redacts tokens and never exposes secret.hex")
+
+            r_prompts = handle_standalone_rpc({"jsonrpc": "2.0", "id": 6, "method": "prompts/list"}) or {}
+            expect(len(r_prompts.get("result", {}).get("prompts", [])) == 3, "prompts/list exposes 3 prompts")
+
+            r_pget = handle_standalone_rpc({"jsonrpc": "2.0", "id": 7, "method": "prompts/get", "params": {"name": "bedtime-lockdown"}}) or {}
+            expect(bool(r_pget.get("result", {}).get("messages")), "prompts/get bedtime-lockdown returns guidance")
+
+            # 2) Exercise all 10 tools
+            ok, st = execute_standalone_tool("presence_status", {"include_peers": True})
+            expect(ok and st.get("node") == "test-workstation" and st.get("secret_loaded") is True, "presence_status reads isolated state")
+
+            ok, sm = execute_standalone_tool("presence_sleep_mode", {"action": "enable"})
+            expect(ok and sm.get("sleep_mode") is True, "presence_sleep_mode enable works")
+            ok, sm2 = execute_standalone_tool("presence_sleep_mode", {"action": "disable"})
+            expect(ok and sm2.get("sleep_mode") is False, "presence_sleep_mode disable works")
+
+            ok, p1 = execute_standalone_tool("presence_pause", {"action": "pause", "duration_minutes": 15})
+            expect(ok and p1.get("paused") is True and int(p1.get("paused_until_ms", 0)) > 0, "presence_pause timed pause works")
+            ok, p2 = execute_standalone_tool("presence_pause", {"action": "resume"})
+            expect(ok and p2.get("paused") is False and p2.get("paused_until_ms") == 0, "presence_pause resume works")
+
+            ok_bad, _ = execute_standalone_tool("presence_thresholds", {"action": "set", "lock_rssi_dbm": -65, "unlock_rssi_dbm": -70})
+            expect(not ok_bad, "presence_thresholds rejects invalid hysteresis (lock >= unlock)")
+            ok, th = execute_standalone_tool("presence_thresholds", {"action": "set", "lock_rssi_dbm": -86, "unlock_rssi_dbm": -68, "absent_lock_sec": 20})
+            expect(ok and th["thresholds"]["lock_rssi_dbm"] == -86.0 and th["thresholds"]["absent_lock_sec"] == 20.0, "presence_thresholds set validates & persists")
+
+            ok_ul, ul_res = execute_standalone_tool("presence_power_action", {"action": "unlock", "confirm": True})
+            expect((not ok_ul) and ul_res.get("error") == "unlock_disabled_by_guardrail", "presence_power_action(unlock) blocked when agent_allow_unlock=false")
+            ok_lk, lk_res = execute_standalone_tool("presence_power_action", {"action": "lock"})
+            expect(ok_lk and lk_res.get("triggered") is True, "presence_power_action(lock) succeeds in dry-run")
+
+            ok, pr1 = execute_standalone_tool("presence_peers", {"action": "upsert", "id": "phone-beacon", "name": "My Phone", "role": "android", "node_id": 1, "host": "192.168.1.30"})
+            expect(ok and len(pr1.get("peers", [])) == 1, "presence_peers upsert works")
+            ok, pr2 = execute_standalone_tool("presence_peers", {"action": "remove", "id": "phone-beacon"})
+            expect(ok and pr2.get("removed") == 1, "presence_peers remove works")
+
+            # Cross-platform protocol vector (PROTOCOL.md)
+            ok, vp1 = execute_standalone_tool("presence_verify_packet", {"packet_hex": "01011503917280dcdb479fdba91d56", "now_epoch_sec": 1795910410})
+            expect(ok and vp1.get("valid") is True and vp1["flags"]["sleep_mode_active"] is True and test_secret_hex not in json.dumps(vp1),
+                   "presence_verify_packet verifies 15B hex vector & never echoes secret")
+            ok, vp2 = execute_standalone_tool("presence_verify_packet", {"local_name": "DPAQEVA5FygNzbR5_bqR1W", "now_epoch_sec": 1795910410})
+            expect(ok and vp2.get("valid") is True and vp2.get("encoding") == "local_name", "presence_verify_packet verifies macOS DP... LocalName")
+            ok, vp3 = execute_standalone_tool("presence_verify_packet", {"packet_hex": "474d01011503917280dcdb479fdba91d56", "now_epoch_sec": 1795910410})
+            expect(ok and vp3.get("valid") is True and vp3.get("encoding") == "manufacturer_data_17b", "presence_verify_packet verifies 17B manufacturer data frame")
+            ok, vp_bad = execute_standalone_tool("presence_verify_packet", {"packet_hex": "01011503917280dcdb479fdba91d57", "now_epoch_sec": 1795910410})
+            expect(ok and vp_bad.get("valid") is False and vp_bad.get("reason") == "hmac_mismatch", "presence_verify_packet rejects tampered HMAC")
+            ok, vp_old = execute_standalone_tool("presence_verify_packet", {"packet_hex": "01011503917280dcdb479fdba91d56", "now_epoch_sec": 1795910900})
+            expect(ok and vp_old.get("valid") is False and vp_old.get("reason") == "replay_window_exceeded", "presence_verify_packet rejects stale bucket")
+
+            ok_sec_mut, sec_mut = execute_standalone_tool("presence_config", {"action": "set", "updates": {"agent_remote_token": "hijack"}})
+            expect((not ok_sec_mut) and sec_mut.get("error") == "secret_mutation_forbidden", "presence_config blocks remote token mutation")
+            ok, cfg_set = execute_standalone_tool("presence_config", {"action": "set", "updates": {"node_name": "desk-pc"}})
+            expect(ok and cfg_set.get("node_name") == "desk-pc", "presence_config updates non-secret settings")
+
+            ok, ev = execute_standalone_tool("presence_events", {"limit": 20})
+            expect(ok and ev.get("count", 0) >= 3, f"presence_events reads transition log ({ev.get('count', 0)} events)")
+
+            ok, diag = execute_standalone_tool("presence_diagnostics", {"include_logs": True})
+            expect(ok and diag.get("checks", {}).get("secret_loaded") is True and test_secret_hex not in json.dumps(diag),
+                   "presence_diagnostics checks hygiene without exposing secrets")
+
+            # 3) Live ephemeral --http endpoint verification (MCP, REST, OpenAPI, Manifest, SSE, CSRF 403, Kill Switch 503)
+            session_id = "selftest-" + secrets.token_hex(4)
+            httpd = _ThreadingHTTPServer(("127.0.0.1", 0), _make_http_handler(session_id))
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                with urllib.request.urlopen(f"{base}/.well-known/agent.json", timeout=5) as resp:
+                    cc = resp.headers.get("Cache-Control", "")
+                    m = json.loads(resp.read().decode("utf-8"))
+                    expect(resp.status == 200 and "no-store" in cc and m.get("name") == "desk-presence",
+                           "HTTP GET /.well-known/agent.json returns 200 + Cache-Control: no-store")
+
+                with urllib.request.urlopen(f"{base}/openapi.json", timeout=5) as resp:
+                    oa = json.loads(resp.read().decode("utf-8"))
+                    expect(resp.status == 200 and oa.get("openapi") == "3.1.0", "HTTP GET /openapi.json returns OpenAPI 3.1.0")
+
+                with urllib.request.urlopen(f"{base}/api/v1/status", timeout=5) as resp:
+                    st_http = json.loads(resp.read().decode("utf-8"))
+                    expect(resp.status == 200 and st_http.get("ok") is True, "HTTP GET /api/v1/status returns 200")
+
+                with urllib.request.urlopen(f"{base}/api/v1/events?once=1", timeout=5) as resp:
+                    sse_body = resp.read().decode("utf-8")
+                    expect("event: status" in sse_body and "data: " in sse_body, "HTTP GET /api/v1/events emits live SSE status frame")
+
+                # Origin header CSRF block (403)
+                csrf_req = urllib.request.Request(f"{base}/api/v1/status", headers={"Origin": "https://evil.example"})
+                csrf_code = 0
+                try:
+                    urllib.request.urlopen(csrf_req, timeout=5)
+                except urllib.error.HTTPError as e:
+                    csrf_code = e.code
+                expect(csrf_code == 403, "HTTP rejects browser Origin header with 403")
+
+                # Streamable HTTP MCP POST /mcp
+                mcp_req = urllib.request.Request(
+                    f"{base}/mcp",
+                    data=json.dumps({"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {"name": "presence_status", "arguments": {}}}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(mcp_req, timeout=5) as resp:
+                    mcp_res = json.loads(resp.read().decode("utf-8"))
+                    expect(resp.status == 200 and resp.headers.get("Mcp-Session-Id") == session_id
+                           and mcp_res.get("result", {}).get("structuredContent", {}).get("ok") is True,
+                           "HTTP POST /mcp returns structuredContent + Mcp-Session-Id")
+
+                # Kill switch test (agent_mcp_enabled: false -> 503)
+                execute_standalone_tool("presence_config", {"action": "set", "updates": {"agent_mcp_enabled": False}})
+                ks_code = 0
+                try:
+                    urllib.request.urlopen(f"{base}/api/v1/status", timeout=5)
+                except urllib.error.HTTPError as e:
+                    ks_code = e.code
+                expect(ks_code == 503, "HTTP returns 503 when agent_mcp_enabled=false kill switch engaged")
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    print("ALL PYTHON MCP SELF-TESTS PASSED." if failures == 0 else f"FAILED {failures} CHECK(S).")
+    return 0 if failures == 0 else 1
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="DeskPresence Universal MCP, REST, OpenAPI & SSE Server")
+    parser.add_argument("--http", action="store_true", help="Run as standalone Streamable HTTP MCP + REST + SSE server")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind address for --http mode (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=0, help="Port for --http mode (default: DESK_PRESENCE_MCP_PORT or 18431)")
+    parser.add_argument("--print-config", choices=["http", "stdio", "claude", "cursor", "antigravity", "codex", "vscode"])
+    parser.add_argument("--self-test", action="store_true", help="Run isolated self-test suite")
+    args = parser.parse_args()
+
+    if args.print_config:
+        print_client_config(args.print_config)
+        return
+    if args.self_test:
+        sys.exit(run_self_test())
+    if args.http:
+        port = args.port if args.port > 0 else effective_port()
+        sys.exit(serve_http(args.host, port))
+    sys.exit(serve_stdio())
+
+
+if __name__ == "__main__":
+    main()

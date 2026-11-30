@@ -1,0 +1,35 @@
+# Build outputs
+android/build/
+android/dist/
+macos/dist/
+windows/publish/
+windows/**/bin/
+windows/**/obj/
+*.apk
+*.aab
+*.dex
+*.class
+*.o
+*.obj
+*.dll
+*.exe
+*.lib
+*.exp
+*.pdb
+*.bundle/
+
+# Secrets, keystores, and runtime state (NEVER commit)
+*.keystore
+*.jks
+*.p12
+*.pem
+*.key
+*.dpapi
+secret.hex
+.seed_secret.hex
+config.json
+status.json
+*.log
+.DS_Store
+__pycache__/
+*.pyc

@@ -1,0 +1,69 @@
+# DeskPresence Signed BLE Protocol v1
+
+Cross-platform cryptographically authenticated BLE proximity protocol across three node roles:
+- **`phone-beacon`** (`node_id = 0x01`, Android 13+ / API 33+ companion app)
+- **`mac-workstation`** (`node_id = 0x02`, macOS 14+ daemon)
+- **`win-workstation`** (`node_id = 0x03`, Windows 11 daemon + Credential Provider V2)
+
+*(Human-readable node names are configured per device in `~/.config/desk-presence/config.json`; only the 1-byte `node_id` is transmitted over the air.)*
+
+## Constants
+- **16-bit BLE Service UUID**: `0xFD43` (`0000FD43-0000-1000-8000-00805F9B34FB`)
+- **BLE Manufacturer Company ID**: `0x4D47` (little-endian on air: `47 4D`)
+- **Shared Secret**: 32-byte (256-bit) cryptographically random key, hex-encoded (64 lowercase hex chars) in `~/.config/desk-presence/secret.hex` (`0600` on macOS, ACL-protected on Windows, device-protected private storage on Android). Generate with `openssl rand -hex 32`.
+- **Time Bucket**: `bucket = uint32(floor(unix_epoch_seconds / 30))` (rotates every 30s; workstation receivers accept `|bucket - now_bucket| <= 2`, Android accepts `<= 1`).
+
+## Canonical 15-Byte Binary Payload
+| Offset | Size | Field | Description |
+|---:|---:|---|---|
+| 0 | 1 | `version` | `0x01` |
+| 1 | 1 | `node_id` | `0x01` = Phone Beacon (Android), `0x02` = macOS Workstation, `0x03` = Windows Workstation |
+| 2 | 1 | `flags` | Bitmask: `0x01` = `wireless_docked` (with trickle hysteresis), `0x02` = `device_unlocked`, `0x04` = `screen_on`, `0x08` = `raw_wireless_now`, `0x10` = `sleep_mode_active` (Bedtime Sleep Toggle: mute + displays off & stay off) |
+| 3 | 4 | `bucket` | `uint32` big-endian (`floor(epoch / 30)`) |
+| 7 | 8 | `mac` | First 8 bytes of `HMAC-SHA256(secret_32B, b"DP1" || node_id || flags || bucket_be4)` |
+
+## Wire Encodings
+1. **Manufacturer Data (`phone-beacon` & `win-workstation`)**:
+   - Primary advertisement includes Service UUID `0xFD43` + Manufacturer Data (`Company ID 0x4D47`, 15-byte payload).
+   - Fits in a single 26-byte legacy BLE primary advertisement packet (no scan-response round trip required).
+   - Windows falls back gracefully to Manufacturer Data only if a host Bluetooth adapter rejects combined Service UUID + Manufacturer Data.
+2. **LocalName (`mac-workstation`, because macOS `CBPeripheralManager` only supports ServiceUUIDs + LocalName)**:
+   - Advertises Service UUID `0xFD43` + LocalName `"DP" + base64url_nopad(payload_15B)` (22 ASCII chars total).
+   - Receivers decode either Manufacturer Data (`0x4D47`) OR LocalName (`"DP"` + 20 base64url chars) into the identical 15-byte binary payload and run the identical constant-time HMAC-SHA256 verifier.
+
+## Windows Named-Pipe IPC Protocol (`\\.\pipe\DeskPresenceCP`)
+Used locally between `DeskPresenceService.exe` and `DeskPresenceCP.dll` inside `LogonUI.exe` (ACL restricted to `SYSTEM` + `BUILTIN\Administrators`):
+- Frame format: `DP1-<VERB>:<unix_epoch_sec>:<64_hex_hmac_sha256>\n`
+- Supported verbs: `UNLOCK`, `WAKE`, `SLEEP`
+- HMAC input: ASCII bytes of `DP1-<VERB>:<unix_epoch_sec>` keyed with the same 32-byte `secret.hex`
+- Replay window: `|now - unix_epoch_sec| <= 15s`, verified in constant time via Windows CNG `BCrypt`.
+
+## Default Proximity & Hysteresis Thresholds (Configurable)
+- **Phone Dock-Unlock (Android)**:
+  - Enable extended lock timeout (`lock_screen_lock_after_timeout = 86400000`, 24h) when `wireless_docked == true` AND either workstation's verified beacon was seen within `20s` with EMA RSSI `>= -78 dBm`.
+  - Trickle-full hysteresis: if battery level `>= 98%` and wireless charging drops cleanly, hold `wireless_docked` for `300s` (5 min) unless `TYPE_SIGNIFICANT_MOTION` fires or proximity drops.
+  - Revert immediately to `5000ms` (and call `DevicePolicyManager.lockNow()` if the screen is already off) when wireless charging stops beyond hysteresis or neither computer is proximal.
+- **Workstation Walk-Away Lock + Display Sleep (macOS & Windows)**:
+  - Trigger when Sleep Mode is OFF, displays are awake (`skip_walk_away_when_displays_off: true`), phone is **NOT** `wireless_docked`, AND (`ema_rssi < -84 dBm` for `4s` past `weak_rssi_input_grace_sec = 10s` OR unseen for `15s` past `local_input_grace_sec = 45s`) after previously being present at desk (`>= -78 dBm` or `wireless_docked`).
+  - Never false-lock on short BLE drops while the phone reports `wireless_docked == true` (`docked_absent_lock_sec = 60s`).
+- **Workstation Walk-Back Display Wake + Auto-Unlock (macOS & Windows)**:
+  - Reset stale EMA immediately when phone returns after `>= 8s` absence.
+  - Trigger when Sleep Mode is OFF, screen is locked, cooldown (`10s` after manual or walk-away lock) has elapsed, AND either:
+    - Verified beacon has `ema_rssi >= -70 dBm` sustained for `1.5s` (at least 2 verified packets), OR
+    - Phone transitions onto the wireless dock (`wireless_docked == true` with `ema_rssi >= -78 dBm`).
+  - Retries up to `3` times (`3s` apart) if screen remains locked while phone stays proximal; re-arms after sustained departure (`rearm_absent_sec = 20s` or `rearm_weak_hold_sec = 10s`).
+- **Sleep Toggle Mode (Bedtime / Full Mute + Displays Stay Off)**:
+  - Toggled from the Android Home Screen Widget, Quick Settings Tile, app, CLI (`--sleep-on`/`--sleep-off`/`--sleep-toggle`), or AI Agent MCP (`presence_sleep_mode`).
+  - Encoded as authenticated level-triggered flag `0x10` (`sleep_mode_active`) in the phone's BLE beacon; honored by workstations at **any valid RSSI** (`-120 < rssi < 0`, works from across the room).
+  - **When ON**:
+    - Workstations hold a system-only idle-sleep assertion (keeping BLE scanning alive while displays remain powered off), mute all audio output devices, turn off all displays, and suppress walk-away/walk-back transitions.
+    - Display watchdogs (`screensDidWakeNotification`/`CGDisplayIsAsleep` on macOS; `GUID_CONSOLE_DISPLAY_STATE` on Windows) immediately re-sleep displays and re-enforce mute if anything wakes a screen.
+    - State is persisted to disk; if the phone leaves BLE range or powers off, workstations **stay dark and muted**.
+  - **When Untoggled (OFF)**:
+    - Receiving a verified beacon with `0x10 == 0` (or local `--sleep-off` / MCP `disable`) releases the system-sleep assertion, unmutes all audio output devices, wakes all displays, and optionally auto-unlocks if locked (`sleep_mode_auto_unlock_on_wake`, default `true`).
+
+## Cross-Platform Test Vector
+- `secret` (32B): `0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef`
+- `node_id`: `0x01`, `flags`: `0x15` (`wireless_docked | screen_on | sleep_mode_active`), `epoch_sec`: `1795910400` (`bucket = 59863680 = 0x03917280`)
+- Canonical 15-byte hex payload: `01011503917280dcdb479fdba91d56`
+- macOS LocalName encoding: `DPAQEVA5FygNzbR5_bqR1W`

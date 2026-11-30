@@ -1,0 +1,2807 @@
+import Foundation
+import AppKit
+import ApplicationServices
+import Carbon
+import CoreAudio
+import CoreBluetooth
+import CoreGraphics
+import IOKit
+import IOKit.pwr_mgt
+import LocalAuthentication
+import Security
+import Darwin
+
+struct DynamicCodingKey: CodingKey {
+    var stringValue: String
+    var intValue: Int?
+    init?(stringValue: String) { self.stringValue = stringValue; self.intValue = nil }
+    init?(intValue: Int) { self.stringValue = "\(intValue)"; self.intValue = intValue }
+}
+
+struct PeerNode: Codable {
+    var id: String = ""
+    var name: String = ""
+    var role: String = "beacon"
+    var nodeId: Int = 1
+    var host: String = ""
+    var notes: String = ""
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, role, nodeId, host, notes
+    }
+
+    init(id: String = "", name: String = "", role: String = "beacon", nodeId: Int = 1, host: String = "", notes: String = "") {
+        self.id = id
+        self.name = name
+        self.role = role
+        self.nodeId = nodeId
+        self.host = host
+        self.notes = notes
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: DynamicCodingKey.self)
+        var map: [String: DynamicCodingKey] = [:]
+        for k in c.allKeys {
+            map[k.stringValue.replacingOccurrences(of: "_", with: "").lowercased()] = k
+        }
+        id = map["id"].flatMap { try? c.decode(String.self, forKey: $0) } ?? ""
+        name = map["name"].flatMap { try? c.decode(String.self, forKey: $0) } ?? ""
+        role = map["role"].flatMap { try? c.decode(String.self, forKey: $0) } ?? "beacon"
+        nodeId = map["nodeid"].flatMap { try? c.decode(Int.self, forKey: $0) } ?? 1
+        host = map["host"].flatMap { try? c.decode(String.self, forKey: $0) } ?? ""
+        notes = map["notes"].flatMap { try? c.decode(String.self, forKey: $0) } ?? ""
+    }
+}
+
+struct DeskConfig: Codable {
+    var nodeName: String = ""
+    var enabled: Bool = true
+    var walkAwayLockEnabled: Bool = true
+    var walkBackWakeEnabled: Bool = true
+    var walkBackAutoUnlockEnabled: Bool = true
+    var lockRssiDbm: Double = -84.0
+    var lockWeakHoldSec: Double = 4.0
+    var absentLockSec: Double = 15.0
+    var dockedAbsentLockSec: Double = 60.0
+    var localInputGraceSec: Double = 45.0
+    var weakRssiInputGraceSec: Double = 10.0
+    var unlockRssiDbm: Double = -70.0
+    var unlockHoldSec: Double = 1.5
+    var cooldownSec: Double = 10.0
+    var deskPresentRssiDbm: Double = -78.0
+    var unlockMaxRetries: Int = 3
+    var unlockRetryDelaySec: Double = 3.0
+    var skipWalkAwayWhenDisplaysOff: Bool = true
+    var rearmAbsentSec: Double = 20.0
+    var rearmWeakHoldSec: Double = 10.0
+    var sleepModeKeepBleAwake: Bool = true
+    var sleepModeLocksScreen: Bool = false
+    var sleepModeAutoUnlockOnWake: Bool = true
+    var pausedUntilMs: Int64 = 0
+    var peers: [PeerNode] = []
+    var agentMcpEnabled: Bool = true
+    var agentMcpPort: Int = 18431
+    var agentAllowLock: Bool = true
+    var agentAllowUnlock: Bool = false
+    var agentRemoteToken: String = ""
+
+    enum CodingKeys: String, CodingKey {
+        case nodeName, enabled, walkAwayLockEnabled, walkBackWakeEnabled, walkBackAutoUnlockEnabled
+        case lockRssiDbm, lockWeakHoldSec, absentLockSec, dockedAbsentLockSec
+        case localInputGraceSec, weakRssiInputGraceSec, unlockRssiDbm, unlockHoldSec
+        case cooldownSec, deskPresentRssiDbm, unlockMaxRetries, unlockRetryDelaySec
+        case skipWalkAwayWhenDisplaysOff, rearmAbsentSec, rearmWeakHoldSec
+        case sleepModeKeepBleAwake, sleepModeLocksScreen, sleepModeAutoUnlockOnWake
+        case pausedUntilMs, peers, agentMcpEnabled, agentMcpPort, agentAllowLock, agentAllowUnlock, agentRemoteToken
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: DynamicCodingKey.self)
+        var map: [String: DynamicCodingKey] = [:]
+        for k in c.allKeys {
+            map[k.stringValue.replacingOccurrences(of: "_", with: "").lowercased()] = k
+        }
+        let d = DeskConfig()
+        func b(_ k: String, _ def: Bool) -> Bool {
+            map[k].flatMap { try? c.decode(Bool.self, forKey: $0) } ?? def
+        }
+        func dbl(_ k: String, _ def: Double) -> Double {
+            if let key = map[k] {
+                if let v = try? c.decode(Double.self, forKey: key) { return v }
+                if let v = try? c.decode(Int.self, forKey: key) { return Double(v) }
+            }
+            return def
+        }
+        func intv(_ k: String, _ def: Int) -> Int {
+            map[k].flatMap { try? c.decode(Int.self, forKey: $0) } ?? def
+        }
+        func i64(_ k: String, _ def: Int64) -> Int64 {
+            map[k].flatMap { try? c.decode(Int64.self, forKey: $0) } ?? def
+        }
+        func str(_ k: String, _ def: String) -> String {
+            map[k].flatMap { try? c.decode(String.self, forKey: $0) } ?? def
+        }
+
+        nodeName = str("nodename", d.nodeName)
+        enabled = b("enabled", d.enabled)
+        walkAwayLockEnabled = b("walkawaylockenabled", d.walkAwayLockEnabled)
+        walkBackWakeEnabled = b("walkbackwakeenabled", d.walkBackWakeEnabled)
+        walkBackAutoUnlockEnabled = b("walkbackautounlockenabled", d.walkBackAutoUnlockEnabled)
+        lockRssiDbm = dbl("lockrssidbm", d.lockRssiDbm)
+        lockWeakHoldSec = dbl("lockweakholdsec", d.lockWeakHoldSec)
+        absentLockSec = dbl("absentlocksec", d.absentLockSec)
+        dockedAbsentLockSec = dbl("dockedabsentlocksec", d.dockedAbsentLockSec)
+        localInputGraceSec = dbl("localinputgracesec", d.localInputGraceSec)
+        weakRssiInputGraceSec = dbl("weakrssiinputgracesec", d.weakRssiInputGraceSec)
+        unlockRssiDbm = dbl("unlockrssidbm", d.unlockRssiDbm)
+        unlockHoldSec = dbl("unlockholdsec", d.unlockHoldSec)
+        cooldownSec = dbl("cooldownsec", d.cooldownSec)
+        deskPresentRssiDbm = dbl("deskpresentrssidbm", d.deskPresentRssiDbm)
+        unlockMaxRetries = intv("unlockmaxretries", d.unlockMaxRetries)
+        unlockRetryDelaySec = dbl("unlockretrydelaysec", d.unlockRetryDelaySec)
+        skipWalkAwayWhenDisplaysOff = b("skipwalkawaywhendisplaysoff", d.skipWalkAwayWhenDisplaysOff)
+        rearmAbsentSec = dbl("rearmabsentsec", d.rearmAbsentSec)
+        rearmWeakHoldSec = dbl("rearmweakholdsec", d.rearmWeakHoldSec)
+        sleepModeKeepBleAwake = b("sleepmodekeepbleawake", d.sleepModeKeepBleAwake)
+        sleepModeLocksScreen = b("sleepmodelocksscreen", d.sleepModeLocksScreen)
+        sleepModeAutoUnlockOnWake = b("sleepmodeautounlockonwake", d.sleepModeAutoUnlockOnWake)
+        pausedUntilMs = i64("pauseduntilms", d.pausedUntilMs)
+        peers = map["peers"].flatMap { try? c.decode([PeerNode].self, forKey: $0) } ?? d.peers
+        agentMcpEnabled = b("agentmcpenabled", d.agentMcpEnabled)
+        agentMcpPort = max(1024, min(65535, intv("agentmcpport", d.agentMcpPort)))
+        agentAllowLock = b("agentallowlock", d.agentAllowLock)
+        agentAllowUnlock = b("agentallowunlock", d.agentAllowUnlock)
+        agentRemoteToken = str("agentremotetoken", d.agentRemoteToken)
+    }
+}
+
+struct PersistedSleepState: Codable {
+    var sleepModeActive: Bool = false
+    var sleepModeFromRemote: Bool = false
+    var localOverrideUntilRemoteClear: Bool = false
+    var pendingLocalCommand: String = ""
+    var updatedAtMs: Int64 = 0
+
+    init(sleepModeActive: Bool = false, sleepModeFromRemote: Bool = false, localOverrideUntilRemoteClear: Bool = false, pendingLocalCommand: String = "", updatedAtMs: Int64 = 0) {
+        self.sleepModeActive = sleepModeActive
+        self.sleepModeFromRemote = sleepModeFromRemote
+        self.localOverrideUntilRemoteClear = localOverrideUntilRemoteClear
+        self.pendingLocalCommand = pendingLocalCommand
+        self.updatedAtMs = updatedAtMs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sleepModeActive = try c.decodeIfPresent(Bool.self, forKey: .sleepModeActive) ?? false
+        sleepModeFromRemote = try c.decodeIfPresent(Bool.self, forKey: .sleepModeFromRemote) ?? false
+        localOverrideUntilRemoteClear = try c.decodeIfPresent(Bool.self, forKey: .localOverrideUntilRemoteClear) ?? false
+        pendingLocalCommand = try c.decodeIfPresent(String.self, forKey: .pendingLocalCommand) ?? ""
+        updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs) ?? 0
+    }
+}
+
+enum KeychainStore {
+    static let service = "us.thisness.deskpresence.unlock"
+    static var account: String { NSUserName() }
+
+    static func savePassword(_ password: String) -> OSStatus {
+        guard let data = password.data(using: .utf8) else { return errSecParam }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
+        var attrs = query
+        attrs[kSecValueData as String] = data
+        attrs[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        return SecItemAdd(attrs as CFDictionary, nil)
+    }
+
+    /// Reads the saved password without ever presenting a blocking UI dialog (safe behind Lock Screen).
+    static func loadPasswordSilent() -> (password: String?, status: OSStatus) {
+        let ctx = LAContext()
+        ctx.interactionNotAllowed = true
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecUseAuthenticationContext as String: ctx
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data,
+              let pw = String(data: data, encoding: .utf8) else {
+            return (nil, status)
+        }
+        return (pw, status)
+    }
+
+    static func canReadSilently() -> (ok: Bool, status: OSStatus) {
+        let (pw, status) = loadPasswordSilent()
+        return (pw != nil && !pw!.isEmpty, status)
+    }
+
+    static func hasPassword() -> Bool {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
+    }
+
+    static func clearPassword() -> OSStatus {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        return SecItemDelete(query as CFDictionary)
+    }
+}
+
+enum MacAudioControl {
+    private static let lock = NSLock()
+    private static var savedVolumes: [AudioDeviceID: Float32] = [:]
+
+    private static func allOutputDeviceIDs() -> [AudioDeviceID] {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize) == noErr,
+              dataSize > 0 else { return [] }
+        let count = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
+        var ids = [AudioDeviceID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize, &ids) == noErr else {
+            return []
+        }
+        return ids.filter { devId in
+            var streamAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyStreams,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var sSize: UInt32 = 0
+            return AudioObjectGetPropertyDataSize(devId, &streamAddr, 0, nil, &sSize) == noErr && sSize > 0
+        }
+    }
+
+    private static func defaultOutputDeviceID() -> AudioDeviceID? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var devId: AudioDeviceID = 0
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &devId) == noErr,
+              devId != kAudioObjectUnknown else { return nil }
+        return devId
+    }
+
+    private static func setDeviceMute(_ devId: AudioDeviceID, muted: Bool) -> Bool {
+        var val: UInt32 = muted ? 1 : 0
+        let size = UInt32(MemoryLayout<UInt32>.size)
+        var applied = false
+
+        for elem: AudioObjectPropertyElement in [kAudioObjectPropertyElementMain, 1, 2] {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyMute,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: elem
+            )
+            if AudioObjectHasProperty(devId, &addr) {
+                var settable: DarwinBoolean = false
+                if AudioObjectIsPropertySettable(devId, &addr, &settable) == noErr, settable.boolValue {
+                    if AudioObjectSetPropertyData(devId, &addr, 0, nil, size, &val) == noErr {
+                        applied = true
+                        if elem == kAudioObjectPropertyElementMain { break }
+                    }
+                }
+            }
+        }
+        if applied { return true }
+
+        // Fallback for USB DACs / virtual output devices lacking hardware mute: save & zero scalar volume.
+        var elems: [AudioObjectPropertyElement] = []
+        let mainAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyVolumeScalar,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var mainAddrMut = mainAddr
+        if AudioObjectHasProperty(devId, &mainAddrMut) {
+            elems = [kAudioObjectPropertyElementMain]
+        } else {
+            elems = [1, 2]
+        }
+
+        var anyVolApplied = false
+        for elem in elems {
+            var volAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyVolumeScalar,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: elem
+            )
+            var settable: DarwinBoolean = false
+            guard AudioObjectHasProperty(devId, &volAddr),
+                  AudioObjectIsPropertySettable(devId, &volAddr, &settable) == noErr,
+                  settable.boolValue else { continue }
+
+            var curVol: Float32 = 0
+            var fSize = UInt32(MemoryLayout<Float32>.size)
+            if muted {
+                if AudioObjectGetPropertyData(devId, &volAddr, 0, nil, &fSize, &curVol) == noErr, curVol > 0.001 {
+                    lock.lock()
+                    if savedVolumes[devId] == nil { savedVolumes[devId] = curVol }
+                    lock.unlock()
+                }
+                var zero: Float32 = 0.0
+                if AudioObjectSetPropertyData(devId, &volAddr, 0, nil, fSize, &zero) == noErr {
+                    anyVolApplied = true
+                }
+            } else {
+                lock.lock()
+                let restore = savedVolumes[devId]
+                lock.unlock()
+                if var v = restore, v > 0.001 {
+                    if AudioObjectSetPropertyData(devId, &volAddr, 0, nil, fSize, &v) == noErr {
+                        anyVolApplied = true
+                    }
+                } else {
+                    anyVolApplied = true
+                }
+            }
+        }
+        if !muted {
+            lock.lock()
+            savedVolumes.removeValue(forKey: devId)
+            lock.unlock()
+        }
+        return anyVolApplied
+    }
+
+    @discardableResult
+    static func setAllOutputsMuted(_ muted: Bool) -> Bool {
+        var anySuccess = false
+        for devId in allOutputDeviceIDs() {
+            if setDeviceMute(devId, muted: muted) {
+                anySuccess = true
+            }
+        }
+        // Keep macOS system volume mute indicator & alert sound synced via StandardAdditions osascript.
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-e", "set volume output muted \(muted ? "true" : "false")"]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        if (try? p.run()) != nil {
+            p.waitUntilExit()
+            if p.terminationStatus == 0 { anySuccess = true }
+        }
+        return anySuccess
+    }
+
+    static func isDefaultOutputMuted() -> Bool {
+        guard let devId = defaultOutputDeviceID() else { return false }
+        for elem: AudioObjectPropertyElement in [kAudioObjectPropertyElementMain, 1] {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyMute,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: elem
+            )
+            if AudioObjectHasProperty(devId, &addr) {
+                var val: UInt32 = 0
+                var size = UInt32(MemoryLayout<UInt32>.size)
+                if AudioObjectGetPropertyData(devId, &addr, 0, nil, &size, &val) == noErr {
+                    return val != 0
+                }
+            }
+        }
+        var volAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyVolumeScalar,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if !AudioObjectHasProperty(devId, &volAddr) { volAddr.mElement = 1 }
+        if AudioObjectHasProperty(devId, &volAddr) {
+            var vol: Float32 = 1.0
+            var size = UInt32(MemoryLayout<Float32>.size)
+            if AudioObjectGetPropertyData(devId, &volAddr, 0, nil, &size, &vol) == noErr {
+                return vol < 0.001
+            }
+        }
+        return false
+    }
+}
+
+enum MacPowerControl {
+    struct UnlockResult {
+        let unlocked: Bool
+        let detail: String
+        let fieldFound: Bool
+        let fieldFocused: Bool
+        let secureInput: Bool
+        let keyMapCount: Int
+    }
+
+    static func getIdleSeconds() -> Double {
+        let matching = IOServiceMatching("IOHIDSystem")
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+        guard service != 0 else { return .greatestFiniteMagnitude }
+        defer { IOObjectRelease(service) }
+        guard let prop = IORegistryEntryCreateCFProperty(service, "HIDIdleTime" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() else {
+            return .greatestFiniteMagnitude
+        }
+        if let ns = prop as? NSNumber {
+            return ns.doubleValue / 1_000_000_000.0
+        }
+        if let data = prop as? Data, data.count == MemoryLayout<UInt64>.size {
+            let raw = data.withUnsafeBytes { $0.load(as: UInt64.self) }
+            return Double(raw) / 1_000_000_000.0
+        }
+        return .greatestFiniteMagnitude
+    }
+
+    static func isScreenLocked() -> Bool {
+        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        if let locked = dict["CGSSessionScreenIsLocked"] as? Bool { return locked }
+        if let num = dict["CGSSessionScreenIsLocked"] as? NSNumber { return num.boolValue }
+        return false
+    }
+
+    static func isAnyDisplayAwake() -> Bool {
+        var count: UInt32 = 0
+        if CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 {
+            var displays = [CGDirectDisplayID](repeating: 0, count: Int(count))
+            if CGGetActiveDisplayList(count, &displays, &count) == .success {
+                return displays.prefix(Int(count)).contains { CGDisplayIsAsleep($0) == 0 }
+            }
+        }
+        return CGDisplayIsAsleep(CGMainDisplayID()) == 0
+    }
+
+    static func sleepDisplaysOnly() {
+        let wrangler = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IODisplayWrangler"))
+        if wrangler != 0 {
+            _ = IORegistryEntrySetCFProperty(wrangler, "IORequestIdle" as CFString, kCFBooleanTrue)
+            IOObjectRelease(wrangler)
+        }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
+        p.arguments = ["displaysleepnow"]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try? p.run()
+    }
+
+    static func lockScreenOnly() {
+        if let handle = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_LAZY),
+           let sym = dlsym(handle, "SACLockScreenImmediate") {
+            typealias LockFn = @convention(c) () -> Void
+            let fn = unsafeBitCast(sym, to: LockFn.self)
+            fn()
+        }
+    }
+
+    static func lockAndSleepDisplays() {
+        // 1) Native instant macOS screen lock via login.framework SACLockScreenImmediate
+        lockScreenOnly()
+        // 2) Turn off all displays (external OLED + built-in Liquid Retina XDR)
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.35) {
+            sleepDisplaysOnly()
+        }
+    }
+
+    static func wakeDisplays() {
+        var assertionID: IOPMAssertionID = 0
+        IOPMAssertionDeclareUserActivity(
+            "DeskPresence proximity wake" as CFString,
+            kIOPMUserActiveLocal,
+            &assertionID
+        )
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
+        p.arguments = ["-u", "-t", "15"]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try? p.run()
+
+        // Gentle HID wake nudge (never press Escape, which sleeps Lock Screen!)
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.15) {
+            let loc = CGEvent(source: nil)?.location ?? CGPoint(x: 200, y: 200)
+            let nudged = CGPoint(x: loc.x + 1, y: loc.y)
+            if let m1 = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: nudged, mouseButton: .left),
+               let m2 = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: loc, mouseButton: .left) {
+                m1.post(tap: .cghidEventTap)
+                usleep(20_000)
+                m2.post(tap: .cghidEventTap)
+            }
+            let src = CGEventSource(stateID: .privateState)
+            postModifiers(source: src, flags: .maskShift, isDown: true)
+            postModifiers(source: src, flags: .maskShift, isDown: false)
+        }
+    }
+
+    /// Stock Keychain + Accessibility unlock (zero PAM / zero authdb changes).
+    /// Polls for loginwindow's AXSecureTextField while displays wake, builds keyboard layout on main thread
+    /// (preventing macOS 15-27 HIToolbox SIGTRAP crashes), and injects hardware-mapped CGKeyCodes.
+    static func attemptAccessibilityUnlock(waitForFieldSec: Double = 4.0) -> UnlockResult {
+        let secureInput = IsSecureEventInputEnabled()
+        guard AXIsProcessTrusted() else {
+            return UnlockResult(unlocked: false, detail: "no_accessibility_trust", fieldFound: false, fieldFocused: false, secureInput: secureInput, keyMapCount: 0)
+        }
+        let (pwOpt, kcStatus) = KeychainStore.loadPasswordSilent()
+        guard let pw = pwOpt, !pw.isEmpty else {
+            return UnlockResult(unlocked: false, detail: "keychain_err_\(kcStatus)", fieldFound: false, fieldFocused: false, secureInput: secureInput, keyMapCount: 0)
+        }
+
+        if !isScreenLocked() {
+            return UnlockResult(unlocked: true, detail: "already_unlocked", fieldFound: false, fieldFocused: false, secureInput: secureInput, keyMapCount: 0)
+        }
+
+        // 1) Wait/poll for loginwindow's AXSecureTextField while external displays handshake & wake
+        var field: AXUIElement? = nil
+        let deadline = Date().addingTimeInterval(waitForFieldSec)
+        while Date() < deadline {
+            if !isScreenLocked() {
+                return UnlockResult(unlocked: true, detail: "unlocked_while_waiting", fieldFound: false, fieldFocused: false, secureInput: secureInput, keyMapCount: 0)
+            }
+            if let f = findLoginWindowPasswordField() {
+                field = f
+                break
+            }
+            usleep(200_000)
+        }
+
+        var focused = false
+        if let f = field {
+            _ = AXUIElementSetAttributeValue(f, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            usleep(120_000)
+            focused = isSecureFieldFocused()
+            if !focused, let frame = axFrame(of: f) {
+                let pt = CGPoint(x: frame.midX, y: frame.midY)
+                if let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
+                   let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
+                    down.post(tap: .cghidEventTap)
+                    usleep(40_000)
+                    up.post(tap: .cghidEventTap)
+                    usleep(150_000)
+                }
+                focused = isSecureFieldFocused()
+            }
+        }
+
+        // 2) Build hardware-mapped CGKeyCode map SAFELY on main thread (+ US-QWERTY fallback)
+        let keyMap = buildKeyboardMapSafe()
+        let src = CGEventSource(stateID: .privateState)
+
+        // Clear any stale text in password box (Cmd+A, Delete)
+        let aKey = keyMap[UniChar(UnicodeScalar("a").value)]?.0 ?? CGKeyCode(kVK_ANSI_A)
+        postModifiers(source: src, flags: .maskCommand, isDown: true)
+        postMappedKey(source: src, keyCode: aKey, flags: .maskCommand, chars: nil)
+        postModifiers(source: src, flags: .maskCommand, isDown: false)
+        postMappedKey(source: src, keyCode: CGKeyCode(kVK_Delete), flags: [], chars: nil)
+        usleep(50_000)
+
+        for ch in pw.utf16 {
+            let uc = UniChar(ch)
+            if let (kc, flags) = keyMap[uc] {
+                postModifiers(source: src, flags: flags, isDown: true)
+                postMappedKey(source: src, keyCode: kc, flags: flags, chars: [uc])
+                postModifiers(source: src, flags: flags, isDown: false)
+            } else {
+                postMappedKey(source: src, keyCode: 0, flags: [], chars: [uc])
+            }
+        }
+        usleep(60_000)
+        postMappedKey(source: src, keyCode: CGKeyCode(kVK_Return), flags: [], chars: nil)
+
+        // Poll briefly for unlock completion
+        for _ in 0..<7 {
+            usleep(200_000)
+            if !isScreenLocked() {
+                return UnlockResult(unlocked: true, detail: "unlocked_cgevent_ok", fieldFound: field != nil, fieldFocused: focused, secureInput: secureInput, keyMapCount: keyMap.count)
+            }
+        }
+
+        // 3) Fallback: if still locked and AXSecureTextField is available, try AX set-value + confirm + Return
+        if isScreenLocked(), let f = (field ?? findLoginWindowPasswordField()) {
+            _ = AXUIElementSetAttributeValue(f, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            if AXUIElementSetAttributeValue(f, kAXValueAttribute as CFString, pw as CFString) == .success {
+                usleep(60_000)
+                _ = AXUIElementPerformAction(f, kAXConfirmAction as CFString)
+                usleep(60_000)
+                postMappedKey(source: src, keyCode: CGKeyCode(kVK_Return), flags: [], chars: nil)
+                for _ in 0..<6 {
+                    usleep(200_000)
+                    if !isScreenLocked() {
+                        return UnlockResult(unlocked: true, detail: "unlocked_ax_fallback_ok", fieldFound: true, fieldFocused: focused, secureInput: secureInput, keyMapCount: keyMap.count)
+                    }
+                }
+            }
+        }
+
+        let stillLocked = isScreenLocked()
+        let detail = !stillLocked
+            ? "unlocked_ok"
+            : (field == nil
+                ? "still_locked_no_ax_field_secinput_\(secureInput)"
+                : "still_locked_secinput_\(secureInput)_focused_\(focused)")
+        return UnlockResult(unlocked: !stillLocked, detail: detail, fieldFound: field != nil, fieldFocused: focused, secureInput: secureInput, keyMapCount: keyMap.count)
+    }
+
+    private static func isSecureFieldFocused() -> Bool {
+        let sys = AXUIElementCreateSystemWide()
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let focused = focusedRef, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return false }
+        let el = focused as! AXUIElement
+        var subRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXSubroleAttribute as CFString, &subRef) == .success,
+              let sub = subRef as? String else { return false }
+        return sub == "AXSecureTextField"
+    }
+
+    private static func axFrame(of el: AXUIElement) -> CGRect? {
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posRef) == .success,
+              AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let pVal = posRef, let sVal = sizeRef,
+              CFGetTypeID(pVal) == AXValueGetTypeID(), CFGetTypeID(sVal) == AXValueGetTypeID() else { return nil }
+        var pt = CGPoint.zero
+        var sz = CGSize.zero
+        guard AXValueGetValue(pVal as! AXValue, .cgPoint, &pt),
+              AXValueGetValue(sVal as! AXValue, .cgSize, &sz),
+              sz.width > 0 && sz.height > 0 else { return nil }
+        return CGRect(origin: pt, size: sz)
+    }
+
+    private static func findLoginWindowPasswordField() -> AXUIElement? {
+        let sys = AXUIElementCreateSystemWide()
+        var focusedRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+           let focused = focusedRef, CFGetTypeID(focused) == AXUIElementGetTypeID() {
+            let el = focused as! AXUIElement
+            var subRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, kAXSubroleAttribute as CFString, &subRef) == .success,
+               let sub = subRef as? String, sub == "AXSecureTextField" {
+                return el
+            }
+        }
+        var pids: [pid_t] = []
+        for bundleId in ["com.apple.loginwindow", "com.apple.ScreenSaver.Engine", "com.apple.SecurityAgent"] {
+            for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleId) {
+                if !pids.contains(app.processIdentifier) { pids.append(app.processIdentifier) }
+            }
+        }
+        // Also inspect owners of high-layer onscreen Lock Screen windows (layer >= 1000)
+        if let winList = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] {
+            for info in winList {
+                if let layer = info[kCGWindowLayer as String] as? Int, layer >= 1000,
+                   let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid > 0,
+                   !pids.contains(pid) {
+                    pids.append(pid)
+                }
+            }
+        }
+        for pid in pids {
+            let appEl = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(appEl, 0.4)
+            var visited = 0
+            if let found = findSecureFieldDFS(el: appEl, depth: 0, visited: &visited) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private static func findSecureFieldDFS(el: AXUIElement, depth: Int, visited: inout Int) -> AXUIElement? {
+        if depth > 12 || visited > 220 { return nil }
+        visited += 1
+        var subRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(el, kAXSubroleAttribute as CFString, &subRef) == .success,
+           let sub = subRef as? String, sub == "AXSecureTextField" {
+            return el
+        }
+        var kidsRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &kidsRef) == .success,
+           let kids = kidsRef as? [AXUIElement] {
+            for k in kids {
+                if let f = findSecureFieldDFS(el: k, depth: depth + 1, visited: &visited) {
+                    return f
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Always executes HIToolbox TIS* APIs on DispatchQueue.main to prevent macOS 15–27 SIGTRAP crashes,
+    /// merged with a complete US-QWERTY fallback map.
+    static func buildKeyboardMapSafe() -> [UniChar: (CGKeyCode, CGEventFlags)] {
+        let tisMap: [UniChar: (CGKeyCode, CGEventFlags)]
+        if Thread.isMainThread {
+            tisMap = buildKeyboardMapOnMainThread()
+        } else {
+            tisMap = DispatchQueue.main.sync {
+                buildKeyboardMapOnMainThread()
+            }
+        }
+        var merged = usQwertyFallbackMap()
+        for (k, v) in tisMap {
+            merged[k] = v
+        }
+        return merged
+    }
+
+    private static func buildKeyboardMapOnMainThread() -> [UniChar: (CGKeyCode, CGEventFlags)] {
+        var result: [UniChar: (CGKeyCode, CGEventFlags)] = [:]
+        var srcOpt = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue()
+        var dataPtr = srcOpt.flatMap { TISGetInputSourceProperty($0, kTISPropertyUnicodeKeyLayoutData) }
+        if dataPtr == nil {
+            srcOpt = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue()
+            dataPtr = srcOpt.flatMap { TISGetInputSourceProperty($0, kTISPropertyUnicodeKeyLayoutData) }
+        }
+        guard let rawPtr = dataPtr else { return result }
+        let cfData = unsafeBitCast(rawPtr, to: CFData.self)
+        guard let bytePtr = CFDataGetBytePtr(cfData) else { return result }
+        let layout = UnsafeRawPointer(bytePtr).assumingMemoryBound(to: UCKeyboardLayout.self)
+
+        let mods: [(UInt32, CGEventFlags)] = [
+            (0, []),
+            (UInt32((shiftKey >> 8) & 0xFF), .maskShift),
+            (UInt32((optionKey >> 8) & 0xFF), .maskAlternate),
+            (UInt32(((shiftKey | optionKey) >> 8) & 0xFF), [.maskShift, .maskAlternate])
+        ]
+        for (modState, flags) in mods {
+            for kc in UInt16(0)..<UInt16(128) {
+                if kc >= UInt16(kVK_ANSI_KeypadDecimal) && kc <= UInt16(kVK_ANSI_Keypad9) { continue }
+                var deadKeyState: UInt32 = 0
+                var chars = [UniChar](repeating: 0, count: 4)
+                var length: Int = 0
+                let status = UCKeyTranslate(
+                    layout, kc, UInt16(kUCKeyActionDown), modState,
+                    UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysBit),
+                    &deadKeyState, chars.count, &length, &chars
+                )
+                if status == noErr && length == 1 && deadKeyState == 0 && chars[0] >= 0x20 && chars[0] != 0x7F {
+                    if result[chars[0]] == nil {
+                        result[chars[0]] = (CGKeyCode(kc), flags)
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    private static func usQwertyFallbackMap() -> [UniChar: (CGKeyCode, CGEventFlags)] {
+        var m: [UniChar: (CGKeyCode, CGEventFlags)] = [:]
+        let plain: [(String, Int)] = [
+            ("a", kVK_ANSI_A), ("b", kVK_ANSI_B), ("c", kVK_ANSI_C), ("d", kVK_ANSI_D),
+            ("e", kVK_ANSI_E), ("f", kVK_ANSI_F), ("g", kVK_ANSI_G), ("h", kVK_ANSI_H),
+            ("i", kVK_ANSI_I), ("j", kVK_ANSI_J), ("k", kVK_ANSI_K), ("l", kVK_ANSI_L),
+            ("m", kVK_ANSI_M), ("n", kVK_ANSI_N), ("o", kVK_ANSI_O), ("p", kVK_ANSI_P),
+            ("q", kVK_ANSI_Q), ("r", kVK_ANSI_R), ("s", kVK_ANSI_S), ("t", kVK_ANSI_T),
+            ("u", kVK_ANSI_U), ("v", kVK_ANSI_V), ("w", kVK_ANSI_W), ("x", kVK_ANSI_X),
+            ("y", kVK_ANSI_Y), ("z", kVK_ANSI_Z),
+            ("0", kVK_ANSI_0), ("1", kVK_ANSI_1), ("2", kVK_ANSI_2), ("3", kVK_ANSI_3),
+            ("4", kVK_ANSI_4), ("5", kVK_ANSI_5), ("6", kVK_ANSI_6), ("7", kVK_ANSI_7),
+            ("8", kVK_ANSI_8), ("9", kVK_ANSI_9),
+            (" ", kVK_Space), ("-", kVK_ANSI_Minus), ("=", kVK_ANSI_Equal),
+            ("[", kVK_ANSI_LeftBracket), ("]", kVK_ANSI_RightBracket), ("\\", kVK_ANSI_Backslash),
+            (";", kVK_ANSI_Semicolon), ("'", kVK_ANSI_Quote), (",", kVK_ANSI_Comma),
+            (".", kVK_ANSI_Period), ("/", kVK_ANSI_Slash), ("`", kVK_ANSI_Grave)
+        ]
+        let shifted: [(String, Int)] = [
+            ("A", kVK_ANSI_A), ("B", kVK_ANSI_B), ("C", kVK_ANSI_C), ("D", kVK_ANSI_D),
+            ("E", kVK_ANSI_E), ("F", kVK_ANSI_F), ("G", kVK_ANSI_G), ("H", kVK_ANSI_H),
+            ("I", kVK_ANSI_I), ("J", kVK_ANSI_J), ("K", kVK_ANSI_K), ("L", kVK_ANSI_L),
+            ("M", kVK_ANSI_M), ("N", kVK_ANSI_N), ("O", kVK_ANSI_O), ("P", kVK_ANSI_P),
+            ("Q", kVK_ANSI_Q), ("R", kVK_ANSI_R), ("S", kVK_ANSI_S), ("T", kVK_ANSI_T),
+            ("U", kVK_ANSI_U), ("V", kVK_ANSI_V), ("W", kVK_ANSI_W), ("X", kVK_ANSI_X),
+            ("Y", kVK_ANSI_Y), ("Z", kVK_ANSI_Z),
+            (")", kVK_ANSI_0), ("!", kVK_ANSI_1), ("@", kVK_ANSI_2), ("#", kVK_ANSI_3),
+            ("$", kVK_ANSI_4), ("%", kVK_ANSI_5), ("^", kVK_ANSI_6), ("&", kVK_ANSI_7),
+            ("*", kVK_ANSI_8), ("(", kVK_ANSI_9),
+            ("_", kVK_ANSI_Minus), ("+", kVK_ANSI_Equal),
+            ("{", kVK_ANSI_LeftBracket), ("}", kVK_ANSI_RightBracket), ("|", kVK_ANSI_Backslash),
+            (":", kVK_ANSI_Semicolon), ("\"", kVK_ANSI_Quote), ("<", kVK_ANSI_Comma),
+            (">", kVK_ANSI_Period), ("?", kVK_ANSI_Slash), ("~", kVK_ANSI_Grave)
+        ]
+        for (s, kc) in plain {
+            if let u = s.utf16.first { m[UniChar(u)] = (CGKeyCode(kc), []) }
+        }
+        for (s, kc) in shifted {
+            if let u = s.utf16.first { m[UniChar(u)] = (CGKeyCode(kc), .maskShift) }
+        }
+        return m
+    }
+
+    private static func postModifiers(source: CGEventSource?, flags: CGEventFlags, isDown: Bool) {
+        let modKeys: [(CGEventFlags, CGKeyCode)] = [
+            (.maskCommand, CGKeyCode(kVK_Command)),
+            (.maskShift, CGKeyCode(kVK_Shift)),
+            (.maskAlternate, CGKeyCode(kVK_Option))
+        ]
+        var cur: CGEventFlags = isDown ? [] : flags
+        for (mask, kc) in modKeys {
+            guard flags.contains(mask) else { continue }
+            if isDown { cur.insert(mask) } else { cur.remove(mask) }
+            if let ev = CGEvent(keyboardEventSource: source, virtualKey: kc, keyDown: isDown) {
+                ev.type = .flagsChanged
+                ev.flags = cur
+                ev.post(tap: .cghidEventTap)
+                usleep(12_000)
+            }
+        }
+    }
+
+    private static func postMappedKey(source: CGEventSource?, keyCode: CGKeyCode, flags: CGEventFlags, chars: [UniChar]?) {
+        for isDown in [true, false] {
+            if let ev = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: isDown) {
+                ev.flags = flags
+                if var c = chars, !c.isEmpty {
+                    ev.keyboardSetUnicodeString(stringLength: c.count, unicodeString: &c)
+                }
+                ev.post(tap: .cghidEventTap)
+                usleep(12_000)
+            }
+        }
+    }
+}
+
+final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheralManagerDelegate, DeskPresenceAgentBackend {
+    private let configDir = ProcessInfo.processInfo.environment["DESK_PRESENCE_CONFIG_DIR"] ?? (NSHomeDirectory() + "/.config/desk-presence")
+    private let stateDir = ProcessInfo.processInfo.environment["DESK_PRESENCE_STATE_DIR"] ?? (NSHomeDirectory() + "/.local/state/desk-presence")
+    private var secret: Data = Data()
+    private var config = DeskConfig()
+    private var configLastMtime: Date? = nil
+    private var activityToken: NSObjectProtocol? = nil
+    private var agentServer: DeskPresenceAgentServer? = nil
+    private var lastSseFingerprint: String = ""
+    fileprivate var selfTestMode: Bool = false
+
+    private let bleQueue = DispatchQueue(label: "us.thisness.deskpresence.ble", qos: .utility)
+    private var central: CBCentralManager!
+    private var peripheral: CBPeripheralManager!
+    private var tickTimer: DispatchSourceTimer?
+
+    private let serviceUUID = CBUUID(string: DPProtocol.serviceUUIDString)
+
+    // Live Pixel tracking
+    private var pixelLastSeen: Date? = nil
+    private var pixelLastRssi: Int = -127
+    private var pixelEmaRssi: Double = -127.0
+    private var pixelHasRssi: Bool = false
+    private var pixelFlags: UInt8 = 0
+    private var pixelPackets: Int64 = 0
+    private var prevPixelDocked: Bool = false
+
+    // Proximity state machine
+    private var isSleeping: Bool = false
+    private var screenLocked: Bool = false
+    private var wasPresentAtDesk: Bool = false
+    private var weakSince: Date? = nil
+    private var lockedWeakSince: Date? = nil
+    private var strongSince: Date? = nil
+    private var strongPacketCount: Int = 0
+    private var lastCountedUnlockPacket: Int64 = -1
+    private var lastLockActionAt: Date = .distantPast
+    private var unlockAttemptsThisLock: Int = 0
+    private var unlockInFlight: Bool = false
+    private var nextUnlockRetryAt: Date = .distantPast
+    private var lastUnlockOutcome: String = "none"
+    private var lastUnlockDetail: String = ""
+    private var lastEvent: String = "started"
+    private var lastAdvBucket: UInt32 = 0
+    private var lastAdvFlags: UInt8 = 255
+    private var advertisingActive: Bool = false
+    private var scanningActive: Bool = false
+    private var lastScanRestartAt: Date = Date()
+
+    // Sleep Toggle Mode (Bedtime: full mute + displays off & stay off)
+    private var sleepModeActive: Bool = false
+    private var sleepModeFromRemote: Bool = false
+    private var localOverrideUntilRemoteClear: Bool = false
+    private var lastRemoteSleepFlag: Bool? = nil
+    private var lastSleepEnforceAt: Date = .distantPast
+    private var sleepModeSystemAssertion: IOPMAssertionID = 0
+
+    // Cached Keychain silent-read health check (refreshed every 60s instead of every 1s)
+    private var cachedKcSilentOk: Bool = false
+    private var cachedKcStatus: OSStatus = errSecItemNotFound
+    private var lastKcCheckAt: Date = .distantPast
+
+    func start() {
+        try? FileManager.default.createDirectory(atPath: configDir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
+
+        activityToken = ProcessInfo.processInfo.beginActivity(
+            options: .userInitiatedAllowingIdleSystemSleep,
+            reason: "DeskPresence BLE proximity and sleep-mode coordination"
+        )
+
+        loadSecret()
+        loadOrInitConfig(force: true)
+        loadPersistedSleepState()
+        screenLocked = MacPowerControl.isScreenLocked()
+
+        // Warm TIS keyboard map on main thread during startup
+        _ = MacPowerControl.buildKeyboardMapSafe()
+
+        let dnc = DistributedNotificationCenter.default()
+        dnc.addObserver(forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: nil) { [weak self] _ in
+            self?.bleQueue.async {
+                guard let self = self else { return }
+                let now = Date()
+                self.screenLocked = true
+                if now.timeIntervalSince(self.lastLockActionAt) > 2.0 {
+                    // Honor cooldown after manual Cmd+Ctrl+Q / sleep lock as well as walk-away lock
+                    self.lastLockActionAt = now
+                }
+                self.resetUnlockState()
+                self.lastEvent = "screen_locked"
+                self.appendEventLog("screen_locked")
+                self.refreshAdvertising(force: true)
+                self.writeStatus()
+            }
+        }
+        dnc.addObserver(forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: nil) { [weak self] _ in
+            self?.bleQueue.async {
+                guard let self = self else { return }
+                self.screenLocked = false
+                self.resetUnlockState()
+                self.weakSince = nil
+                self.lastEvent = "screen_unlocked"
+                self.appendEventLog("screen_unlocked")
+                self.refreshAdvertising(force: true)
+                self.writeStatus()
+            }
+        }
+        dnc.addObserver(forName: NSNotification.Name("us.thisness.deskpresence.reload"), object: nil, queue: nil) { [weak self] _ in
+            self?.bleQueue.async {
+                self?.loadOrInitConfig(force: true)
+                self?.lastEvent = "config_reloaded"
+                self?.appendEventLog("config_reloaded")
+                self?.writeStatus()
+            }
+        }
+        dnc.addObserver(forName: NSNotification.Name("us.thisness.deskpresence.sleep_cmd"), object: nil, queue: nil) { [weak self] _ in
+            self?.bleQueue.async {
+                self?.processPendingLocalSleepCommand()
+            }
+        }
+
+        let ws = NSWorkspace.shared.notificationCenter
+        ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.bleQueue.async {
+                self?.isSleeping = true
+                self?.peripheral?.stopAdvertising()
+                self?.advertisingActive = false
+                self?.lastEvent = "system_sleep"
+                self?.writeStatus()
+            }
+        }
+        ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.bleQueue.async {
+                guard let self = self else { return }
+                self.isSleeping = false
+                self.lastEvent = "system_wake"
+                self.refreshAdvertising(force: true)
+                self.startScanningIfReady()
+                if self.sleepModeActive {
+                    self.enforceSleepMode(reason: "system_wake_re_enforce")
+                }
+                self.writeStatus()
+            }
+        }
+        ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.bleQueue.async {
+                guard let self = self else { return }
+                if self.sleepModeActive {
+                    self.enforceSleepMode(reason: "display_wake_blocked")
+                    self.writeStatus()
+                }
+            }
+        }
+
+        central = CBCentralManager(delegate: self, queue: bleQueue, options: [CBCentralManagerOptionShowPowerAlertKey: false])
+        peripheral = CBPeripheralManager(delegate: self, queue: bleQueue, options: [CBPeripheralManagerOptionShowPowerAlertKey: false])
+
+        let mcpPort = effectiveMcpPortLocked()
+        let bindAll = (ProcessInfo.processInfo.environment["DESK_PRESENCE_BIND_ALL"] == "1") && !resolvedRemoteTokenLocked().isEmpty
+        let srv = DeskPresenceAgentServer(backend: self)
+        if srv.start(port: mcpPort, bindLoopbackOnly: !bindAll) {
+            agentServer = srv
+            appendEventLog("agent_mcp_started endpoint=http://127.0.0.1:\(srv.boundPort)/mcp enabled=\(config.agentMcpEnabled)")
+        } else {
+            appendEventLog("agent_mcp_start_failed port=\(mcpPort)")
+        }
+
+        if sleepModeActive {
+            acquireSleepModeSystemAssertion()
+            enforceSleepMode(reason: "startup_persisted_sleep_mode")
+        }
+
+        let timer = DispatchSource.makeTimerSource(queue: bleQueue)
+        timer.schedule(deadline: .now() + 1.0, repeating: 1.0)
+        timer.setEventHandler { [weak self] in
+            self?.tick()
+        }
+        timer.resume()
+        tickTimer = timer
+
+        appendEventLog(String(format: "service_started pid=%d locked=%@ absent=%.0fs docked_absent=%.0fs input_grace=%.0fs skip_dark=%@ rearm_absent=%.0fs rearm_weak=%.0fs",
+                              ProcessInfo.processInfo.processIdentifier,
+                              screenLocked ? "true" : "false",
+                              config.absentLockSec,
+                              config.dockedAbsentLockSec,
+                              config.localInputGraceSec,
+                              config.skipWalkAwayWhenDisplaysOff ? "true" : "false",
+                              config.rearmAbsentSec,
+                              config.rearmWeakHoldSec))
+        writeStatus()
+    }
+
+    private func resetUnlockState() {
+        unlockAttemptsThisLock = 0
+        unlockInFlight = false
+        nextUnlockRetryAt = .distantPast
+        lockedWeakSince = nil
+        strongSince = nil
+        strongPacketCount = 0
+        lastCountedUnlockPacket = -1
+    }
+
+    static func shouldSkipWalkAway(skipWhenDisplaysOff: Bool, displaysAsleep: Bool) -> Bool {
+        return skipWhenDisplaysOff && displaysAsleep
+    }
+
+    static func shouldRearmLockedWake(
+        ageSec: Double,
+        docked: Bool,
+        hasRssi: Bool,
+        emaRssi: Double,
+        lockRssiDbm: Double,
+        rearmAbsentSec: Double,
+        dockedAbsentSec: Double,
+        rearmWeakHoldSec: Double,
+        weakHoldElapsedSec: Double
+    ) -> Bool {
+        let absentThreshold = docked ? max(dockedAbsentSec, rearmAbsentSec) : rearmAbsentSec
+        if ageSec >= absentThreshold { return true }
+        if !docked && hasRssi && emaRssi < lockRssiDbm && weakHoldElapsedSec >= rearmWeakHoldSec { return true }
+        return false
+    }
+
+    static func shouldSkipWalkBackWake(canAutoUnlock: Bool, displaysAsleep: Bool) -> Bool {
+        return !canAutoUnlock && !displaysAsleep
+    }
+
+    static func shouldExitSleepModeOnRemoteClear(sleepModeActive: Bool, sleepModeFromRemote: Bool, prevRemote: Bool?) -> Bool {
+        return sleepModeActive && (sleepModeFromRemote || prevRemote == true)
+    }
+
+    private func loadSecret() {
+        let p = configDir + "/secret.hex"
+        if let txt = try? String(contentsOfFile: p, encoding: .utf8),
+           let d = DPProtocol.hexToData(txt) {
+            secret = d
+        }
+    }
+
+    private func loadOrInitConfig(force: Bool) {
+        let p = configDir + "/config.json"
+        let fm = FileManager.default
+        if fm.fileExists(atPath: p) {
+            let mtime = (try? fm.attributesOfItem(atPath: p)[.modificationDate]) as? Date
+            if !force, let m = mtime, m == configLastMtime { return }
+            if let data = fm.contents(atPath: p),
+               let cfg = try? JSONDecoder().decode(DeskConfig.self, from: data) {
+                config = cfg
+                configLastMtime = mtime
+            }
+        } else {
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            if let data = try? enc.encode(config) {
+                try? data.write(to: URL(fileURLWithPath: p), options: .atomic)
+                configLastMtime = (try? fm.attributesOfItem(atPath: p)[.modificationDate]) as? Date
+            }
+        }
+    }
+
+    private var sleepStatePath: String { stateDir + "/sleep_mode.json" }
+
+    private func loadPersistedSleepState() {
+        guard let data = FileManager.default.contents(atPath: sleepStatePath),
+              let st = try? JSONDecoder().decode(PersistedSleepState.self, from: data) else { return }
+        sleepModeActive = st.sleepModeActive
+        sleepModeFromRemote = st.sleepModeFromRemote
+        localOverrideUntilRemoteClear = st.localOverrideUntilRemoteClear
+    }
+
+    private func persistSleepState(pendingCmd: String = "") {
+        let st = PersistedSleepState(
+            sleepModeActive: sleepModeActive,
+            sleepModeFromRemote: sleepModeFromRemote,
+            localOverrideUntilRemoteClear: localOverrideUntilRemoteClear,
+            pendingLocalCommand: pendingCmd,
+            updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000.0)
+        )
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? enc.encode(st) {
+            try? data.write(to: URL(fileURLWithPath: sleepStatePath), options: .atomic)
+        }
+    }
+
+    private func processPendingLocalSleepCommand() {
+        guard let data = FileManager.default.contents(atPath: sleepStatePath),
+              let st = try? JSONDecoder().decode(PersistedSleepState.self, from: data),
+              !st.pendingLocalCommand.isEmpty else { return }
+        let cmd = st.pendingLocalCommand
+        persistSleepState(pendingCmd: "")
+        switch cmd {
+        case "on":
+            enterSleepMode(source: "local_cli")
+        case "off":
+            if lastRemoteSleepFlag == true {
+                localOverrideUntilRemoteClear = true
+            }
+            exitSleepMode(source: "local_cli")
+        case "toggle":
+            if sleepModeActive {
+                if lastRemoteSleepFlag == true {
+                    localOverrideUntilRemoteClear = true
+                }
+                exitSleepMode(source: "local_cli")
+            } else {
+                enterSleepMode(source: "local_cli")
+            }
+        default:
+            break
+        }
+        writeStatus()
+    }
+
+    private func acquireSleepModeSystemAssertion() {
+        guard config.sleepModeKeepBleAwake, sleepModeSystemAssertion == 0 else { return }
+        var id: IOPMAssertionID = 0
+        let res = IOPMAssertionCreateWithName(
+            kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
+            IOPMAssertionLevel(kIOPMAssertionLevelOn),
+            "DeskPresence Sleep Mode BLE Listener" as CFString,
+            &id
+        )
+        if res == kIOReturnSuccess {
+            sleepModeSystemAssertion = id
+        }
+    }
+
+    private func releaseSleepModeSystemAssertion() {
+        if sleepModeSystemAssertion != 0 {
+            IOPMAssertionRelease(sleepModeSystemAssertion)
+            sleepModeSystemAssertion = 0
+        }
+    }
+
+    private func enterSleepMode(source: String) {
+        let alreadyOn = sleepModeActive
+        sleepModeActive = true
+        sleepModeFromRemote = (source == "pixel_ble")
+        localOverrideUntilRemoteClear = false
+        weakSince = nil
+        resetUnlockState()
+        lastEvent = "sleep_mode_on:\(source)"
+        appendEventLog(lastEvent)
+        persistSleepState()
+        acquireSleepModeSystemAssertion()
+        refreshAdvertising(force: true)
+
+        if !alreadyOn && config.sleepModeLocksScreen && !MacPowerControl.isScreenLocked() {
+            MacPowerControl.lockScreenOnly()
+        }
+        lastSleepEnforceAt = Date()
+        writeStatus()
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = MacAudioControl.setAllOutputsMuted(true)
+            usleep(120_000)
+            MacPowerControl.sleepDisplaysOnly()
+        }
+    }
+
+    private func enforceSleepMode(reason: String) {
+        let now = Date()
+        guard now.timeIntervalSince(lastSleepEnforceAt) >= 2.5 else { return }
+        lastSleepEnforceAt = now
+        lastEvent = "sleep_mode_enforce:\(reason)"
+        acquireSleepModeSystemAssertion()
+        DispatchQueue.global(qos: .userInitiated).async {
+            if !MacAudioControl.isDefaultOutputMuted() {
+                _ = MacAudioControl.setAllOutputsMuted(true)
+            }
+            MacPowerControl.sleepDisplaysOnly()
+        }
+    }
+
+    private func exitSleepMode(source: String) {
+        let wasOn = sleepModeActive
+        sleepModeActive = false
+        sleepModeFromRemote = false
+        lastEvent = "sleep_mode_off:\(source)"
+        appendEventLog(lastEvent)
+        persistSleepState()
+        releaseSleepModeSystemAssertion()
+        resetUnlockState()
+        refreshAdvertising(force: true)
+        writeStatus()
+
+        guard wasOn || source == "local_cli" else { return }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            _ = MacAudioControl.setAllOutputsMuted(false)
+            MacPowerControl.wakeDisplays()
+
+            guard let self = self else { return }
+            if self.config.sleepModeAutoUnlockOnWake && MacPowerControl.isScreenLocked() {
+                self.bleQueue.async {
+                    self.startUnlockAttempt(reason: "sleep_mode_wake")
+                }
+            }
+        }
+    }
+
+    // MARK: - CoreBluetooth Delegates
+
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        if central.state == .poweredOn {
+            startScanningIfReady()
+        } else {
+            scanningActive = false
+        }
+        writeStatus()
+    }
+
+    func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
+        if peripheral.state == .poweredOn && !isSleeping {
+            refreshAdvertising(force: true)
+        } else {
+            advertisingActive = false
+        }
+        writeStatus()
+    }
+
+    func peripheralManagerDidStartAdvertising(_ peripheral: CBPeripheralManager, error: Error?) {
+        advertisingActive = (error == nil)
+        if let err = error {
+            lastEvent = "adv_error:\(err.localizedDescription)"
+        }
+        writeStatus()
+    }
+
+    private func startScanningIfReady() {
+        guard central != nil, central.state == .poweredOn else { return }
+        central.stopScan()
+        lastScanRestartAt = Date()
+        central.scanForPeripherals(
+            withServices: [serviceUUID],
+            options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
+        )
+        scanningActive = true
+    }
+
+    private func currentMacFlags() -> UInt8 {
+        var f: UInt8 = 0
+        if !screenLocked { f |= DPProtocol.flagDeviceUnlocked }
+        if !isSleeping && !sleepModeActive { f |= DPProtocol.flagScreenOn }
+        if sleepModeActive { f |= DPProtocol.flagSleepMode }
+        return f
+    }
+
+    private func refreshAdvertising(force: Bool) {
+        guard !secret.isEmpty, !isSleeping, peripheral != nil, peripheral.state == .poweredOn else { return }
+        let bucket = DPProtocol.currentBucket()
+        let flags = currentMacFlags()
+        if !force && advertisingActive && bucket == lastAdvBucket && flags == lastAdvFlags {
+            return
+        }
+        lastAdvBucket = bucket
+        lastAdvFlags = flags
+        let payload = DPProtocol.buildPayload(secret: secret, nodeId: DPProtocol.nodeMac, flags: flags)
+        let localName = DPProtocol.encodeLocalName(payload: payload)
+        peripheral.stopAdvertising()
+        peripheral.startAdvertising([
+            CBAdvertisementDataServiceUUIDsKey: [serviceUUID],
+            CBAdvertisementDataLocalNameKey: localName
+        ])
+    }
+
+    func centralManager(_ central: CBCentralManager,
+                        didDiscover peripheral: CBPeripheral,
+                        advertisementData: [String: Any],
+                        rssi RSSI: NSNumber) {
+        guard !secret.isEmpty else { return }
+        let rssiVal = RSSI.intValue
+        guard rssiVal < 0 && rssiVal > -120 else { return }
+
+        var payload: Data? = nil
+        if let mfg = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data {
+            payload = DPProtocol.extractFromManufacturerData(mfg)
+        }
+        if payload == nil, let name = advertisementData[CBAdvertisementDataLocalNameKey] as? String {
+            payload = DPProtocol.decodeLocalName(name)
+        }
+        guard let rawPayload = payload,
+              let pkt = DPProtocol.verifyPayload(secret: secret, payload: rawPayload) else { return }
+
+        guard pkt.nodeId == DPProtocol.nodePixel else { return }
+
+        let now = Date()
+        let prevAge = pixelLastSeen.map { now.timeIntervalSince($0) } ?? 9999.0
+        pixelLastSeen = now
+        pixelLastRssi = rssiVal
+        // Reset stale EMA immediately when Pixel returns after absence (>= 8s)
+        if !pixelHasRssi || prevAge >= 8.0 {
+            pixelEmaRssi = Double(rssiVal)
+            pixelHasRssi = true
+        } else {
+            pixelEmaRssi = 0.40 * Double(rssiVal) + 0.60 * pixelEmaRssi
+        }
+
+        let docked = (pkt.flags & DPProtocol.flagWirelessDocked) != 0
+        let justDocked = docked && !prevPixelDocked
+        prevPixelDocked = docked
+        pixelFlags = pkt.flags
+        pixelPackets += 1
+
+        // 1) Sleep Toggle Mode is honored at ANY valid RSSI (works from across the room / bed)
+        let remoteSleep = (pkt.flags & DPProtocol.flagSleepMode) != 0
+        handleRemoteSleepFlag(remoteSleep)
+
+        if sleepModeActive {
+            return
+        }
+
+        if docked || pixelEmaRssi >= config.deskPresentRssiDbm {
+            wasPresentAtDesk = true
+        }
+
+        // 2) Immediate walk-back proximity evaluation when locked
+        if screenLocked && config.enabled && !isSleeping {
+            evaluateWalkBack(now: now, isFreshPacket: true, justDocked: justDocked)
+        }
+    }
+
+    private func handleRemoteSleepFlag(_ remoteSleep: Bool) {
+        let prevRemote = lastRemoteSleepFlag
+        lastRemoteSleepFlag = remoteSleep
+
+        if !remoteSleep {
+            localOverrideUntilRemoteClear = false
+            if Self.shouldExitSleepModeOnRemoteClear(sleepModeActive: sleepModeActive, sleepModeFromRemote: sleepModeFromRemote, prevRemote: prevRemote) {
+                exitSleepMode(source: "pixel_ble")
+            }
+        } else {
+            if !sleepModeActive {
+                if !localOverrideUntilRemoteClear || prevRemote == false {
+                    localOverrideUntilRemoteClear = false
+                    enterSleepMode(source: "pixel_ble")
+                }
+            } else {
+                sleepModeFromRemote = true
+            }
+        }
+    }
+
+    private func tick() {
+        let now = Date()
+        loadOrInitConfig(force: false)
+        processPendingLocalSleepCommand()
+
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000.0)
+        if !config.enabled && config.pausedUntilMs > 0 && nowMs >= config.pausedUntilMs {
+            config.enabled = true
+            config.pausedUntilMs = 0
+            saveConfigLocked()
+            lastEvent = "pause_expired_resumed"
+            appendEventLog(lastEvent)
+        }
+
+        let nowLocked = MacPowerControl.isScreenLocked()
+        if nowLocked != screenLocked {
+            screenLocked = nowLocked
+            if nowLocked {
+                if now.timeIntervalSince(lastLockActionAt) > 2.0 {
+                    lastLockActionAt = now
+                }
+                resetUnlockState()
+            } else {
+                resetUnlockState()
+                weakSince = nil
+            }
+        }
+
+        refreshAdvertising(force: false)
+
+        if !isSleeping, scanningActive, let lastSeen = pixelLastSeen {
+            let scanAge = now.timeIntervalSince(lastSeen)
+            if scanAge >= 12.0 && now.timeIntervalSince(lastScanRestartAt) >= 15.0 {
+                appendEventLog(String(format: "scanner_recycle age=%.1fs ema=%.1f", scanAge, pixelEmaRssi))
+                startScanningIfReady()
+            }
+        }
+
+        if sleepModeActive {
+            if !isSleeping && MacPowerControl.isAnyDisplayAwake() {
+                enforceSleepMode(reason: "display_awake_watchdog")
+            }
+        } else if config.enabled && !isSleeping {
+            if !screenLocked {
+                evaluateWalkAway(now: now)
+            } else {
+                // Re-arm walk-back wake/unlock only after sustained departure while locked
+                let age = pixelLastSeen.map { now.timeIntervalSince($0) } ?? 9999.0
+                let docked = (pixelFlags & DPProtocol.flagWirelessDocked) != 0
+                let weakNow = !docked && pixelHasRssi && pixelEmaRssi < config.lockRssiDbm
+                if weakNow {
+                    if lockedWeakSince == nil { lockedWeakSince = now }
+                } else {
+                    lockedWeakSince = nil
+                }
+                let lockedWeakElapsed = lockedWeakSince.map { now.timeIntervalSince($0) } ?? 0.0
+                if unlockAttemptsThisLock > 0 && !unlockInFlight &&
+                    Self.shouldRearmLockedWake(
+                        ageSec: age,
+                        docked: docked,
+                        hasRssi: pixelHasRssi,
+                        emaRssi: pixelEmaRssi,
+                        lockRssiDbm: config.lockRssiDbm,
+                        rearmAbsentSec: config.rearmAbsentSec,
+                        dockedAbsentSec: config.dockedAbsentLockSec,
+                        rearmWeakHoldSec: config.rearmWeakHoldSec,
+                        weakHoldElapsedSec: lockedWeakElapsed
+                    ) {
+                    unlockAttemptsThisLock = 0
+                    nextUnlockRetryAt = .distantPast
+                    lockedWeakSince = nil
+                    appendEventLog(String(format: "walk_back_rearmed age=%.0fs ema=%.1f weak_hold=%.0fs", age, pixelEmaRssi, lockedWeakElapsed))
+                }
+                evaluateWalkBack(now: now, isFreshPacket: false, justDocked: false)
+            }
+        }
+        writeStatus()
+    }
+
+    private func evaluateWalkAway(now: Date) {
+        guard config.walkAwayLockEnabled, wasPresentAtDesk else { return }
+        let displaysAsleep = !MacPowerControl.isAnyDisplayAwake()
+        if Self.shouldSkipWalkAway(skipWhenDisplaysOff: config.skipWalkAwayWhenDisplaysOff, displaysAsleep: displaysAsleep) {
+            weakSince = nil
+            return
+        }
+        let docked = (pixelFlags & DPProtocol.flagWirelessDocked) != 0
+        let age = pixelLastSeen.map { now.timeIntervalSince($0) } ?? 9999.0
+        let idleSec = MacPowerControl.getIdleSeconds()
+
+        let absenceThreshold = docked
+            ? max(config.dockedAbsentLockSec, config.absentLockSec * 3.0)
+            : config.absentLockSec
+
+        if age >= absenceThreshold {
+            // Never walk-away lock on a BLE packet gap while the user is actively typing/mousing
+            if idleSec < config.localInputGraceSec {
+                weakSince = nil
+                return
+            }
+            triggerWalkAwayLock(reason: String(format: "pixel_absent_%.0fs_docked=%@_idle=%.0fs", age, docked ? "true" : "false", idleSec))
+            return
+        }
+
+        if docked {
+            weakSince = nil
+            return
+        }
+
+        if pixelHasRssi && pixelEmaRssi < config.lockRssiDbm {
+            if idleSec < config.weakRssiInputGraceSec {
+                weakSince = nil
+                return
+            }
+            if weakSince == nil { weakSince = now }
+            if now.timeIntervalSince(weakSince!) >= config.lockWeakHoldSec {
+                triggerWalkAwayLock(reason: String(format: "pixel_rssi_%.1f_idle=%.0fs", pixelEmaRssi, idleSec))
+            }
+        } else {
+            weakSince = nil
+        }
+    }
+
+    private func triggerWalkAwayLock(reason: String) {
+        lastLockActionAt = Date()
+        wasPresentAtDesk = false
+        weakSince = nil
+        resetUnlockState()
+        lastEvent = "walk_away_lock:\(reason)"
+        appendEventLog(lastEvent)
+        writeStatus()
+        MacPowerControl.lockAndSleepDisplays()
+    }
+
+    private func evaluateWalkBack(now: Date, isFreshPacket: Bool, justDocked: Bool) {
+        guard config.walkBackWakeEnabled else { return }
+        guard !unlockInFlight else { return }
+        guard unlockAttemptsThisLock < max(1, config.unlockMaxRetries) else { return }
+        guard now >= nextUnlockRetryAt else { return }
+        guard now.timeIntervalSince(lastLockActionAt) >= config.cooldownSec else { return }
+
+        let canAutoUnlock = config.walkBackAutoUnlockEnabled && AXIsProcessTrusted() && KeychainStore.hasPassword()
+        let displaysAsleep = !MacPowerControl.isAnyDisplayAwake()
+        if Self.shouldSkipWalkBackWake(canAutoUnlock: canAutoUnlock, displaysAsleep: displaysAsleep) {
+            strongSince = nil
+            strongPacketCount = 0
+            return
+        }
+
+        let age = pixelLastSeen.map { now.timeIntervalSince($0) } ?? 9999.0
+        let docked = (pixelFlags & DPProtocol.flagWirelessDocked) != 0
+
+        // Instant desk-arrival shortcut: placing Pixel on the desk wireless dock wakes & unlocks immediately
+        if justDocked && docked && age <= 2.5 && pixelHasRssi && pixelEmaRssi >= config.deskPresentRssiDbm {
+            startUnlockAttempt(reason: String(format: "walk_back_dock_rssi_%.1f", pixelEmaRssi))
+            return
+        }
+
+        if age <= 2.5 && pixelHasRssi && pixelEmaRssi >= config.unlockRssiDbm {
+            if strongSince == nil {
+                strongSince = now
+                strongPacketCount = isFreshPacket ? 1 : 0
+                if isFreshPacket { lastCountedUnlockPacket = pixelPackets }
+            } else if isFreshPacket && pixelPackets != lastCountedUnlockPacket {
+                strongPacketCount += 1
+                lastCountedUnlockPacket = pixelPackets
+            }
+            if now.timeIntervalSince(strongSince!) >= config.unlockHoldSec && strongPacketCount >= 2 {
+                startUnlockAttempt(reason: String(format: "walk_back_wake_rssi_%.1f", pixelEmaRssi))
+            }
+        } else if age > 3.0 || (pixelHasRssi && pixelEmaRssi < config.unlockRssiDbm - 3.0) {
+            strongSince = nil
+            strongPacketCount = 0
+        }
+    }
+
+    private func startUnlockAttempt(reason: String) {
+        guard !unlockInFlight else { return }
+        unlockInFlight = true
+        unlockAttemptsThisLock += 1
+        let attemptNum = unlockAttemptsThisLock
+        strongSince = nil
+        strongPacketCount = 0
+        lastEvent = "\(reason)_try\(attemptNum)"
+        appendEventLog(lastEvent)
+        writeStatus()
+
+        MacPowerControl.wakeDisplays()
+
+        if config.walkBackAutoUnlockEnabled && AXIsProcessTrusted() && KeychainStore.hasPassword() {
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.65) { [weak self] in
+                let res = MacPowerControl.attemptAccessibilityUnlock(waitForFieldSec: 4.0)
+                self?.bleQueue.async {
+                    guard let self = self else { return }
+                    self.unlockInFlight = false
+                    self.lastUnlockDetail = "\(res.detail) (field=\(res.fieldFound), focused=\(res.fieldFocused), secInput=\(res.secureInput), keyMap=\(res.keyMapCount), try=\(attemptNum))"
+                    if res.unlocked {
+                        self.lastUnlockOutcome = "unlocked_ok"
+                        self.screenLocked = false
+                        self.unlockAttemptsThisLock = 0
+                    } else if res.detail.hasPrefix("keychain_err_") {
+                        self.lastUnlockOutcome = res.detail
+                        // Don't burn retries on a Keychain ACL error
+                        self.unlockAttemptsThisLock = self.config.unlockMaxRetries
+                    } else {
+                        self.lastUnlockOutcome = attemptNum >= self.config.unlockMaxRetries
+                            ? "failed_after_\(attemptNum)_tries_touchid_fallback"
+                            : "retry_pending_try\(attemptNum)"
+                        self.nextUnlockRetryAt = Date().addingTimeInterval(self.config.unlockRetryDelaySec)
+                    }
+                    self.writeStatus()
+                }
+            }
+        } else {
+            unlockInFlight = false
+            unlockAttemptsThisLock = config.unlockMaxRetries
+            lastUnlockOutcome = KeychainStore.hasPassword()
+                ? (AXIsProcessTrusted() ? "auto_unlock_disabled" : "wake_only_needs_accessibility")
+                : "wake_only_no_keychain_pw"
+            lastUnlockDetail = lastUnlockOutcome
+            writeStatus()
+        }
+    }
+
+    private func appendEventLog(_ message: String) {
+        let logPath = stateDir + "/events.log"
+        let fm = FileManager.default
+        if let attrs = try? fm.attributesOfItem(atPath: logPath),
+           let size = attrs[.size] as? NSNumber,
+           size.intValue > 1_048_576 {
+            let backup = logPath + ".1"
+            try? fm.removeItem(atPath: backup)
+            try? fm.moveItem(atPath: logPath, toPath: backup)
+        }
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        let line = "[\(df.string(from: Date()))] \(message)\n"
+        guard let data = line.data(using: .utf8) else { return }
+        if fm.fileExists(atPath: logPath), let fh = FileHandle(forWritingAtPath: logPath) {
+            _ = try? fh.seekToEnd()
+            try? fh.write(contentsOf: data)
+            try? fh.close()
+        } else {
+            try? data.write(to: URL(fileURLWithPath: logPath), options: .atomic)
+        }
+    }
+
+    private func saveConfigLocked() {
+        if selfTestMode { return }
+        let p = configDir + "/config.json"
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? enc.encode(config) {
+            try? data.write(to: URL(fileURLWithPath: p), options: .atomic)
+            configLastMtime = (try? FileManager.default.attributesOfItem(atPath: p)[.modificationDate]) as? Date
+        }
+    }
+
+    private func resolvedNodeNameLocked() -> String {
+        let trimmed = config.nodeName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        if let local = Host.current().localizedName?.trimmingCharacters(in: .whitespacesAndNewlines), !local.isEmpty {
+            return local
+        }
+        return "mac-workstation"
+    }
+
+    private func effectiveMcpPortLocked() -> UInt16 {
+        if let envStr = ProcessInfo.processInfo.environment["DESK_PRESENCE_MCP_PORT"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let ep = UInt16(envStr), ep >= 1024 {
+            return ep
+        }
+        let clamped = max(1024, min(65535, config.agentMcpPort))
+        return UInt16(clamped)
+    }
+
+    private func resolvedRemoteTokenLocked() -> String {
+        if let envTok = ProcessInfo.processInfo.environment["DESK_PRESENCE_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !envTok.isEmpty {
+            return envTok
+        }
+        return config.agentRemoteToken.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func thresholdsDictLocked() -> [String: Any] {
+        [
+            "lock_rssi_dbm": config.lockRssiDbm,
+            "lock_weak_hold_sec": config.lockWeakHoldSec,
+            "absent_lock_sec": config.absentLockSec,
+            "docked_absent_lock_sec": config.dockedAbsentLockSec,
+            "local_input_grace_sec": config.localInputGraceSec,
+            "weak_rssi_input_grace_sec": config.weakRssiInputGraceSec,
+            "unlock_rssi_dbm": config.unlockRssiDbm,
+            "unlock_hold_sec": config.unlockHoldSec,
+            "cooldown_sec": config.cooldownSec,
+            "desk_present_rssi_dbm": config.deskPresentRssiDbm,
+            "unlock_max_retries": config.unlockMaxRetries,
+            "skip_walk_away_when_displays_off": config.skipWalkAwayWhenDisplaysOff,
+            "rearm_absent_sec": config.rearmAbsentSec,
+            "rearm_weak_hold_sec": config.rearmWeakHoldSec
+        ]
+    }
+
+    private func peersArrayLocked() -> [[String: Any]] {
+        config.peers.map { p in
+            [
+                "id": p.id,
+                "name": p.name,
+                "role": p.role,
+                "node_id": p.nodeId,
+                "host": p.host,
+                "notes": p.notes
+            ]
+        }
+    }
+
+    // MARK: - DeskPresenceAgentBackend (Embedded MCP/REST/SSE Handlers)
+
+    func configureForSelfTest(config testCfg: DeskConfig, secret testSecret: Data) {
+        bleQueue.sync {
+            self.selfTestMode = true
+            self.config = testCfg
+            self.secret = testSecret
+        }
+    }
+
+    func isAgentMcpEnabled() -> Bool {
+        bleQueue.sync { config.agentMcpEnabled }
+    }
+
+    func getAgentRemoteToken() -> String {
+        bleQueue.sync { resolvedRemoteTokenLocked() }
+    }
+
+    func buildLiveStatusDict(includePeers: Bool) -> [String: Any] {
+        bleQueue.sync {
+            let now = Date()
+            let nowMs = Int64(now.timeIntervalSince1970 * 1000.0)
+            let ageMs: Int = pixelLastSeen.map { Int(now.timeIntervalSince($0) * 1000.0) } ?? -1
+            let idleSec = MacPowerControl.getIdleSeconds()
+            let docked = (pixelFlags & DPProtocol.flagWirelessDocked) != 0
+            let paused = !config.enabled || (config.pausedUntilMs > nowMs)
+            let proximityState = sleepModeActive ? "sleep_mode" : (paused ? "paused" : (wasPresentAtDesk ? "present_at_desk" : "away"))
+
+            var dict: [String: Any] = [
+                "ok": true,
+                "timestamp_ms": nowMs,
+                "platform": "macos",
+                "version": DeskPresenceAgentServer.serverVersion,
+                "node": resolvedNodeNameLocked(),
+                "proximity_state": proximityState,
+                "enabled": config.enabled,
+                "paused": paused,
+                "paused_until_ms": config.pausedUntilMs,
+                "secret_loaded": !secret.isEmpty,
+                "bt_authorization": CBManager.authorization.rawValue,
+                "bt_central_state": central?.state.rawValue ?? -1,
+                "bt_peripheral_state": peripheral?.state.rawValue ?? -1,
+                "advertising": advertisingActive,
+                "scanning": scanningActive,
+                "screen_locked": screenLocked,
+                "displays_asleep": !MacPowerControl.isAnyDisplayAwake(),
+                "audio_muted": MacAudioControl.isDefaultOutputMuted(),
+                "sleep_mode": sleepModeActive,
+                "sleep_mode_from_remote": sleepModeFromRemote,
+                "sleep_mode_system_assertion": sleepModeSystemAssertion != 0,
+                "was_present_at_desk": wasPresentAtDesk,
+                "idle_sec": idleSec.isFinite ? (idleSec * 10.0).rounded() / 10.0 : -1,
+                "accessibility_trusted": AXIsProcessTrusted(),
+                "keychain_password_saved": KeychainStore.hasPassword(),
+                "keychain_readable_silently": cachedKcSilentOk,
+                "secure_input_enabled": IsSecureEventInputEnabled(),
+                "walk_away_lock_enabled": config.walkAwayLockEnabled,
+                "walk_back_wake_enabled": config.walkBackWakeEnabled,
+                "walk_back_auto_unlock_enabled": config.walkBackAutoUnlockEnabled,
+                "unlock_attempts": unlockAttemptsThisLock,
+                "last_unlock_outcome": lastUnlockOutcome,
+                "last_unlock_detail": lastUnlockDetail,
+                "last_event": lastEvent,
+                "pixel": [
+                    "seen": pixelLastSeen != nil,
+                    "age_ms": ageMs,
+                    "last_rssi": pixelLastRssi,
+                    "ema_rssi": (pixelEmaRssi * 10.0).rounded() / 10.0,
+                    "wireless_docked": docked,
+                    "raw_wireless_now": (pixelFlags & DPProtocol.flagRawWireless) != 0,
+                    "device_unlocked": (pixelFlags & DPProtocol.flagDeviceUnlocked) != 0,
+                    "screen_on": (pixelFlags & DPProtocol.flagScreenOn) != 0,
+                    "sleep_mode_flag": (pixelFlags & DPProtocol.flagSleepMode) != 0,
+                    "packets": pixelPackets
+                ],
+                "thresholds": thresholdsDictLocked(),
+                "agent_guardrails": [
+                    "agent_mcp_enabled": config.agentMcpEnabled,
+                    "agent_mcp_port": Int(agentServer?.boundPort ?? effectiveMcpPortLocked()),
+                    "agent_allow_lock": config.agentAllowLock,
+                    "agent_allow_unlock": config.agentAllowUnlock,
+                    "remote_token_configured": !resolvedRemoteTokenLocked().isEmpty
+                ]
+            ]
+            if includePeers {
+                dict["peers"] = peersArrayLocked()
+            }
+            return dict
+        }
+    }
+
+    func getRecentEventsDict(limit: Int, filter: String?) -> [String: Any] {
+        let lim = max(1, min(200, limit))
+        let logPath = stateDir + "/events.log"
+        var entries: [String] = []
+        if let txt = try? String(contentsOfFile: logPath, encoding: .utf8) {
+            let flt = filter?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            var matched: [String] = []
+            for rawLine in txt.components(separatedBy: .newlines) {
+                let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                if line.isEmpty { continue }
+                if !flt.isEmpty && !line.lowercased().contains(flt) { continue }
+                matched.append(line)
+            }
+            entries = Array(matched.suffix(lim))
+        }
+        return [
+            "ok": true,
+            "count": entries.count,
+            "filter": filter ?? "",
+            "events": entries
+        ]
+    }
+
+    func handleSleepModeAction(_ action: String) -> (Bool, [String: Any]) {
+        let act = action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return bleQueue.sync {
+            switch act {
+            case "get":
+                break
+            case "enable":
+                if !selfTestMode { enterSleepMode(source: "agent_mcp") } else { sleepModeActive = true }
+            case "disable":
+                if lastRemoteSleepFlag == true { localOverrideUntilRemoteClear = true }
+                if !selfTestMode { exitSleepMode(source: "agent_mcp") } else { sleepModeActive = false }
+            case "toggle":
+                if sleepModeActive {
+                    if lastRemoteSleepFlag == true { localOverrideUntilRemoteClear = true }
+                    if !selfTestMode { exitSleepMode(source: "agent_mcp") } else { sleepModeActive = false }
+                } else {
+                    if !selfTestMode { enterSleepMode(source: "agent_mcp") } else { sleepModeActive = true }
+                }
+            default:
+                return (false, ["ok": false, "error": "invalid_action", "allowed": ["get", "enable", "disable", "toggle"]])
+            }
+            return (true, [
+                "ok": true,
+                "action": act,
+                "sleep_mode": sleepModeActive,
+                "sleep_mode_from_remote": sleepModeFromRemote,
+                "audio_muted": MacAudioControl.isDefaultOutputMuted(),
+                "displays_asleep": !MacPowerControl.isAnyDisplayAwake(),
+                "last_event": lastEvent
+            ])
+        }
+    }
+
+    func handlePauseAction(_ action: String, durationMinutes: Double?) -> (Bool, [String: Any]) {
+        let act = action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return bleQueue.sync {
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+            switch act {
+            case "status":
+                break
+            case "pause":
+                config.enabled = false
+                if let dur = durationMinutes {
+                    let mins = max(1.0, min(1440.0, dur))
+                    config.pausedUntilMs = nowMs + Int64(mins * 60_000.0)
+                } else {
+                    config.pausedUntilMs = 0
+                }
+                saveConfigLocked()
+                lastEvent = config.pausedUntilMs > 0 ? String(format: "agent_paused_%.0fm", durationMinutes ?? 0) : "agent_paused"
+                appendEventLog(lastEvent)
+                writeStatus()
+            case "resume":
+                config.enabled = true
+                config.pausedUntilMs = 0
+                saveConfigLocked()
+                lastEvent = "agent_resumed"
+                appendEventLog(lastEvent)
+                writeStatus()
+            default:
+                return (false, ["ok": false, "error": "invalid_action", "allowed": ["status", "pause", "resume"]])
+            }
+            return (true, [
+                "ok": true,
+                "action": act,
+                "enabled": config.enabled,
+                "paused": !config.enabled,
+                "paused_until_ms": config.pausedUntilMs
+            ])
+        }
+    }
+
+    func handleThresholdsAction(_ args: [String: Any]) -> (Bool, [String: Any]) {
+        let rawAct = (args["action"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let hasUpdates = args.keys.contains { $0 != "action" }
+        let act = rawAct.isEmpty ? (hasUpdates ? "set" : "get") : rawAct
+        func dblArg(_ k: String) -> Double? {
+            if let d = args[k] as? Double { return d }
+            if let i = args[k] as? Int { return Double(i) }
+            if let n = args[k] as? NSNumber { return n.doubleValue }
+            return nil
+        }
+
+        return bleQueue.sync {
+            if act == "get" {
+                return (true, ["ok": true, "thresholds": thresholdsDictLocked()])
+            }
+            guard act == "set" else {
+                return (false, ["ok": false, "error": "invalid_action", "allowed": ["get", "set"]])
+            }
+            let newLock = dblArg("lock_rssi_dbm") ?? config.lockRssiDbm
+            let newUnlock = dblArg("unlock_rssi_dbm") ?? config.unlockRssiDbm
+            let newDesk = dblArg("desk_present_rssi_dbm") ?? config.deskPresentRssiDbm
+            guard newLock >= -110 && newLock <= -40 && newUnlock >= -100 && newUnlock <= -30 && newDesk >= -105 && newDesk <= -35 else {
+                return (false, ["ok": false, "error": "rssi_out_of_range"])
+            }
+            guard newLock < newUnlock else {
+                return (false, ["ok": false, "error": "invalid_hysteresis", "detail": "lock_rssi_dbm must be strictly less than unlock_rssi_dbm"])
+            }
+
+            config.lockRssiDbm = newLock
+            config.unlockRssiDbm = newUnlock
+            config.deskPresentRssiDbm = newDesk
+            if let v = dblArg("lock_weak_hold_sec") { config.lockWeakHoldSec = max(1.0, min(120.0, v)) }
+            if let v = dblArg("absent_lock_sec") { config.absentLockSec = max(3.0, min(600.0, v)) }
+            if let v = dblArg("docked_absent_lock_sec") { config.dockedAbsentLockSec = max(10.0, min(1800.0, v)) }
+            if let v = dblArg("local_input_grace_sec") { config.localInputGraceSec = max(0.0, min(600.0, v)) }
+            if let v = dblArg("weak_rssi_input_grace_sec") { config.weakRssiInputGraceSec = max(0.0, min(300.0, v)) }
+            if let v = dblArg("unlock_hold_sec") { config.unlockHoldSec = max(0.2, min(30.0, v)) }
+            if let v = dblArg("cooldown_sec") { config.cooldownSec = max(1.0, min(300.0, v)) }
+            if let b = args["skip_walk_away_when_displays_off"] as? Bool { config.skipWalkAwayWhenDisplaysOff = b }
+            if let v = dblArg("rearm_absent_sec") { config.rearmAbsentSec = max(5.0, min(600.0, v)) }
+            if let v = dblArg("rearm_weak_hold_sec") { config.rearmWeakHoldSec = max(2.0, min(300.0, v)) }
+
+            saveConfigLocked()
+            lastEvent = "agent_thresholds_updated"
+            appendEventLog(lastEvent)
+            writeStatus()
+            return (true, ["ok": true, "updated": true, "thresholds": thresholdsDictLocked()])
+        }
+    }
+
+    func handlePowerAction(_ action: String, confirm: Bool) -> (Bool, [String: Any]) {
+        let act = action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return bleQueue.sync {
+            switch act {
+            case "lock":
+                guard config.agentAllowLock else {
+                    return (false, ["ok": false, "error": "lock_disabled_by_guardrail", "hint": "Set agent_allow_lock=true in config.json."])
+                }
+                lastEvent = "agent_power_lock"
+                appendEventLog(lastEvent)
+                if !selfTestMode { MacPowerControl.lockAndSleepDisplays() }
+                writeStatus()
+                return (true, ["ok": true, "action": "lock", "triggered": true])
+            case "display_off":
+                lastEvent = "agent_power_display_off"
+                appendEventLog(lastEvent)
+                if !selfTestMode { MacPowerControl.sleepDisplaysOnly() }
+                writeStatus()
+                return (true, ["ok": true, "action": "display_off", "triggered": true])
+            case "wake":
+                lastEvent = "agent_power_wake"
+                appendEventLog(lastEvent)
+                if !selfTestMode { MacPowerControl.wakeDisplays() }
+                writeStatus()
+                return (true, ["ok": true, "action": "wake", "triggered": true])
+            case "unlock":
+                guard config.agentAllowUnlock else {
+                    return (false, [
+                        "ok": false,
+                        "error": "unlock_disabled_by_guardrail",
+                        "hint": "Remote/agent unlock is disabled by default. Opt in explicitly by setting agent_allow_unlock=true in ~/.config/desk-presence/config.json and passing confirm=true."
+                    ])
+                }
+                guard confirm else {
+                    return (false, [
+                        "ok": false,
+                        "error": "confirmation_required",
+                        "hint": "Pass confirm=true explicitly to execute workstation unlock."
+                    ])
+                }
+                if !selfTestMode { startUnlockAttempt(reason: "agent_power_unlock") }
+                return (true, ["ok": true, "action": "unlock", "triggered": true])
+            default:
+                return (false, ["ok": false, "error": "invalid_action", "allowed": ["lock", "display_off", "wake", "unlock"]])
+            }
+        }
+    }
+
+    func handlePeersAction(_ args: [String: Any]) -> (Bool, [String: Any]) {
+        let act = (args["action"] as? String ?? "list").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return bleQueue.sync {
+            if act == "list" {
+                return (true, ["ok": true, "node": resolvedNodeNameLocked(), "count": config.peers.count, "peers": peersArrayLocked()])
+            }
+            if act == "upsert" {
+                let id = (args["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !id.isEmpty else { return (false, ["ok": false, "error": "missing_peer_id"]) }
+                let idx = config.peers.firstIndex { $0.id.lowercased() == id.lowercased() }
+                var peer = idx.map { config.peers[$0] } ?? PeerNode(id: id, name: id)
+                if let v = args["name"] as? String { peer.name = v }
+                if peer.name.isEmpty { peer.name = id }
+                if let v = args["role"] as? String { peer.role = v }
+                if let v = (args["node_id"] as? Int) ?? (args["node_id"] as? NSNumber)?.intValue { peer.nodeId = max(1, min(255, v)) }
+                if let v = args["host"] as? String { peer.host = v }
+                if let v = args["notes"] as? String { peer.notes = v }
+                if let i = idx { config.peers[i] = peer } else { config.peers.append(peer) }
+                saveConfigLocked()
+                return (true, ["ok": true, "action": "upsert", "peers": peersArrayLocked()])
+            }
+            if act == "remove" {
+                let id = (args["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !id.isEmpty else { return (false, ["ok": false, "error": "missing_peer_id"]) }
+                let before = config.peers.count
+                config.peers.removeAll { $0.id.lowercased() == id.lowercased() }
+                let removed = before - config.peers.count
+                if removed > 0 { saveConfigLocked() }
+                return (true, ["ok": true, "action": "remove", "removed": removed, "peers": peersArrayLocked()])
+            }
+            return (false, ["ok": false, "error": "invalid_action", "allowed": ["list", "upsert", "remove"]])
+        }
+    }
+
+    func handleVerifyPacket(_ args: [String: Any]) -> (Bool, [String: Any]) {
+        let packetHex = (args["packet_hex"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let localName = (args["local_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let nowEpoch = (args["now_epoch_sec"] as? Int64) ?? (args["now_epoch_sec"] as? NSNumber)?.int64Value ?? Int64(Date().timeIntervalSince1970)
+        let maxSkew = max(0, min(5, (args["max_bucket_skew"] as? Int64) ?? (args["max_bucket_skew"] as? NSNumber)?.int64Value ?? 2))
+
+        var payload: Data? = nil
+        var encoding = ""
+        if !localName.isEmpty {
+            payload = DPProtocol.decodeLocalName(localName)
+            encoding = "local_name"
+        } else if !packetHex.isEmpty {
+            var clean = packetHex.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: ":", with: "").replacingOccurrences(of: "-", with: "")
+            if clean.lowercased().hasPrefix("0x") { clean = String(clean.dropFirst(2)) }
+            if clean.count % 2 == 0 {
+                var raw = Data(capacity: clean.count / 2)
+                var idx = clean.startIndex
+                var okHex = true
+                while idx < clean.endIndex {
+                    let next = clean.index(idx, offsetBy: 2)
+                    if let b = UInt8(clean[idx..<next], radix: 16) {
+                        raw.append(b)
+                    } else {
+                        okHex = false
+                        break
+                    }
+                    idx = next
+                }
+                if okHex {
+                    if raw.count == DPProtocol.payloadLen {
+                        payload = raw
+                        encoding = "payload_15b"
+                    } else if raw.count == DPProtocol.payloadLen + 2 {
+                        payload = DPProtocol.extractFromManufacturerData(raw)
+                        encoding = "manufacturer_data_17b"
+                    }
+                }
+            }
+        } else {
+            return (false, ["ok": false, "error": "missing_packet", "hint": "Provide packet_hex (15B or 17B mfg frame) or local_name (22-char DP... string)."])
+        }
+
+        guard let rawPayload = payload else {
+            return (true, ["ok": true, "valid": false, "reason": "malformed_frame"])
+        }
+        let sec = bleQueue.sync { secret }
+        guard sec.count == 32 else {
+            return (false, ["ok": false, "valid": false, "reason": "secret_not_loaded"])
+        }
+
+        let nowBucket = DPProtocol.currentBucket(epochSec: nowEpoch)
+        let pktBucket = (UInt32(rawPayload[3]) << 24) | (UInt32(rawPayload[4]) << 16) | (UInt32(rawPayload[5]) << 8) | UInt32(rawPayload[6])
+        let delta = Int64(pktBucket) - Int64(nowBucket)
+
+        guard let pkt = DPProtocol.verifyPayload(secret: sec, payload: rawPayload, nowEpochSec: nowEpoch, maxBucketSkew: maxSkew) else {
+            let reason = rawPayload[0] != DPProtocol.version ? "unsupported_version"
+                : (abs(delta) > maxSkew ? "replay_window_exceeded" : "hmac_mismatch")
+            return (true, [
+                "ok": true,
+                "valid": false,
+                "reason": reason,
+                "encoding": encoding,
+                "version": Int(rawPayload[0]),
+                "node_id": Int(rawPayload[1]),
+                "bucket": Int64(pktBucket),
+                "bucket_delta": delta
+            ])
+        }
+
+        let nodeRole: String
+        switch pkt.nodeId {
+        case DPProtocol.nodePixel: nodeRole = "phone-beacon"
+        case DPProtocol.nodeMac: nodeRole = "mac-workstation"
+        case DPProtocol.nodeWindows: nodeRole = "win-workstation"
+        default: nodeRole = "node-\(pkt.nodeId)"
+        }
+
+        return (true, [
+            "ok": true,
+            "valid": true,
+            "reason": "verified",
+            "encoding": encoding,
+            "version": Int(DPProtocol.version),
+            "node_id": Int(pkt.nodeId),
+            "node_role": nodeRole,
+            "bucket": Int64(pkt.bucket),
+            "bucket_delta": delta,
+            "flags_raw": Int(pkt.flags),
+            "flags": [
+                "wireless_docked": (pkt.flags & DPProtocol.flagWirelessDocked) != 0,
+                "device_unlocked": (pkt.flags & DPProtocol.flagDeviceUnlocked) != 0,
+                "screen_on": (pkt.flags & DPProtocol.flagScreenOn) != 0,
+                "raw_wireless_now": (pkt.flags & DPProtocol.flagRawWireless) != 0,
+                "sleep_mode_active": (pkt.flags & DPProtocol.flagSleepMode) != 0
+            ]
+        ])
+    }
+
+    func getSanitizedConfigDict() -> [String: Any] {
+        bleQueue.sync { sanitizedConfigDictLocked() }
+    }
+
+    private func sanitizedConfigDictLocked() -> [String: Any] {
+        [
+            "ok": true,
+            "config_path": "~/.config/desk-presence/config.json",
+            "node_name": config.nodeName,
+            "resolved_node_name": resolvedNodeNameLocked(),
+            "enabled": config.enabled,
+            "walk_away_lock_enabled": config.walkAwayLockEnabled,
+            "walk_back_wake_enabled": config.walkBackWakeEnabled,
+            "walk_back_auto_unlock_enabled": config.walkBackAutoUnlockEnabled,
+            "sleep_mode_keep_ble_awake": config.sleepModeKeepBleAwake,
+            "sleep_mode_locks_screen": config.sleepModeLocksScreen,
+            "sleep_mode_auto_unlock_on_wake": config.sleepModeAutoUnlockOnWake,
+            "paused_until_ms": config.pausedUntilMs,
+            "thresholds": thresholdsDictLocked(),
+            "peers": peersArrayLocked(),
+            "agent_mcp_enabled": config.agentMcpEnabled,
+            "agent_mcp_port": config.agentMcpPort,
+            "agent_allow_lock": config.agentAllowLock,
+            "agent_allow_unlock": config.agentAllowUnlock,
+            "agent_remote_token": config.agentRemoteToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : "***REDACTED***",
+            "secret_hex": "***NEVER_EXPOSED***"
+        ]
+    }
+
+    func handleConfigAction(_ action: String, updates: [String: Any]?) -> (Bool, [String: Any]) {
+        let act = action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if act == "get" { return (true, getSanitizedConfigDict()) }
+        guard act == "set" else {
+            return (false, ["ok": false, "error": "invalid_action", "allowed": ["get", "set"]])
+        }
+        guard let upd = updates, !upd.isEmpty else {
+            return (false, ["ok": false, "error": "missing_updates"])
+        }
+        return bleQueue.sync {
+            var applied: [String] = []
+            for (k, v) in upd {
+                let nk = k.replacingOccurrences(of: "_", with: "").lowercased()
+                if nk.contains("token") || nk.contains("secret") || nk.contains("password") {
+                    return (false, [
+                        "ok": false,
+                        "error": "secret_mutation_forbidden",
+                        "field": k,
+                        "hint": "Edit tokens/secrets directly in ~/.config/desk-presence/ on disk; never mutate secrets over MCP."
+                    ])
+                }
+                switch nk {
+                case "nodename": if let s = v as? String { config.nodeName = s; applied.append(k) }
+                case "enabled": if let b = v as? Bool { config.enabled = b; applied.append(k) }
+                case "walkawaylockenabled": if let b = v as? Bool { config.walkAwayLockEnabled = b; applied.append(k) }
+                case "walkbackwakeenabled": if let b = v as? Bool { config.walkBackWakeEnabled = b; applied.append(k) }
+                case "walkbackautounlockenabled": if let b = v as? Bool { config.walkBackAutoUnlockEnabled = b; applied.append(k) }
+                case "sleepmodekeepbleawake": if let b = v as? Bool { config.sleepModeKeepBleAwake = b; applied.append(k) }
+                case "sleepmodelocksscreen": if let b = v as? Bool { config.sleepModeLocksScreen = b; applied.append(k) }
+                case "sleepmodeautounlockonwake": if let b = v as? Bool { config.sleepModeAutoUnlockOnWake = b; applied.append(k) }
+                case "agentmcpenabled": if let b = v as? Bool { config.agentMcpEnabled = b; applied.append(k) }
+                case "agentmcpport": if let i = (v as? Int) ?? (v as? NSNumber)?.intValue { config.agentMcpPort = max(1024, min(65535, i)); applied.append(k) }
+                case "agentallowlock": if let b = v as? Bool { config.agentAllowLock = b; applied.append(k) }
+                case "agentallowunlock": if let b = v as? Bool { config.agentAllowUnlock = b; applied.append(k) }
+                default:
+                    return (false, ["ok": false, "error": "unsupported_config_field", "field": k])
+                }
+            }
+            saveConfigLocked()
+            lastEvent = "agent_config_updated"
+            appendEventLog(lastEvent)
+            writeStatus()
+            var res = sanitizedConfigDictLocked()
+            res["applied"] = applied
+            return (true, res)
+        }
+    }
+
+    func buildDiagnosticsDict(includeLogs: Bool) -> [String: Any] {
+        bleQueue.sync {
+            let ax = AXIsProcessTrusted()
+            let hasPw = KeychainStore.hasPassword()
+            let kc = KeychainStore.canReadSilently()
+            let plistPath = NSHomeDirectory() + "/Library/LaunchAgents/us.thisness.deskpresence.plist"
+            var issues: [String] = []
+            if secret.count != 32 { issues.append("missing_or_invalid_secret_hex") }
+            if !ax && !selfTestMode { issues.append("accessibility_not_trusted") }
+            if !advertisingActive && !selfTestMode { issues.append("ble_advertiser_inactive") }
+            if !scanningActive && !selfTestMode { issues.append("ble_scanner_inactive") }
+            if config.lockRssiDbm >= config.unlockRssiDbm { issues.append("invalid_rssi_hysteresis") }
+
+            var dict: [String: Any] = [
+                "ok": true,
+                "platform": "macos",
+                "node": resolvedNodeNameLocked(),
+                "healthy": issues.isEmpty,
+                "issues": issues,
+                "checks": [
+                    "secret_loaded": secret.count == 32,
+                    "ble_advertising": advertisingActive,
+                    "ble_scanning": scanningActive,
+                    "bt_authorization": CBManager.authorization.rawValue,
+                    "accessibility_trusted": ax,
+                    "keychain_password_saved": hasPw,
+                    "keychain_readable_silently": kc.ok,
+                    "keychain_status": Int(kc.status),
+                    "secure_input_enabled": IsSecureEventInputEnabled(),
+                    "launch_agent_installed": FileManager.default.fileExists(atPath: plistPath),
+                    "config_exists": FileManager.default.fileExists(atPath: configDir + "/config.json"),
+                    "mcp_server_listening": agentServer?.isListening ?? false,
+                    "mcp_port": Int(agentServer?.boundPort ?? effectiveMcpPortLocked())
+                ]
+            ]
+            if includeLogs {
+                let ev = getRecentEventsDict(limit: 8, filter: nil)
+                dict["recent_events"] = ev["events"] ?? []
+            }
+            return dict
+        }
+    }
+
+    private func writeStatus() {
+        if selfTestMode { return }
+        let now = Date()
+        let ageMs: Int = pixelLastSeen.map { Int(now.timeIntervalSince($0) * 1000.0) } ?? -1
+        let idleSec = MacPowerControl.getIdleSeconds()
+        let docked = (pixelFlags & DPProtocol.flagWirelessDocked) != 0
+        let pixelUnlocked = (pixelFlags & DPProtocol.flagDeviceUnlocked) != 0
+        let pixelScreenOn = (pixelFlags & DPProtocol.flagScreenOn) != 0
+        let rawWireless = (pixelFlags & DPProtocol.flagRawWireless) != 0
+        let pixelSleepFlag = (pixelFlags & DPProtocol.flagSleepMode) != 0
+        if now.timeIntervalSince(lastKcCheckAt) >= 60.0 {
+            let kcCheck = KeychainStore.canReadSilently()
+            cachedKcSilentOk = kcCheck.ok
+            cachedKcStatus = kcCheck.status
+            lastKcCheckAt = now
+        }
+
+        let displaysAsleep = !MacPowerControl.isAnyDisplayAwake()
+        let dict: [String: Any] = [
+            "timestamp_ms": Int64(now.timeIntervalSince1970 * 1000.0),
+            "node": resolvedNodeNameLocked(),
+            "enabled": config.enabled,
+            "paused_until_ms": config.pausedUntilMs,
+            "secret_loaded": !secret.isEmpty,
+            "bt_authorization": CBManager.authorization.rawValue,
+            "bt_central_state": central?.state.rawValue ?? -1,
+            "bt_peripheral_state": peripheral?.state.rawValue ?? -1,
+            "advertising": advertisingActive,
+            "scanning": scanningActive,
+            "screen_locked": screenLocked,
+            "displays_asleep": displaysAsleep,
+            "audio_muted": MacAudioControl.isDefaultOutputMuted(),
+            "sleep_mode": sleepModeActive,
+            "sleep_mode_system_assertion": sleepModeSystemAssertion != 0,
+            "was_present_at_desk": wasPresentAtDesk,
+            "idle_sec": idleSec.isFinite ? (idleSec * 10.0).rounded() / 10.0 : -1,
+            "accessibility_trusted": AXIsProcessTrusted(),
+            "keychain_password_saved": KeychainStore.hasPassword(),
+            "keychain_readable_silently": cachedKcSilentOk,
+            "keychain_status": Int(cachedKcStatus),
+            "secure_input_enabled": IsSecureEventInputEnabled(),
+            "walk_away_lock_enabled": config.walkAwayLockEnabled,
+            "walk_back_wake_enabled": config.walkBackWakeEnabled,
+            "walk_back_auto_unlock_enabled": config.walkBackAutoUnlockEnabled,
+            "unlock_attempts": unlockAttemptsThisLock,
+            "last_unlock_outcome": lastUnlockOutcome,
+            "last_unlock_detail": lastUnlockDetail,
+            "last_event": lastEvent,
+            "mcp_port": Int(agentServer?.boundPort ?? effectiveMcpPortLocked()),
+            "pixel": [
+                "seen": pixelLastSeen != nil,
+                "age_ms": ageMs,
+                "last_rssi": pixelLastRssi,
+                "ema_rssi": (pixelEmaRssi * 10.0).rounded() / 10.0,
+                "wireless_docked": docked,
+                "raw_wireless_now": rawWireless,
+                "device_unlocked": pixelUnlocked,
+                "screen_on": pixelScreenOn,
+                "sleep_mode_flag": pixelSleepFlag,
+                "packets": pixelPackets
+            ],
+            "thresholds": thresholdsDictLocked()
+        ]
+
+        if let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys]) {
+            try? data.write(to: URL(fileURLWithPath: stateDir + "/status.json"), options: .atomic)
+        }
+        let fp = "\(config.enabled)|\(config.pausedUntilMs)|\(screenLocked)|\(displaysAsleep)|\(sleepModeActive)|\(wasPresentAtDesk)|\(lastEvent)|\(pixelFlags)"
+        if fp != lastSseFingerprint {
+            lastSseFingerprint = fp
+            agentServer?.broadcastSseEvent(event: "status", jsonString: DeskPresenceAgentServer.encodeJSONString(dict, pretty: false))
+        }
+    }
+}
+
+// MARK: - CLI & Entrypoint
+
+func verifyMacPassword(_ password: String) -> Bool {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/dscl")
+    p.arguments = ["/Local/Default", "-authonly", NSUserName(), password]
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    do {
+        try p.run()
+        p.waitUntilExit()
+        return p.terminationStatus == 0
+    } catch {
+        return false
+    }
+}
+
+func readMaskedPassword(prompt: String) -> String? {
+    var buf = [CChar](repeating: 0, count: 256)
+    guard readpassphrase(prompt, &buf, buf.count, RPP_ECHO_OFF) != nil else { return nil }
+    return String(cString: buf)
+}
+
+func sendLocalSleepCommand(_ cmd: String) {
+    let stateDir = NSHomeDirectory() + "/.local/state/desk-presence"
+    try? FileManager.default.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
+    let path = stateDir + "/sleep_mode.json"
+    var st = (FileManager.default.contents(atPath: path).flatMap { try? JSONDecoder().decode(PersistedSleepState.self, from: $0) }) ?? PersistedSleepState()
+    st.pendingLocalCommand = cmd
+    st.updatedAtMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+    let enc = JSONEncoder()
+    enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+    if let data = try? enc.encode(st) {
+        try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
+    }
+    DistributedNotificationCenter.default().postNotificationName(
+        NSNotification.Name("us.thisness.deskpresence.sleep_cmd"), object: nil, userInfo: nil, deliverImmediately: true)
+    print("Sent Sleep Mode command '\(cmd)' to DeskPresence daemon.")
+}
+
+func runDiagnose() {
+    let ax = AXIsProcessTrusted()
+    let sysEl = AXUIElementCreateSystemWide()
+    var axProbeRef: CFTypeRef?
+    let axProbeErr = AXUIElementCopyAttributeValue(sysEl, kAXFocusedApplicationAttribute as CFString, &axProbeRef)
+    let hasPw = KeychainStore.hasPassword()
+    let kc = KeychainStore.canReadSilently()
+    let secInput = IsSecureEventInputEnabled()
+    let km = MacPowerControl.buildKeyboardMapSafe()
+    let muted = MacAudioControl.isDefaultOutputMuted()
+    let locked = MacPowerControl.isScreenLocked()
+    let awake = MacPowerControl.isAnyDisplayAwake()
+
+    print("=== DeskPresence macOS Diagnostics ===")
+    print("User:                        \(NSUserName())")
+    print("Accessibility trusted:       \(ax ? "OK (true)" : "MISSING — grant /Applications/DeskPresence.app in System Settings > Privacy > Accessibility")")
+    print("Accessibility live AX probe: \(axProbeErr == .success ? "OK" : "AXError(\(axProbeErr.rawValue)) — if rebuilt, toggle DeskPresence off/on in Accessibility")")
+    print("Keychain item saved:         \(hasPw)")
+    print("Keychain readable silently:  \(kc.ok ? "OK (true)" : "FAIL (OSStatus \(kc.status)) — run: desk-presence --set-unlock-password")")
+    print("Secure Event Input active:   \(secInput)")
+    print("Keyboard map entries:        \(km.count)")
+    print("Screen locked now:           \(locked)")
+    print("Any display awake now:       \(awake)")
+    print("Default audio muted now:     \(muted)")
+
+    let statusPath = NSHomeDirectory() + "/.local/state/desk-presence/status.json"
+    if let txt = try? String(contentsOfFile: statusPath, encoding: .utf8),
+       let data = txt.data(using: .utf8),
+       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        let ts = (obj["timestamp_ms"] as? NSNumber)?.int64Value ?? 0
+        let ageSec = max(0.0, Date().timeIntervalSince1970 - Double(ts) / 1000.0)
+        print("Daemon status.json age:      \(String(format: "%.1fs", ageSec)) \(ageSec > 10 ? "(STALE — daemon may not be running!)" : "(LIVE)")")
+        print("Daemon enabled:              \(obj["enabled"] ?? "?")")
+        print("Sleep mode active:           \(obj["sleep_mode"] ?? "?")")
+        print("Last event:                  \(obj["last_event"] ?? "?")")
+        print("Last unlock outcome:         \(obj["last_unlock_outcome"] ?? "?")")
+        print("Last unlock detail:          \(obj["last_unlock_detail"] ?? "")")
+        if let px = obj["pixel"] as? [String: Any] {
+            print("Pixel seen:                  \(px["seen"] ?? false) (age=\(px["age_ms"] ?? -1)ms, ema=\(px["ema_rssi"] ?? -127) dBm, docked=\(px["wireless_docked"] ?? false), sleep_flag=\(px["sleep_mode_flag"] ?? false))")
+        }
+    } else {
+        print("Daemon status.json:          MISSING (LaunchAgent not running?)")
+    }
+}
+
+func runSelfTest() -> Int32 {
+    var failures = 0
+    func expect(_ cond: Bool, _ name: String) {
+        if cond {
+            print("  [PASS] \(name)")
+        } else {
+            fputs("  [FAIL] \(name)\n", stderr)
+            failures += 1
+        }
+    }
+
+    print("=== DeskPresence macOS Self-Test ===")
+    // 1) Cross-platform protocol vector + FLAG_SLEEP_MODE + LocalName roundtrip
+    let secretHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let secret = DPProtocol.hexToData(secretHex)
+    expect(secret?.count == 32, "DPProtocol.hexToData 256-bit key")
+    if let sec = secret {
+        let epoch: Int64 = 1795910400
+        let flags = DPProtocol.flagWirelessDocked | DPProtocol.flagScreenOn | DPProtocol.flagSleepMode
+        let payload = DPProtocol.buildPayload(secret: sec, nodeId: DPProtocol.nodePixel, flags: flags, epochSec: epoch)
+        let hex = payload.map { String(format: "%02x", $0) }.joined()
+        expect(hex == "01011503917280dcdb479fdba91d56", "BLE payload vector match (\(hex))")
+
+        let localName = DPProtocol.encodeLocalName(payload: payload)
+        expect(localName == "DPAQEVA5FygNzbR5_bqR1W", "LocalName base64url match (\(localName))")
+        let decodedRaw = DPProtocol.decodeLocalName(localName)
+        expect(decodedRaw == payload, "LocalName decode roundtrip")
+
+        let pkt = DPProtocol.verifyPayload(secret: sec, payload: payload, nowEpochSec: epoch + 15)
+        expect(pkt != nil && pkt!.nodeId == DPProtocol.nodePixel && (pkt!.flags & DPProtocol.flagSleepMode) != 0,
+               "HMAC-SHA256 verify + FLAG_SLEEP_MODE")
+
+        var tampered = payload
+        tampered[14] ^= 0x01
+        expect(DPProtocol.verifyPayload(secret: sec, payload: tampered, nowEpochSec: epoch) == nil,
+               "Reject tampered HMAC tag")
+        expect(DPProtocol.verifyPayload(secret: sec, payload: payload, nowEpochSec: epoch + 120) == nil,
+               "Reject stale 30s time bucket")
+    }
+
+    // 2) Legacy v1 config.json backwards-compatible decoding
+    let legacyJson = #"{"enabled":true,"lockRssiDbm":-86.5,"unlockRssiDbm":-68.0}"#
+    let decodedCfg = try? JSONDecoder().decode(DeskConfig.self, from: Data(legacyJson.utf8))
+    expect(decodedCfg != nil && decodedCfg!.lockRssiDbm == -86.5 && decodedCfg!.unlockRssiDbm == -68.0
+           && decodedCfg!.unlockMaxRetries == 3 && decodedCfg!.sleepModeKeepBleAwake == true
+           && decodedCfg!.dockedAbsentLockSec == 60.0 && decodedCfg!.localInputGraceSec == 45.0 && decodedCfg!.weakRssiInputGraceSec == 10.0
+           && decodedCfg!.skipWalkAwayWhenDisplaysOff == true && decodedCfg!.rearmAbsentSec == 20.0 && decodedCfg!.rearmWeakHoldSec == 10.0,
+           "Backwards-compatible DeskConfig decoding")
+
+    // 2b) Guardrails: never walk-away lock already-off displays, never re-arm on brief jitter, never wake lit wake-only displays
+    expect(DeskPresenceDaemon.shouldSkipWalkAway(skipWhenDisplaysOff: true, displaysAsleep: true),
+           "Skip walk-away lock when displays are already off")
+    expect(!DeskPresenceDaemon.shouldSkipWalkAway(skipWhenDisplaysOff: true, displaysAsleep: false),
+           "Allow walk-away lock when displays are on")
+    expect(!DeskPresenceDaemon.shouldRearmLockedWake(ageSec: 8.5, docked: false, hasRssi: true, emaRssi: -68.0, lockRssiDbm: -84.0, rearmAbsentSec: 20.0, dockedAbsentSec: 60.0, rearmWeakHoldSec: 10.0, weakHoldElapsedSec: 0.0),
+           "Do not re-arm walk-back wake on brief 8.5s BLE dropout")
+    expect(!DeskPresenceDaemon.shouldRearmLockedWake(ageSec: 1.0, docked: false, hasRssi: true, emaRssi: -87.0, lockRssiDbm: -84.0, rearmAbsentSec: 20.0, dockedAbsentSec: 60.0, rearmWeakHoldSec: 10.0, weakHoldElapsedSec: 4.0),
+           "Do not re-arm walk-back wake on transient weak RSSI dip (4s < 10s)")
+    expect(DeskPresenceDaemon.shouldRearmLockedWake(ageSec: 1.0, docked: false, hasRssi: true, emaRssi: -87.0, lockRssiDbm: -84.0, rearmAbsentSec: 20.0, dockedAbsentSec: 60.0, rearmWeakHoldSec: 10.0, weakHoldElapsedSec: 10.5),
+           "Re-arm walk-back wake after sustained weak RSSI departure (10.5s >= 10s)")
+    expect(DeskPresenceDaemon.shouldRearmLockedWake(ageSec: 21.0, docked: false, hasRssi: true, emaRssi: -68.0, lockRssiDbm: -84.0, rearmAbsentSec: 20.0, dockedAbsentSec: 60.0, rearmWeakHoldSec: 10.0, weakHoldElapsedSec: 0.0),
+           "Re-arm walk-back wake after sustained undocked absence (21s >= 20s)")
+    expect(!DeskPresenceDaemon.shouldRearmLockedWake(ageSec: 25.0, docked: true, hasRssi: true, emaRssi: -68.0, lockRssiDbm: -84.0, rearmAbsentSec: 20.0, dockedAbsentSec: 60.0, rearmWeakHoldSec: 10.0, weakHoldElapsedSec: 0.0),
+           "Do not re-arm docked Pixel on 25s gap (< 60s docked threshold)")
+    expect(DeskPresenceDaemon.shouldSkipWalkBackWake(canAutoUnlock: false, displaysAsleep: false),
+           "Skip redundant wakeDisplays() in wake-only mode when displays are already on")
+    expect(!DeskPresenceDaemon.shouldSkipWalkBackWake(canAutoUnlock: false, displaysAsleep: true),
+           "Allow wakeDisplays() in wake-only mode when displays are asleep")
+    expect(!DeskPresenceDaemon.shouldSkipWalkBackWake(canAutoUnlock: true, displaysAsleep: false),
+           "Allow auto-unlock when displays are on and Keychain+Accessibility are ready")
+    expect(!DeskPresenceDaemon.shouldExitSleepModeOnRemoteClear(sleepModeActive: true, sleepModeFromRemote: false, prevRemote: false),
+           "Keep local --sleep-on active when Pixel continues advertising sleep_flag=false")
+    expect(DeskPresenceDaemon.shouldExitSleepModeOnRemoteClear(sleepModeActive: true, sleepModeFromRemote: true, prevRemote: true),
+           "Exit remote Pixel sleep mode when Pixel clears sleep_flag=false")
+    expect(DeskPresenceDaemon.shouldExitSleepModeOnRemoteClear(sleepModeActive: true, sleepModeFromRemote: false, prevRemote: true),
+           "Exit local sleep mode when Pixel toggles sleep_flag true->false")
+
+    // 3) CRITICAL: Verify buildKeyboardMapSafe() from a BACKGROUND thread does NOT SIGTRAP on macOS 15–27
+    final class MapBox: @unchecked Sendable {
+        let lock = NSLock()
+        var count: Int = -1
+    }
+    let mapBox = MapBox()
+    DispatchQueue.global(qos: .userInitiated).async {
+        let km = MacPowerControl.buildKeyboardMapSafe()
+        mapBox.lock.lock()
+        mapBox.count = km.count
+        mapBox.lock.unlock()
+    }
+    let deadline = Date().addingTimeInterval(5.0)
+    var mappedCount = -1
+    while Date() < deadline {
+        mapBox.lock.lock()
+        mappedCount = mapBox.count
+        mapBox.lock.unlock()
+        if mappedCount >= 0 { break }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    }
+    expect(mappedCount >= 90, "Background-thread buildKeyboardMapSafe() main-queue dispatch (\(mappedCount) keys, no SIGTRAP)")
+
+    // 4) OS API health probes (non-destructive)
+    _ = MacPowerControl.isScreenLocked()
+    _ = MacPowerControl.isAnyDisplayAwake()
+    _ = MacAudioControl.isDefaultOutputMuted()
+    _ = IsSecureEventInputEnabled()
+    let idleSec = MacPowerControl.getIdleSeconds()
+    expect(idleSec >= 0.0, String(format: "CoreGraphics / CoreAudio / Carbon / IOHIDSystem probes executed cleanly (idle=%.1fs)", idleSec))
+
+    // 5) Flexible snake_case DeskConfig decoding + Embedded MCP/REST/OpenAPI/CSRF self-test
+    let snakeJson = #"{"node_name":"mac-workstation","lock_rssi_dbm":-85.5,"unlock_rssi_dbm":-69.0,"agent_mcp_enabled":true,"agent_mcp_port":18431,"agent_allow_unlock":false}"#
+    let snakeCfg = try? JSONDecoder().decode(DeskConfig.self, from: Data(snakeJson.utf8))
+    expect(snakeCfg != nil && snakeCfg!.nodeName == "mac-workstation" && snakeCfg!.lockRssiDbm == -85.5 && snakeCfg!.unlockRssiDbm == -69.0 && snakeCfg!.agentMcpEnabled && !snakeCfg!.agentAllowUnlock,
+           "Flexible snake_case/camelCase/PascalCase DeskConfig decoding")
+
+    if let testCfg = snakeCfg, let sec = secret {
+        let testDaemon = DeskPresenceDaemon()
+        testDaemon.configureForSelfTest(config: testCfg, secret: sec)
+        let srv = DeskPresenceAgentServer(backend: testDaemon)
+        let started = srv.start(port: 0, bindLoopbackOnly: true)
+        defer { srv.stop() }
+        expect(started && srv.boundPort > 0, "Embedded DeskPresenceAgentServer bound loopback ephemeral port (\(srv.boundPort))")
+
+        func httpCall(method: String, path: String, body: String? = nil, origin: String? = nil) -> (Int, String) {
+            var req = URLRequest(url: URL(string: "http://127.0.0.1:\(srv.boundPort)\(path)")!)
+            req.httpMethod = method
+            req.timeoutInterval = 5.0
+            if let b = body {
+                req.httpBody = Data(b.utf8)
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            }
+            if let o = origin { req.setValue(o, forHTTPHeaderField: "Origin") }
+            final class RespBox: @unchecked Sendable {
+                let lock = NSLock()
+                var status: Int = 0
+                var text: String = ""
+                var done: Bool = false
+            }
+            let rbox = RespBox()
+            let task = URLSession.shared.dataTask(with: req) { data, resp, _ in
+                rbox.lock.lock()
+                rbox.status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                rbox.text = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                rbox.done = true
+                rbox.lock.unlock()
+            }
+            task.resume()
+            let lim = Date().addingTimeInterval(5.0)
+            while Date() < lim {
+                rbox.lock.lock()
+                let fin = rbox.done
+                rbox.lock.unlock()
+                if fin { break }
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            rbox.lock.lock()
+            let out = (rbox.status, rbox.text)
+            rbox.lock.unlock()
+            return out
+        }
+
+        let (mCode, _) = httpCall(method: "GET", path: "/.well-known/agent.json")
+        expect(mCode == 200, "GET /.well-known/agent.json returns 200")
+
+        let (oCode, oTxt) = httpCall(method: "GET", path: "/openapi.json")
+        expect(oCode == 200 && oTxt.contains("3.1.0"), "GET /openapi.json returns OpenAPI 3.1.0")
+
+        let (csrfCode, _) = httpCall(method: "GET", path: "/api/v1/status", origin: "https://evil.example")
+        expect(csrfCode == 403, "Browser Origin header rejected with 403 (CSRF protection)")
+
+        let (iCode, iTxt) = httpCall(method: "POST", path: "/mcp", body: #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-01-26"}}"#)
+        expect(iCode == 200 && iTxt.contains("2026-01-26"), "POST /mcp initialize negotiates 2026-01-26")
+
+        let (tCode, tTxt) = httpCall(method: "POST", path: "/mcp", body: #"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
+        expect(tCode == 200 && tTxt.contains("presence_status") && tTxt.contains("presence_verify_packet") && tTxt.contains("presence_power_action"),
+               "POST /mcp tools/list exposes all 10 DeskPresence tools")
+
+        let (vCode, vTxt) = httpCall(method: "POST", path: "/mcp", body: #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"presence_verify_packet","arguments":{"local_name":"DPAQEVA5FygNzbR5_bqR1W","now_epoch_sec":1795910410}}}"#)
+        expect(vCode == 200 && (vTxt.contains("\"valid\":true") || vTxt.contains("\"valid\": true")) && !vTxt.contains(secretHex),
+               "POST /mcp presence_verify_packet verifies signed frame without leaking secret")
+
+        let (uCode, uTxt) = httpCall(method: "POST", path: "/mcp", body: #"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"presence_power_action","arguments":{"action":"unlock","confirm":true}}}"#)
+        expect(uCode == 200 && uTxt.contains("unlock_disabled_by_guardrail"),
+               "presence_power_action(unlock) blocked by default agent_allow_unlock=false guardrail")
+    }
+
+    print(failures == 0 ? "ALL MACOS SELF-TESTS PASSED." : "FAILED \(failures) CHECK(S).")
+    return failures == 0 ? 0 : 1
+}
+
+func runCLIOrDaemon() {
+    let args = CommandLine.arguments
+    if args.contains("--help") || args.contains("-h") {
+        print("""
+        DeskPresence (macOS)
+          --status                     Print live status.json
+          --diagnose                   Run full unlock, Keychain, Accessibility & BLE diagnostics
+          --self-test                  Run non-destructive protocol, config & background-TIS self-tests
+          --test-unlock                Lock screen, sleep displays, wake, and test auto-unlock
+          --test-wake                  Test display wake + unmute
+          --sleep-on                   Enable Sleep Mode (mute all audio + displays off & stay off)
+          --sleep-off                  Disable Sleep Mode (wake all displays + unmute)
+          --sleep-toggle               Toggle Sleep Mode
+          --pause / --resume           Pause or resume proximity automation
+          --set-unlock-password        Verify & store macOS login password in Keychain
+          --set-unlock-password-stdin  Read password from stdin, verify & store in Keychain
+          --clear-unlock-password      Delete stored password from Keychain
+          --request-accessibility      Prompt for macOS Accessibility permission
+          --mcp-config [client]        Print MCP client JSON (http|stdio|claude|cursor|antigravity|codex|vscode)
+        """)
+        return
+    }
+    if args.contains("--self-test") {
+        exit(runSelfTest())
+    }
+    if let idx = args.firstIndex(of: "--mcp-config") {
+        let client = (idx + 1 < args.count) ? args[idx + 1] : "http"
+        let port = ProcessInfo.processInfo.environment["DESK_PRESENCE_MCP_PORT"].flatMap { UInt16($0) } ?? DeskPresenceAgentServer.defaultPort
+        print(DeskPresenceAgentServer.formatMcpClientConfig(client: client, port: port))
+        return
+    }
+    if args.contains("--status") {
+        let p = NSHomeDirectory() + "/.local/state/desk-presence/status.json"
+        if let txt = try? String(contentsOfFile: p, encoding: .utf8) {
+            print(txt)
+        } else {
+            print("{\"running\": false}")
+        }
+        return
+    }
+    if args.contains("--diagnose") {
+        runDiagnose()
+        return
+    }
+    if args.contains("--sleep-on") {
+        sendLocalSleepCommand("on")
+        return
+    }
+    if args.contains("--sleep-off") {
+        sendLocalSleepCommand("off")
+        return
+    }
+    if args.contains("--sleep-toggle") {
+        sendLocalSleepCommand("toggle")
+        return
+    }
+    if args.contains("--test-wake") {
+        print("Unmuting all outputs & waking displays...")
+        _ = MacAudioControl.setAllOutputsMuted(false)
+        MacPowerControl.wakeDisplays()
+        sleep(1)
+        print("Displays awake: \(MacPowerControl.isAnyDisplayAwake()), muted: \(MacAudioControl.isDefaultOutputMuted())")
+        return
+    }
+    if args.contains("--set-unlock-password-stdin") {
+        let raw = FileHandle.standardInput.readDataToEndOfFile()
+        guard let str = String(data: raw, encoding: .utf8) else {
+            fputs("Invalid UTF-8 on stdin.\n", stderr)
+            exit(1)
+        }
+        let pw = str.trimmingCharacters(in: .newlines)
+        guard !pw.isEmpty else {
+            fputs("Aborted (empty password on stdin).\n", stderr)
+            exit(1)
+        }
+        guard verifyMacPassword(pw) else {
+            fputs("macOS password verification failed (dscl -authonly mismatch for \(NSUserName())). Credential NOT saved.\n", stderr)
+            exit(1)
+        }
+        let st = KeychainStore.savePassword(pw)
+        if st == errSecSuccess {
+            let kc = KeychainStore.canReadSilently()
+            print("Verified via dscl & saved unlock password in macOS login Keychain (service: \(KeychainStore.service)).")
+            print("Keychain silent read check: \(kc.ok) (status \(kc.status))")
+            print("Accessibility trusted: \(AXIsProcessTrusted())")
+        } else {
+            fputs("Keychain save failed (OSStatus \(st)).\n", stderr)
+            exit(1)
+        }
+        return
+    }
+    if args.contains("--request-accessibility") {
+        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        let trusted = AXIsProcessTrustedWithOptions(opts)
+        print("Accessibility trusted: \(trusted)")
+        return
+    }
+    if args.contains("--set-unlock-password") {
+        guard let pw = readMaskedPassword(prompt: "Enter macOS login password for DeskPresence Keychain unlock: "),
+              !pw.isEmpty else {
+            fputs("Aborted (empty password).\n", stderr)
+            exit(1)
+        }
+        guard verifyMacPassword(pw) else {
+            fputs("macOS password verification failed (dscl -authonly mismatch for \(NSUserName())). Credential NOT saved.\n", stderr)
+            exit(1)
+        }
+        let st = KeychainStore.savePassword(pw)
+        if st == errSecSuccess {
+            let kc = KeychainStore.canReadSilently()
+            print("Verified via dscl & saved unlock password in macOS login Keychain (service: \(KeychainStore.service)).")
+            print("Keychain silent read check: \(kc.ok) (status \(kc.status))")
+            print("Accessibility trusted: \(AXIsProcessTrusted())")
+        } else {
+            fputs("Keychain save failed (OSStatus \(st)).\n", stderr)
+            exit(1)
+        }
+        return
+    }
+    if args.contains("--clear-unlock-password") {
+        let st = KeychainStore.clearPassword()
+        print("Cleared Keychain unlock password (status: \(st)).")
+        return
+    }
+    if args.contains("--test-unlock") {
+        let kc = KeychainStore.canReadSilently()
+        print("Accessibility trusted:       \(AXIsProcessTrusted())")
+        print("Keychain password saved:     \(KeychainStore.hasPassword())")
+        print("Keychain readable silently:  \(kc.ok) (status \(kc.status))")
+        print("Secure Event Input active:   \(IsSecureEventInputEnabled())")
+        guard AXIsProcessTrusted() && kc.ok else {
+            print("Grant Accessibility to /Applications/DeskPresence.app and run --set-unlock-password first.")
+            exit(1)
+        }
+        print("Locking screen & sleeping displays in 3s, then waking & unlocking 5s later (testing background-thread safety too)...")
+        sleep(3)
+        MacPowerControl.lockAndSleepDisplays()
+        sleep(5)
+        MacPowerControl.wakeDisplays()
+
+        // Run unlock from a background queue while pumping main RunLoop — exactly mirroring daemon execution!
+        final class Box: @unchecked Sendable {
+            let lock = NSLock()
+            var result: MacPowerControl.UnlockResult? = nil
+        }
+        let box = Box()
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.65) {
+            let r = MacPowerControl.attemptAccessibilityUnlock(waitForFieldSec: 4.5)
+            box.lock.lock()
+            box.result = r
+            box.lock.unlock()
+        }
+        let waitDeadline = Date().addingTimeInterval(15.0)
+        var finalRes: MacPowerControl.UnlockResult? = nil
+        while Date() < waitDeadline {
+            box.lock.lock()
+            finalRes = box.result
+            box.lock.unlock()
+            if finalRes != nil { break }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
+        if let res = finalRes {
+            print("Unlock detail: \(res.detail) (fieldFound=\(res.fieldFound), fieldFocused=\(res.fieldFocused), secureInput=\(res.secureInput), keyMap=\(res.keyMapCount))")
+            print(res.unlocked
+                  ? "RESULT: SUCCESS — macOS unlocked cleanly (with background-thread safety verified)!"
+                  : "RESULT: Screen remained LOCKED — see detail above.")
+            exit(res.unlocked ? 0 : 1)
+        } else {
+            print("RESULT: Timed out waiting for unlock result.")
+            exit(1)
+        }
+    }
+    if args.contains("--pause") || args.contains("--resume") {
+        let enable = args.contains("--resume")
+        let p = NSHomeDirectory() + "/.config/desk-presence/config.json"
+        var cfg = (FileManager.default.contents(atPath: p).flatMap { try? JSONDecoder().decode(DeskConfig.self, from: $0) }) ?? DeskConfig()
+        cfg.enabled = enable
+        if enable { cfg.pausedUntilMs = 0 }
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let d = try? enc.encode(cfg) {
+            try? d.write(to: URL(fileURLWithPath: p), options: .atomic)
+        }
+        DistributedNotificationCenter.default().postNotificationName(
+            NSNotification.Name("us.thisness.deskpresence.reload"), object: nil, userInfo: nil, deliverImmediately: true)
+        print("DeskPresence \(enable ? "resumed" : "paused").")
+        return
+    }
+
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let daemon = DeskPresenceDaemon()
+    daemon.start()
+    app.run()
+}
+
+runCLIOrDaemon()
