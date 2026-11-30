@@ -1,3 +1,9 @@
+<!-- sovereign-studio:hero:start -->
+<p align="center">
+  <img src="docs/assets/hero-banner.png" alt="DeskPresence — CRYPTOGRAPHIC BLE PROXIMITY" width="100%" />
+</p>
+<!-- sovereign-studio:hero:end -->
+
 # DeskPresence — 3-Node Signed BLE Proximity, Bedtime Sleep & AI-Native MCP Suite (v1.2.0)
 
 [![Release](https://img.shields.io/github/v/release/mischa-thisness/desk-presence?style=flat-square)](https://github.com/mischa-thisness/desk-presence/releases)
@@ -117,6 +123,16 @@ curl -N http://127.0.0.1:18431/api/v1/events
 ```
 
 See [mcp/README.md](mcp/README.md) for complete schemas, remote Bearer token auth, and self-test instructions (`python3 mcp/desk_presence_mcp.py --self-test`).
+
+---
+
+<!-- sovereign-studio:arch:start -->
+## Architecture & Signal Flow
+
+<p align="center">
+  <img src="docs/assets/architecture.png" alt="DeskPresence Architecture & Signal Flow" width="100%" />
+</p>
+<!-- sovereign-studio:arch:end -->
 
 ---
 
