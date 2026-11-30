@@ -1,6 +1,7 @@
 # DeskPresence — 3-Node Signed BLE Proximity, Bedtime Sleep & AI-Native MCP Suite (v1.2.0)
 
-[![CI](https://img.shields.io/github/actions/workflow/status/mischa-thisness/desk-presence/ci.yml?style=flat-square&label=CI)](https://github.com/mischa-thisness/desk-presence/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/mischa-thisness/desk-presence?style=flat-square)](https://github.com/mischa-thisness/desk-presence/releases)
+[![CI](https://github.com/mischa-thisness/desk-presence/actions/workflows/ci.yml/badge.svg)](https://github.com/mischa-thisness/desk-presence/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%2011%20%7C%20Android-222222?style=flat-square)](#quick-start)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20Stdio-6E56CF?style=flat-square)](#ai-agent--mcp-integration)
@@ -87,6 +88,14 @@ Generate client snippets automatically with `python3 mcp/desk_presence_mcp.py --
 
 - **4 Live Resources (`resources/read`):** `presence://status`, `presence://events`, `presence://peers`, `presence://config` *(all keys & tokens strictly redacted)*.
 - **3 Built-In Prompts (`prompts/get`):** `tune-rssi-thresholds`, `bedtime-lockdown`, `diagnose-proximity`.
+
+### What Your AI Agent Can Do (Example Prompts)
+
+- **Diagnose false locks & BLE signal drift (Read):** *"Why did my workstation lock while I was still nearby? Inspect live EMA RSSI, beacon age, recent transition events, and run diagnostics on the BLE scanner and Credential Provider / LaunchAgent."* → calls `presence_status`, `presence_events`, and `presence_diagnostics`.
+- **Calibrate RSSI hysteresis safely (Write):** *"Widen my lock/unlock hysteresis to `-86 dBm` / `-70 dBm` with a 20-second absent timer so brief pocket drops never lock the desk."* → calls `presence_thresholds` (enforcing safe hysteresis bounds).
+- **Toggle Bedtime Sleep Mode or pause auto-lock (Write):** *"Turn on Bedtime Sleep Mode — mute all audio outputs and keep the monitors dark until morning"* or *"Pause proximity auto-lock for 60 minutes while I present."* → calls `presence_sleep_mode(action="enable")` or `presence_pause(action="pause", duration_minutes=60)`.
+- **Cryptographically verify BLE frames (Read):** *"Validate this captured 15-byte hex BLE payload against my configured 256-bit HMAC-SHA256 secret and check its 30-second time bucket."* → calls `presence_verify_packet` without ever exposing raw key material.
+- **Double-gated workstation unlock (Guardrail):** *"Lock my desk now"* succeeds via `presence_power_action(action="lock")`, whereas *"Unlock my workstation"* is blocked unless BOTH `agent_allow_unlock: true` is explicitly enabled in `~/.config/desk-presence/config.json` AND `confirm: true` is supplied.
 
 ### Local REST API v1, OpenAPI 3.1 & Real-Time SSE
 
@@ -247,8 +256,11 @@ Read the full threat model in [SECURITY.md](SECURITY.md).
 ## Documentation
 
 - [mcp/README.md](mcp/README.md) — Streamable HTTP & stdio MCP setup, 10 tools, 4 resources, 3 prompts, REST/SSE API, and guardrails.
+- [llms.txt](llms.txt) — Concise machine-readable index for LLMs and autonomous coding agents.
+- [AGENTS.md](AGENTS.md) — Coding-agent quick workspace context and invariants.
 - [skills/desk-presence/SKILL.md](skills/desk-presence/SKILL.md) — Drop-in portable AI agent skill.
 - [protocol/PROTOCOL.md](protocol/PROTOCOL.md) — 15-byte BLE wire specification, Windows pipe protocol, and cross-platform test vector.
 - [config/config.example.json](config/config.example.json) — Complete configuration template.
 - [SECURITY.md](SECURITY.md) — Cryptographic threat model and vulnerability disclosure policy.
-- [llms.txt](llms.txt) — Concise machine-readable index for LLMs and autonomous coding agents.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Contribution guide and local verification checklist.
+- [LICENSE](LICENSE) — MIT License.
