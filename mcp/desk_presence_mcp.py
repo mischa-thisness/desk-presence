@@ -841,6 +841,16 @@ def _execute_os_power_action(action: str, dry_run: bool = False) -> Tuple[bool, 
     return False, "unknown_action"
 
 
+def _path_present(p: Path) -> bool:
+    """Path.exists() that treats an ACL-protected file (PermissionError on stat) as present instead of crashing."""
+    try:
+        return p.exists()
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
 def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
     cfg = load_config()
     dry_run = os.environ.get("DESK_PRESENCE_DRY_RUN", "") == "1"
@@ -935,14 +945,16 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
             if k in args and args[k] is not None:
                 cfg[k] = max(lo, min(hi, float(args[k])))
         if "skip_walk_away_when_displays_off" in args and args["skip_walk_away_when_displays_off"] is not None:
-            cfg["skip_walk_away_when_displays_off"] = bool(args["skip_walk_away_when_displays_off"])
+            if not isinstance(args["skip_walk_away_when_displays_off"], bool):
+                return False, {"ok": False, "error": "invalid_value_type", "field": "skip_walk_away_when_displays_off", "expected": "boolean"}
+            cfg["skip_walk_away_when_displays_off"] = args["skip_walk_away_when_displays_off"]
         save_config(cfg)
         _append_event("agent_thresholds_updated")
         return True, {"ok": True, "updated": True, "thresholds": _thresholds_view(cfg)}
 
     if name == "presence_power_action":
         act = str(args.get("action", "") or "").strip().lower()
-        confirm = bool(args.get("confirm", False))
+        confirm = args.get("confirm") is True  # a "false"/"no" string must never count as confirmation
         if act == "lock":
             if not cfg_flag(cfg, "agent_allow_lock"):
                 return False, {"ok": False, "error": "lock_disabled_by_guardrail", "hint": "Set agent_allow_lock=true in config.json."}
@@ -1028,7 +1040,7 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
             packet_hex=args.get("packet_hex"),
             local_name=args.get("local_name"),
             now_epoch_sec=args.get("now_epoch_sec"),
-            max_bucket_skew=int(args.get("max_bucket_skew", 2) or 2),
+            max_bucket_skew=2 if args.get("max_bucket_skew") is None else int(args["max_bucket_skew"]),
         )
 
     if name == "presence_config":
@@ -1062,12 +1074,18 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
                 }
             if not sk or sk not in MUTABLE_CONFIG_KEYS:
                 return False, {"ok": False, "error": "unsupported_config_field", "field": k}
+            # Only real JSON types are accepted: bool("false") is True, so never coerce.
+            expected = str if sk == "node_name" else bool
+            if not isinstance(updates[k], expected):
+                return False, {
+                    "ok": False,
+                    "error": "invalid_value_type",
+                    "field": k,
+                    "expected": "string" if expected is str else "boolean",
+                }
         for k, v in updates.items():
             sk = _NORM_TO_SNAKE[str(k).replace("_", "").lower()]
-            if sk == "node_name":
-                cfg[sk] = str(v)
-            else:
-                cfg[sk] = bool(v)
+            cfg[sk] = v
             applied.append(k)
         save_config(cfg)
         _append_event("agent_config_updated")
@@ -1103,8 +1121,8 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
             "native_cli_found": _find_native_cli() is not None,
         }
         if current_platform() == "windows":
-            checks["cp_dll_installed"] = Path(r"C:\Windows\System32\DeskPresenceCP.dll").exists()
-            checks["programdata_secret_present"] = Path(r"C:\ProgramData\DeskPresence\secret.hex").exists()
+            checks["cp_dll_installed"] = _path_present(Path(r"C:\Windows\System32\DeskPresenceCP.dll"))
+            checks["programdata_secret_present"] = _path_present(Path(r"C:\ProgramData\DeskPresence\secret.hex"))
         elif current_platform() == "macos":
             checks["launch_agent_installed"] = (Path.home() / "Library" / "LaunchAgents" / "us.thisness.deskpresence.plist").exists()
         res: Dict[str, Any] = {
@@ -1394,6 +1412,18 @@ def handle_standalone_rpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         return {"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS_SPEC}}
     if method == "resources/list":
         return {"jsonrpc": "2.0", "id": rid, "result": {"resources": RESOURCES_SPEC}}
+    # Kill switch parity with the HTTP routes and the native daemons: discovery stays available,
+    # but nothing is read or executed while agent_mcp_enabled=false.
+    if method in ("tools/call", "resources/read") and not cfg_flag(load_config(), "agent_mcp_enabled"):
+        return {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "error": {
+                "code": -32000,
+                "message": "agent_mcp_disabled",
+                "data": {"hint": "Set agent_mcp_enabled=true in ~/.config/desk-presence/config.json."},
+            },
+        }
     if method == "resources/read":
         uri = str(params.get("uri", ""))
         if uri == "presence://status":
@@ -1893,6 +1923,32 @@ def run_self_test() -> int:
 
             ok_sec_mut, sec_mut = execute_standalone_tool("presence_config", {"action": "set", "updates": {"agent_remote_token": "hijack"}})
             expect((not ok_sec_mut) and sec_mut.get("error") == "secret_mutation_forbidden", "presence_config blocks remote token mutation")
+            # Strings are never coerced to booleans (bool("false") is True)
+            ok_str, res_str = execute_standalone_tool("presence_config", {"action": "set", "updates": {"enabled": "false"}})
+            ok_str2, res_str2 = execute_standalone_tool("presence_config", {"action": "set", "updates": {"node_name": "x", "walk_away_lock_enabled": 0}})
+            cfg_typed = load_config()
+            expect((not ok_str) and res_str.get("error") == "invalid_value_type" and (not ok_str2) and res_str2.get("error") == "invalid_value_type"
+                   and cfg_typed["enabled"] is True and cfg_typed["walk_away_lock_enabled"] is True and cfg_typed["node_name"] == "test-workstation",
+                   "presence_config rejects non-boolean values instead of coercing them")
+            ok_b, res_b = execute_standalone_tool("presence_config", {"action": "set", "updates": {"sleep_mode_locks_screen": True}})
+            expect(ok_b and res_b.get("sleep_mode_locks_screen") is True and load_config()["sleep_mode_locks_screen"] is True,
+                   "presence_config stores real JSON booleans")
+            ok_th_str, res_th_str = execute_standalone_tool("presence_thresholds", {"action": "set", "skip_walk_away_when_displays_off": "false"})
+            expect((not ok_th_str) and res_th_str.get("error") == "invalid_value_type" and load_config()["skip_walk_away_when_displays_off"] is True,
+                   "presence_thresholds rejects a string for skip_walk_away_when_displays_off")
+            _edit_config_on_disk(agent_allow_unlock=True, agent_unlock_requires_proximity=False)
+            ok_cf, res_cf = execute_standalone_tool("presence_power_action", {"action": "unlock", "confirm": "false"})
+            expect((not ok_cf) and res_cf.get("error") == "confirmation_required", "presence_power_action(unlock) needs a real boolean confirm=true")
+            _edit_config_on_disk(agent_allow_unlock=False, agent_unlock_requires_proximity=True)
+
+            # max_bucket_skew=0 is a strict same-bucket check, not the default of 2
+            ok, vp_s0 = execute_standalone_tool("presence_verify_packet", {"packet_hex": "01011503917280dcdb479fdba91d56", "now_epoch_sec": 1795910400 + 30, "max_bucket_skew": 0})
+            ok2, vp_s1 = execute_standalone_tool("presence_verify_packet", {"packet_hex": "01011503917280dcdb479fdba91d56", "now_epoch_sec": 1795910400 + 30, "max_bucket_skew": 1})
+            ok3, vp_s0b = execute_standalone_tool("presence_verify_packet", {"packet_hex": "01011503917280dcdb479fdba91d56", "now_epoch_sec": 1795910400, "max_bucket_skew": 0})
+            expect(ok and vp_s0.get("valid") is False and vp_s0.get("reason") == "replay_window_exceeded"
+                   and ok2 and vp_s1.get("valid") is True and ok3 and vp_s0b.get("valid") is True,
+                   "presence_verify_packet honours max_bucket_skew=0")
+
             ok, cfg_set = execute_standalone_tool("presence_config", {"action": "set", "updates": {"node_name": "desk-pc"}})
             expect(ok and cfg_set.get("node_name") == "desk-pc", "presence_config updates non-secret settings")
 
@@ -1959,6 +2015,15 @@ def run_self_test() -> int:
                 except urllib.error.HTTPError as e:
                     ks_code = e.code
                 expect(ks_code == 503, "HTTP returns 503 when agent_mcp_enabled=false kill switch engaged")
+
+                # The stdio/standalone JSON-RPC path honours the same kill switch
+                ks_call = handle_standalone_rpc({"jsonrpc": "2.0", "id": 70, "method": "tools/call", "params": {"name": "presence_power_action", "arguments": {"action": "lock"}}}) or {}
+                ks_read = handle_standalone_rpc({"jsonrpc": "2.0", "id": 71, "method": "resources/read", "params": {"uri": "presence://status"}}) or {}
+                ks_list = handle_standalone_rpc({"jsonrpc": "2.0", "id": 72, "method": "tools/list"}) or {}
+                expect(ks_call.get("error", {}).get("message") == "agent_mcp_disabled" and "result" not in ks_call
+                       and ks_read.get("error", {}).get("message") == "agent_mcp_disabled"
+                       and len(ks_list.get("result", {}).get("tools", [])) == 10,
+                       "stdio fallback refuses tools/call and resources/read when agent_mcp_enabled=false")
             finally:
                 httpd.shutdown()
                 httpd.server_close()
