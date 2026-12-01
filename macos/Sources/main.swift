@@ -748,32 +748,36 @@ enum MacPowerControl {
         return CGRect(origin: pt, size: sz)
     }
 
-    private static func findLoginWindowPasswordField() -> AXUIElement? {
-        let sys = AXUIElementCreateSystemWide()
-        var focusedRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
-           let focused = focusedRef, CFGetTypeID(focused) == AXUIElementGetTypeID() {
-            let el = focused as! AXUIElement
-            var subRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(el, kAXSubroleAttribute as CFString, &subRef) == .success,
-               let sub = subRef as? String, sub == "AXSecureTextField" {
-                return el
-            }
-        }
+    /// Pids of Apple's own loginwindow (see isTrustedLoginWindowProcess). Candidates come from the bundle
+    /// identifier and, if that yields nothing, from owners of shield-level on-screen windows; every candidate
+    /// must pass the code-signature check, so no other process is ever inspected or written to.
+    static func trustedLoginWindowPids() -> [pid_t] {
         var pids: [pid_t] = []
-        for bundleId in ["com.apple.loginwindow", "com.apple.ScreenSaver.Engine", "com.apple.SecurityAgent"] {
-            for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleId) {
-                if !pids.contains(app.processIdentifier) { pids.append(app.processIdentifier) }
+        for app in NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.loginwindow") {
+            let pid = app.processIdentifier
+            if !pids.contains(pid) && isTrustedLoginWindowProcess(pid: pid) { pids.append(pid) }
+        }
+        if pids.isEmpty, let winList = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] {
+            var rejected: [pid_t] = []
+            for info in winList {
+                guard let layer = info[kCGWindowLayer as String] as? Int, layer >= 1000,
+                      let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid > 0,
+                      !pids.contains(pid), !rejected.contains(pid) else { continue }
+                if isTrustedLoginWindowProcess(pid: pid) { pids.append(pid) } else { rejected.append(pid) }
             }
         }
-        // Also inspect owners of high-layer onscreen Lock Screen windows (layer >= 1000)
-        if let winList = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] {
-            for info in winList {
-                if let layer = info[kCGWindowLayer as String] as? Int, layer >= 1000,
-                   let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid > 0,
-                   !pids.contains(pid) {
-                    pids.append(pid)
-                }
+        return pids
+    }
+
+    /// Finds the lock screen password field. Only secure text fields that live in a verified loginwindow
+    /// process qualify; a secure field shown by any other app (even above the lock screen) is ignored.
+    private static func findLoginWindowPasswordField() -> AXUIElement? {
+        let pids = trustedLoginWindowPids()
+        if pids.isEmpty { return nil }
+        if let el = focusedSecureField() {
+            var pid: pid_t = 0
+            if AXUIElementGetPid(el, &pid) == .success, pids.contains(pid) {
+                return el
             }
         }
         for pid in pids {
@@ -2653,6 +2657,7 @@ func runDiagnose() {
     let km = MacPowerControl.buildKeyboardMapSafe()
     let muted = MacAudioControl.isDefaultOutputMuted()
     let locked = MacPowerControl.isScreenLocked()
+    let loginPids = MacPowerControl.trustedLoginWindowPids()
     let awake = MacPowerControl.isAnyDisplayAwake()
 
     print("=== DeskPresence macOS Diagnostics ===")
@@ -2663,6 +2668,7 @@ func runDiagnose() {
     print("Keychain readable silently:  \(kc.ok ? "OK (true)" : "FAIL (OSStatus \(kc.status)) — run: desk-presence --set-unlock-password")")
     print("Secure Event Input active:   \(secInput)")
     print("Keyboard map entries:        \(km.count)")
+    print("loginwindow signature check: \(loginPids.isEmpty ? "NOT VERIFIED — auto-unlock will not type (no Apple-signed com.apple.loginwindow process found)" : "OK (\(loginPids.count) process)")")
     print("Screen locked now:           \(locked)")
     print("Any display awake now:       \(awake)")
     print("Default audio muted now:     \(muted)")
