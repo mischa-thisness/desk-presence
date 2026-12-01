@@ -39,9 +39,9 @@ Licensed under the [MIT License](LICENSE).
   - Mutes all audio outputs (CoreAudio on macOS & WASAPI COM on Windows), powers off all monitors, holds a system-only sleep assertion so BLE scanning stays live, and blocks accidental monitor wakes via OS display watchdogs until toggled off.
 
 - **Walk-Away Lock, Walk-Back Wake/Unlock & Wireless-Dock Stay-Unlocked:**
-  - **Android (`DeskBeacon`):** Extends phone lock timeout (`24h`) while wirelessly docked near either workstation (with 5-minute full-battery trickle hysteresis canceled immediately by `TYPE_SIGNIFICANT_MOTION`), reverting to `5s` + `DevicePolicyManager.lockNow()` the instant it leaves the dock or proximity drops.
+  - **Android (`DeskBeacon`):** Extends phone lock timeout (`24h`) while wirelessly docked near either workstation (with 5-minute full-battery trickle hysteresis canceled immediately by `TYPE_SIGNIFICANT_MOTION`), reverting to `5s` when lifted off the dock or out of range without calling `DevicePolicyManager.lockNow()` by default — keeping Android Extend Unlock, Face Unlock, and Fingerprint intact (optional `"forceLockOnUndock": true` for strict shared-office lockdown).
   - **macOS (`DeskPresence.app`):** Native `SACLockScreenImmediate` + `pmset displaysleepnow` walk-away lock, `IOPMAssertionDeclareUserActivity` display wake, and optional stock Keychain + Accessibility unlock (zero PAM / zero `authdb` modifications; main-thread `UCKeyTranslate` safe on macOS 14+).
-  - **Windows 11 (`DeskPresenceService` + `DeskPresenceCP.dll`):** WinRT BLE daemon paired with a native C++20 Credential Provider V2 (`ICredentialProviderSetUserArray` + `ICredentialProviderCredential2::GetUserSid`, `CPUS_UNLOCK_WORKSTATION` only — Windows Hello, TPM, PIN, and Password stay completely untouched).
+  - **Windows 11 (`DeskPresenceService` + `DeskPresenceCP.dll`):** WinRT BLE daemon paired with a native C++20 Credential Provider V2 (`ICredentialProviderSetUserArray` + `ICredentialProviderCredential2::GetUserSid`, handling both `CPUS_UNLOCK_WORKSTATION` and Windows 10/11 Fast-User-Switching `CPUS_LOGON` with 0 tiles at boot/idle — Windows Hello, TPM, PIN, and Password stay completely untouched).
 
 ---
 

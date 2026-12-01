@@ -28,7 +28,9 @@ $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interac
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
 Register-ScheduledTask -TaskName "DeskPresence" -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
 
+Stop-ScheduledTask -TaskName "DeskPresence" -ErrorAction SilentlyContinue
 Stop-Process -Name "DeskPresenceService" -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 1200
 Start-ScheduledTask -TaskName "DeskPresence"
 
 Write-Host "Registered DeskPresenceCP.dll and started \DeskPresence scheduled task."

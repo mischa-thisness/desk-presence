@@ -276,8 +276,9 @@ int wmain(int argc, wchar_t** argv) {
     hr = pProv->QueryInterface(__uuidof(ICredentialProviderSetUserArray), reinterpret_cast<void**>(&pSetUsers));
     Expect(SUCCEEDED(hr) && pSetUsers != nullptr, "QueryInterface(ICredentialProviderSetUserArray) [V2]");
 
-    // Scenario checks: must reject CPUS_LOGON and accept CPUS_UNLOCK_WORKSTATION
-    Expect(pProv->SetUsageScenario(CPUS_LOGON, 0) == E_NOTIMPL, "Rejects CPUS_LOGON (leaves boot logon untouched)");
+    // Scenario checks: must reject CPUS_CREDUI/CPUS_CHANGE_PASSWORD and accept CPUS_LOGON + CPUS_UNLOCK_WORKSTATION
+    Expect(pProv->SetUsageScenario(CPUS_CREDUI, 0) == E_NOTIMPL, "Rejects CPUS_CREDUI (leaves UAC/CredUI untouched)");
+    Expect(SUCCEEDED(pProv->SetUsageScenario(CPUS_LOGON, 0)), "Accepts CPUS_LOGON (Windows 10/11 Fast User Switching lock screen)");
     Expect(SUCCEEDED(pProv->SetUsageScenario(CPUS_UNLOCK_WORKSTATION, 0)), "Accepts CPUS_UNLOCK_WORKSTATION");
 
     auto* mockUsers = new MockUserArray(testSid);

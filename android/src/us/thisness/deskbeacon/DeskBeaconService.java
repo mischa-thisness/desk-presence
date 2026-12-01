@@ -151,6 +151,7 @@ public class DeskBeaconService extends Service {
     private int normalTimeoutMs = 5_000;        // 5 seconds
     private long trickleHysteresisMs = 300_000L; // 5 min when >= 98% & stationary
     private boolean keepScreenAwakeFallback = false;
+    private boolean forceLockOnUndock = false;   // Opt-in only: dpm.lockNow() enforces PIN & disables biometrics/Extend Unlock
     private String macNodeName = "mac-workstation";
     private String windowsNodeName = "win-workstation";
 
@@ -494,6 +495,7 @@ public class DeskBeaconService extends Service {
             if (obj.has("normalTimeoutMs")) normalTimeoutMs = obj.getInt("normalTimeoutMs");
             if (obj.has("trickleHysteresisMs")) trickleHysteresisMs = obj.getLong("trickleHysteresisMs");
             if (obj.has("keepScreenAwakeFallback")) keepScreenAwakeFallback = obj.getBoolean("keepScreenAwakeFallback");
+            if (obj.has("forceLockOnUndock")) forceLockOnUndock = obj.getBoolean("forceLockOnUndock");
             if (obj.has("macNodeName")) macNodeName = obj.optString("macNodeName", macNodeName);
             if (obj.has("windowsNodeName")) windowsNodeName = obj.optString("windowsNodeName", windowsNodeName);
         } catch (Exception e) {
@@ -831,9 +833,13 @@ public class DeskBeaconService extends Service {
                             Settings.Global.STAY_ON_WHILE_PLUGGED_IN, 0);
                 }
                 dockUnlockActive = false;
-                // If screen is already off while lifted/departed, cancel pending delayed-lock alarm silently
-                if (lockIfScreenOff && powerManager != null && !powerManager.isInteractive() && isAdminActive()) {
-                    Log.i(TAG, "Screen is off on undock/departure -> dpm.lockNow()");
+                // Do NOT call dpm.lockNow() by default: on Android 13-17 it sets
+                // STRONG_AUTH_REQUIRED_AFTER_DPM_LOCK_NOW, killing Extend Unlock (TrustAgents)
+                // and disabling Face Unlock / Fingerprint (forcing manual PIN entry).
+                // Reverting lock_screen_lock_after_timeout to normalTimeoutMs preserves both
+                // Extend Unlock and normal biometric unlock; dpm.lockNow() is strictly opt-in.
+                if (forceLockOnUndock && lockIfScreenOff && powerManager != null && !powerManager.isInteractive() && isAdminActive()) {
+                    Log.i(TAG, "Screen is off on undock/departure (forceLockOnUndock=true) -> dpm.lockNow()");
                     dpm.lockNow();
                 }
             }
@@ -929,6 +935,7 @@ public class DeskBeaconService extends Service {
             obj.put("extended_timeout_ms", extendedTimeoutMs);
             obj.put("normal_timeout_ms", normalTimeoutMs);
             obj.put("keep_screen_awake_fallback", keepScreenAwakeFallback);
+            obj.put("force_lock_on_undock", forceLockOnUndock);
             obj.put("current_lock_after_timeout_ms",
                     Settings.Secure.getInt(getContentResolver(), "lock_screen_lock_after_timeout", -1));
             obj.put("last_error", lastError);

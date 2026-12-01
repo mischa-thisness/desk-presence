@@ -1,9 +1,10 @@
 // DeskPresenceCP.cpp — Sovereign Windows 11 Credential Provider V2 (ICredentialProvider +
 // ICredentialProviderSetUserArray + ICredentialProviderCredential2)
-// Coexists cleanly with Windows Hello / TPM / PIN / Password; only activates on
-// CPUS_UNLOCK_WORKSTATION when DeskPresenceService delivers an HMAC-SHA256 authenticated
-// command (DP1-UNLOCK / DP1-WAKE / DP1-SLEEP) over an ACL-restricted named pipe
-// (SYSTEM + Administrators only).
+// Coexists cleanly with Windows Hello / TPM / PIN / Password; activates on both
+// CPUS_UNLOCK_WORKSTATION and CPUS_LOGON (Windows 10/11 uses CPUS_LOGON for lock screens
+// when Fast User Switching is enabled) ONLY when DeskPresenceService delivers an
+// HMAC-SHA256 authenticated command (DP1-UNLOCK / DP1-WAKE / DP1-SLEEP) over an
+// ACL-restricted named pipe (SYSTEM + Administrators only). Returns 0 tiles at idle/boot.
 
 #define WIN32_LEAN_AND_MEAN
 #define SECURITY_WIN32
@@ -348,8 +349,9 @@ static bool LookupNegotiatePackage(ULONG* pkgIdOut) {
     return st == 0;
 }
 
-static HRESULT PackKerbUnlockLogon(
+static HRESULT PackKerbLogon(
     const DecryptedCred& cred,
+    CREDENTIAL_PROVIDER_USAGE_SCENARIO usage,
     BYTE** rgbOut,
     DWORD* cbOut)
 {
@@ -375,18 +377,24 @@ static HRESULT PackKerbUnlockLogon(
     if (!cred.username.empty()) extra += (cred.username.size() + 1) * sizeof(wchar_t);
     if (!cred.password.empty()) extra += (cred.password.size() + 1) * sizeof(wchar_t);
 
-    size_t total = sizeof(KERB_INTERACTIVE_UNLOCK_LOGON) + extra;
+    const bool isUnlockStruct = (usage == CPUS_UNLOCK_WORKSTATION);
+    const size_t headerSize = isUnlockStruct
+        ? sizeof(KERB_INTERACTIVE_UNLOCK_LOGON)
+        : sizeof(KERB_INTERACTIVE_LOGON);
+
+    size_t total = headerSize + extra;
     BYTE* buf = static_cast<BYTE*>(CoTaskMemAlloc(total));
     if (!buf) return E_OUTOFMEMORY;
     ZeroMemory(buf, total);
 
-    auto* pUnlock = reinterpret_cast<KERB_INTERACTIVE_UNLOCK_LOGON*>(buf);
-    pUnlock->Logon.MessageType = KerbWorkstationUnlockLogon;
+    // KERB_INTERACTIVE_UNLOCK_LOGON begins with KERB_INTERACTIVE_LOGON Logon at offset 0.
+    auto* pLogon = reinterpret_cast<KERB_INTERACTIVE_LOGON*>(buf);
+    pLogon->MessageType = isUnlockStruct ? KerbWorkstationUnlockLogon : KerbInteractiveLogon;
 
-    size_t off = sizeof(KERB_INTERACTIVE_UNLOCK_LOGON);
-    copyUnicode(buf, off, cred.domain,   pUnlock->Logon.LogonDomainName);
-    copyUnicode(buf, off, cred.username, pUnlock->Logon.UserName);
-    copyUnicode(buf, off, cred.password, pUnlock->Logon.Password);
+    size_t off = headerSize;
+    copyUnicode(buf, off, cred.domain,   pLogon->LogonDomainName);
+    copyUnicode(buf, off, cred.username, pLogon->UserName);
+    copyUnicode(buf, off, cred.password, pLogon->Password);
 
     // Convert non-null pointers to relative offsets from start of buffer as required by LSA serialization
     auto toRel = [buf](UNICODE_STRING& u) {
@@ -394,9 +402,9 @@ static HRESULT PackKerbUnlockLogon(
             u.Buffer = reinterpret_cast<PWSTR>(reinterpret_cast<BYTE*>(u.Buffer) - buf);
         }
     };
-    toRel(pUnlock->Logon.LogonDomainName);
-    toRel(pUnlock->Logon.UserName);
-    toRel(pUnlock->Logon.Password);
+    toRel(pLogon->LogonDomainName);
+    toRel(pLogon->UserName);
+    toRel(pLogon->Password);
 
     *rgbOut = buf;
     *cbOut = static_cast<DWORD>(total);
@@ -420,8 +428,8 @@ static const CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR kFieldDescriptors[FID_NUM_FIEL
 
 class DeskCredential final : public ICredentialProviderCredential2 {
 public:
-    DeskCredential(const DecryptedCred& cred, const std::wstring& userSid)
-        : m_ref(1), m_cred(cred), m_userSid(userSid) {
+    DeskCredential(const DecryptedCred& cred, const std::wstring& userSid, CREDENTIAL_PROVIDER_USAGE_SCENARIO usage)
+        : m_ref(1), m_cred(cred), m_userSid(userSid), m_usage(usage) {
         DllAddRef();
     }
     ~DeskCredential() {
@@ -503,11 +511,11 @@ public:
 
         BYTE* rgb = nullptr;
         DWORD cb = 0;
-        HRESULT hr = PackKerbUnlockLogon(m_cred, &rgb, &cb);
+        HRESULT hr = PackKerbLogon(m_cred, m_usage, &rgb, &cb);
         std::string userLog = WideToUtf8(m_cred.domain) + "\\" + WideToUtf8(m_cred.username);
         m_cred.Clear(); // Wipe password immediately after packing
         if (FAILED(hr)) {
-            LogCp("DeskCredential::GetSerialization: PackKerbUnlockLogon failed hr=0x%08lX", hr);
+            LogCp("DeskCredential::GetSerialization: PackKerbLogon failed hr=0x%08lX", hr);
             return hr;
         }
 
@@ -516,7 +524,8 @@ public:
         pcpcs->cbSerialization = cb;
         pcpcs->rgbSerialization = rgb;
         *pcpgsr = CPGSR_RETURN_CREDENTIAL_FINISHED;
-        LogCp("DeskCredential::GetSerialization: OK user=%s pkg=%lu bytes=%lu", userLog.c_str(), authPkg, cb);
+        LogCp("DeskCredential::GetSerialization: OK user=%s usage=%d pkg=%lu bytes=%lu",
+            userLog.c_str(), static_cast<int>(m_usage), authPkg, cb);
         return S_OK;
     }
 
@@ -547,6 +556,7 @@ private:
     std::atomic<long> m_ref;
     DecryptedCred m_cred;
     std::wstring m_userSid;
+    CREDENTIAL_PROVIDER_USAGE_SCENARIO m_usage;
 };
 
 // ---------------------------------------------------------------------------
@@ -612,9 +622,9 @@ public:
 
     // ICredentialProvider
     IFACEMETHODIMP SetUsageScenario(CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus, DWORD dwFlags) override {
-        if (cpus == CPUS_UNLOCK_WORKSTATION) {
+        LogCp("SetUsageScenario: cpus=%d flags=0x%lX", static_cast<int>(cpus), dwFlags);
+        if (cpus == CPUS_UNLOCK_WORKSTATION || cpus == CPUS_LOGON) {
             m_usage = cpus;
-            LogCp("SetUsageScenario: CPUS_UNLOCK_WORKSTATION flags=0x%lX", dwFlags);
             return S_OK;
         }
         return E_NOTIMPL;
@@ -840,7 +850,7 @@ private:
                         std::lock_guard<std::mutex> lk(m_mtx);
                         targetSid = ResolveTargetSidLocked(cred);
                         ReleasePendingCredLocked();
-                        m_pendingCred = new DeskCredential(cred, targetSid);
+                        m_pendingCred = new DeskCredential(cred, targetSid, m_usage);
                         events = m_pEvents;
                         if (events) events->AddRef();
                         ctx = m_upAdviseContext;
