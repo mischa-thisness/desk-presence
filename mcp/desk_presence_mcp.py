@@ -340,7 +340,9 @@ def _append_event(msg: str) -> None:
     try:
         lp = events_log_path()
         lp.parent.mkdir(parents=True, exist_ok=True)
-        ts = time.strftime("%Y-%m-%d %H:%M:%S.000", time.localtime())
+        # Same locale-independent ISO-8601 UTC format the native daemons write.
+        now = time.time()
+        ts = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now)) + f".{int((now % 1) * 1000):03d}Z"
         with lp.open("a", encoding="utf-8") as fh:
             fh.write(f"[{ts}] {msg}\n")
     except Exception:

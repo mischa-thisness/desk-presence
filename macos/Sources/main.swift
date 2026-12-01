@@ -1109,8 +1109,10 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
     }
 
     /// Returns nil when leaving Sleep Mode may auto-unlock, otherwise the reason it must stay wake-only.
-    static func sleepExitUnlockSkipReason(source: String, autoUnlockOnWake: Bool, phoneInUnlockRange: Bool, phoneUnlocked: Bool) -> String? {
+    static func sleepExitUnlockSkipReason(source: String, autoUnlockOnWake: Bool, automationActive: Bool, walkBackWakeEnabled: Bool, phoneInUnlockRange: Bool, phoneUnlocked: Bool) -> String? {
         if !autoUnlockOnWake { return "auto_unlock_on_wake_disabled" }
+        if !automationActive { return "automation_paused" }
+        if !walkBackWakeEnabled { return "walk_back_wake_disabled" }
         if source != "pixel_ble" { return "source_not_phone" }
         if !phoneInUnlockRange { return "phone_not_in_proximity" }
         if !phoneUnlocked { return "phone_locked" }
@@ -1118,12 +1120,36 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
     }
 
     /// Single policy for every unlock: returns nil when allowed, otherwise the denial reason.
-    static func unlockDenialReason(trigger: UnlockTrigger, phoneInUnlockRange: Bool, agentAllowUnlock: Bool, agentUnlockRequiresProximity: Bool) -> String? {
+    static func unlockDenialReason(trigger: UnlockTrigger, phoneInUnlockRange: Bool, automationActive: Bool, agentAllowUnlock: Bool, agentUnlockRequiresProximity: Bool) -> String? {
         if trigger == .agent {
             if !agentAllowUnlock { return "unlock_disabled_by_guardrail" }
             return (agentUnlockRequiresProximity && !phoneInUnlockRange) ? "phone_not_in_proximity" : nil
         }
+        // Automatic unlocks never run while the user has paused proximity automation.
+        if !automationActive { return "automation_paused" }
         return phoneInUnlockRange ? nil : "phone_not_in_proximity"
+    }
+
+    /// True unless proximity automation is disabled or paused (enabled=false or paused_until_ms in the future).
+    static func isAutomationActive(enabled: Bool, pausedUntilMs: Int64, nowMs: Int64) -> Bool {
+        return enabled && pausedUntilMs <= nowMs
+    }
+
+    private func automationActiveNow() -> Bool {
+        return Self.isAutomationActive(
+            enabled: config.enabled,
+            pausedUntilMs: config.pausedUntilMs,
+            nowMs: Int64(Date().timeIntervalSince1970 * 1000.0)
+        )
+    }
+
+    /// Locale-independent ISO-8601 UTC timestamp used for events.log lines.
+    static func formatEventTimestamp(_ date: Date) -> String {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.timeZone = TimeZone(secondsFromGMT: 0)
+        df.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'"
+        return df.string(from: date)
     }
 
     /// Security gates that can only be changed by editing config.json on disk. They are never writable
@@ -1334,6 +1360,8 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         let unlockSkip = Self.sleepExitUnlockSkipReason(
             source: source,
             autoUnlockOnWake: config.sleepModeAutoUnlockOnWake,
+            automationActive: automationActiveNow(),
+            walkBackWakeEnabled: config.walkBackWakeEnabled,
             phoneInUnlockRange: phoneInUnlockRangeNow(),
             phoneUnlocked: (pixelFlags & DPProtocol.flagDeviceUnlocked) != 0
         )
@@ -1678,6 +1706,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         if let denied = Self.unlockDenialReason(
             trigger: trigger,
             phoneInUnlockRange: phoneInUnlockRangeNow(),
+            automationActive: automationActiveNow(),
             agentAllowUnlock: config.agentAllowUnlock,
             agentUnlockRequiresProximity: config.agentUnlockRequiresProximity
         ) {
@@ -1744,9 +1773,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             try? fm.removeItem(atPath: backup)
             try? fm.moveItem(atPath: logPath, toPath: backup)
         }
-        let df = DateFormatter()
-        df.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
-        let line = "[\(df.string(from: Date()))] \(message)\n"
+        let line = "[\(Self.formatEventTimestamp(Date()))] \(message)\n"
         guard let data = line.data(using: .utf8) else { return }
         if fm.fileExists(atPath: logPath), let fh = FileHandle(forWritingAtPath: logPath) {
             _ = try? fh.seekToEnd()
@@ -2106,6 +2133,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
                 if let denied = DeskPresenceDaemon.unlockDenialReason(
                     trigger: .agent,
                     phoneInUnlockRange: phoneInUnlockRangeNow(),
+                    automationActive: automationActiveNow(),
                     agentAllowUnlock: config.agentAllowUnlock,
                     agentUnlockRequiresProximity: config.agentUnlockRequiresProximity
                 ) {
@@ -2629,16 +2657,16 @@ func runSelfTest() -> Int32 {
 
     // 2c) Unlock policy: Sleep Mode exit only auto-unlocks for the phone's own beacon at the desk; API/CLI sources are wake-only
     typealias D = DeskPresenceDaemon
-    let skipAgent: String? = D.sleepExitUnlockSkipReason(source: "agent_mcp", autoUnlockOnWake: true, phoneInUnlockRange: true, phoneUnlocked: true)
+    let skipAgent: String? = D.sleepExitUnlockSkipReason(source: "agent_mcp", autoUnlockOnWake: true, automationActive: true, walkBackWakeEnabled: true, phoneInUnlockRange: true, phoneUnlocked: true)
     expect(skipAgent == "source_not_phone", "Sleep Mode exit via agent API never auto-unlocks")
-    let skipCli: String? = D.sleepExitUnlockSkipReason(source: "local_cli", autoUnlockOnWake: true, phoneInUnlockRange: true, phoneUnlocked: true)
+    let skipCli: String? = D.sleepExitUnlockSkipReason(source: "local_cli", autoUnlockOnWake: true, automationActive: true, walkBackWakeEnabled: true, phoneInUnlockRange: true, phoneUnlocked: true)
     expect(skipCli == "source_not_phone", "Sleep Mode exit via queued local command never auto-unlocks")
-    let skipFar: String? = D.sleepExitUnlockSkipReason(source: "pixel_ble", autoUnlockOnWake: true, phoneInUnlockRange: false, phoneUnlocked: true)
+    let skipFar: String? = D.sleepExitUnlockSkipReason(source: "pixel_ble", autoUnlockOnWake: true, automationActive: true, walkBackWakeEnabled: true, phoneInUnlockRange: false, phoneUnlocked: true)
     expect(skipFar == "phone_not_in_proximity", "Sleep Mode exit from a distant phone is wake-only")
-    let skipLocked: String? = D.sleepExitUnlockSkipReason(source: "pixel_ble", autoUnlockOnWake: true, phoneInUnlockRange: true, phoneUnlocked: false)
+    let skipLocked: String? = D.sleepExitUnlockSkipReason(source: "pixel_ble", autoUnlockOnWake: true, automationActive: true, walkBackWakeEnabled: true, phoneInUnlockRange: true, phoneUnlocked: false)
     expect(skipLocked == "phone_locked", "Sleep Mode exit from a locked phone is wake-only")
-    let skipOptOut: String? = D.sleepExitUnlockSkipReason(source: "pixel_ble", autoUnlockOnWake: false, phoneInUnlockRange: true, phoneUnlocked: true)
-    let skipNone: String? = D.sleepExitUnlockSkipReason(source: "pixel_ble", autoUnlockOnWake: true, phoneInUnlockRange: true, phoneUnlocked: true)
+    let skipOptOut: String? = D.sleepExitUnlockSkipReason(source: "pixel_ble", autoUnlockOnWake: false, automationActive: true, walkBackWakeEnabled: true, phoneInUnlockRange: true, phoneUnlocked: true)
+    let skipNone: String? = D.sleepExitUnlockSkipReason(source: "pixel_ble", autoUnlockOnWake: true, automationActive: true, walkBackWakeEnabled: true, phoneInUnlockRange: true, phoneUnlocked: true)
     expect(skipOptOut != nil && skipNone == nil,
            "Sleep Mode exit auto-unlocks only for an unlocked phone at the desk with sleep_mode_auto_unlock_on_wake")
 
@@ -2650,17 +2678,31 @@ func runSelfTest() -> Int32 {
     expect(rangeStrong && rangeDocked && !rangeWeak && !rangeStale && !rangeNever,
            "Unlock proximity needs a fresh verified beacon at unlock strength (or docked at desk strength)")
 
-    let denyWalkFar: String? = D.unlockDenialReason(trigger: .walkBack, phoneInUnlockRange: false, agentAllowUnlock: true, agentUnlockRequiresProximity: false)
-    let denySleepFar: String? = D.unlockDenialReason(trigger: .sleepExit, phoneInUnlockRange: false, agentAllowUnlock: true, agentUnlockRequiresProximity: false)
-    let denyWalkNear: String? = D.unlockDenialReason(trigger: .walkBack, phoneInUnlockRange: true, agentAllowUnlock: false, agentUnlockRequiresProximity: true)
+    let denyWalkFar: String? = D.unlockDenialReason(trigger: .walkBack, phoneInUnlockRange: false, automationActive: true, agentAllowUnlock: true, agentUnlockRequiresProximity: false)
+    let denySleepFar: String? = D.unlockDenialReason(trigger: .sleepExit, phoneInUnlockRange: false, automationActive: true, agentAllowUnlock: true, agentUnlockRequiresProximity: false)
+    let denyWalkNear: String? = D.unlockDenialReason(trigger: .walkBack, phoneInUnlockRange: true, automationActive: true, agentAllowUnlock: false, agentUnlockRequiresProximity: true)
     expect(denyWalkFar == "phone_not_in_proximity" && denySleepFar == "phone_not_in_proximity" && denyWalkNear == nil,
            "Walk-back and sleep-exit unlocks always require proximity")
-    let denyAgentOff: String? = D.unlockDenialReason(trigger: .agent, phoneInUnlockRange: true, agentAllowUnlock: false, agentUnlockRequiresProximity: true)
-    let denyAgentFar: String? = D.unlockDenialReason(trigger: .agent, phoneInUnlockRange: false, agentAllowUnlock: true, agentUnlockRequiresProximity: true)
-    let denyAgentNear: String? = D.unlockDenialReason(trigger: .agent, phoneInUnlockRange: true, agentAllowUnlock: true, agentUnlockRequiresProximity: true)
-    let denyAgentOptOut: String? = D.unlockDenialReason(trigger: .agent, phoneInUnlockRange: false, agentAllowUnlock: true, agentUnlockRequiresProximity: false)
+    let denyAgentOff: String? = D.unlockDenialReason(trigger: .agent, phoneInUnlockRange: true, automationActive: true, agentAllowUnlock: false, agentUnlockRequiresProximity: true)
+    let denyAgentFar: String? = D.unlockDenialReason(trigger: .agent, phoneInUnlockRange: false, automationActive: true, agentAllowUnlock: true, agentUnlockRequiresProximity: true)
+    let denyAgentNear: String? = D.unlockDenialReason(trigger: .agent, phoneInUnlockRange: true, automationActive: true, agentAllowUnlock: true, agentUnlockRequiresProximity: true)
+    let denyAgentOptOut: String? = D.unlockDenialReason(trigger: .agent, phoneInUnlockRange: false, automationActive: true, agentAllowUnlock: true, agentUnlockRequiresProximity: false)
     expect(denyAgentOff == "unlock_disabled_by_guardrail" && denyAgentFar == "phone_not_in_proximity" && denyAgentNear == nil && denyAgentOptOut == nil,
            "Agent unlock needs the on-disk opt-in and, by default, proximity")
+    let skipPaused: String? = D.sleepExitUnlockSkipReason(source: "pixel_ble", autoUnlockOnWake: true, automationActive: false, walkBackWakeEnabled: true, phoneInUnlockRange: true, phoneUnlocked: true)
+    let skipNoWake: String? = D.sleepExitUnlockSkipReason(source: "pixel_ble", autoUnlockOnWake: true, automationActive: true, walkBackWakeEnabled: false, phoneInUnlockRange: true, phoneUnlocked: true)
+    let denySleepPaused: String? = D.unlockDenialReason(trigger: .sleepExit, phoneInUnlockRange: true, automationActive: false, agentAllowUnlock: true, agentUnlockRequiresProximity: false)
+    let denyWalkPaused: String? = D.unlockDenialReason(trigger: .walkBack, phoneInUnlockRange: true, automationActive: false, agentAllowUnlock: true, agentUnlockRequiresProximity: false)
+    expect(skipPaused == "automation_paused" && skipNoWake == "walk_back_wake_disabled" && denySleepPaused == "automation_paused" && denyWalkPaused == "automation_paused",
+           "Paused automation or walk_back_wake_enabled=false keeps Sleep Mode exit wake-only")
+    let activeOn: Bool = D.isAutomationActive(enabled: true, pausedUntilMs: 0, nowMs: 1000)
+    let activeDisabled: Bool = D.isAutomationActive(enabled: false, pausedUntilMs: 0, nowMs: 1000)
+    let activeTimedPause: Bool = D.isAutomationActive(enabled: true, pausedUntilMs: 2000, nowMs: 1000)
+    let activeExpiredPause: Bool = D.isAutomationActive(enabled: true, pausedUntilMs: 500, nowMs: 1000)
+    expect(activeOn && !activeDisabled && !activeTimedPause && activeExpiredPause,
+           "Automation counts as paused when disabled or before paused_until_ms")
+    let stamp: String = D.formatEventTimestamp(Date(timeIntervalSince1970: 1767323045.5))
+    expect(stamp == "2026-01-02T03:04:05.500Z", "Event timestamps are locale-independent ISO-8601 UTC (\(stamp))")
     let fileOnlyAll: Bool = D.fileOnlyConfigKeys.allSatisfy { D.isFileOnlyConfigKey($0) }
     let fileOnlyStyles: Bool = D.isFileOnlyConfigKey("AgentAllowUnlock") && D.isFileOnlyConfigKey("agentMcpEnabled")
     let mutableOverlap: Bool = D.mutableConfigKeys.contains(where: { D.isFileOnlyConfigKey($0) })

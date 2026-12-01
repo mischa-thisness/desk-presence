@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.IO.Pipes;
 using System.Net.Http;
 using System.Runtime.InteropServices;
@@ -928,6 +929,11 @@ public static class Program
 
     public static async Task<int> Main(string[] args)
     {
+        // events.log, last_event and status strings must not depend on the user's regional settings
+        // (decimal commas, non-Gregorian calendars), so the whole process formats with the invariant culture.
+        CultureInfo.DefaultThreadCurrentCulture = CultureInfo.InvariantCulture;
+        CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
+
         Directory.CreateDirectory(UserConfigDir);
         LoadSecret();
         LoadOrInitConfig(force: true);
@@ -1189,16 +1195,16 @@ public static class Program
             "Exit local sleep mode when Pixel toggles sleep_flag true->false");
 
         // Unlock policy: Sleep Mode exit only auto-unlocks for the phone's own beacon at the desk; API/CLI sources are wake-only
-        Expect(SleepExitUnlockSkipReason("agent_mcp", autoUnlockOnWake: true, phoneInUnlockRange: true, phoneUnlocked: true) == "source_not_phone",
+        Expect(SleepExitUnlockSkipReason("agent_mcp", autoUnlockOnWake: true, automationActive: true, walkBackWakeEnabled: true, phoneInUnlockRange: true, phoneUnlocked: true) == "source_not_phone",
             "Sleep Mode exit via agent API never auto-unlocks");
-        Expect(SleepExitUnlockSkipReason("local_cli", autoUnlockOnWake: true, phoneInUnlockRange: true, phoneUnlocked: true) == "source_not_phone",
+        Expect(SleepExitUnlockSkipReason("local_cli", autoUnlockOnWake: true, automationActive: true, walkBackWakeEnabled: true, phoneInUnlockRange: true, phoneUnlocked: true) == "source_not_phone",
             "Sleep Mode exit via queued local command never auto-unlocks");
-        Expect(SleepExitUnlockSkipReason("pixel_ble", autoUnlockOnWake: true, phoneInUnlockRange: false, phoneUnlocked: true) == "phone_not_in_proximity",
+        Expect(SleepExitUnlockSkipReason("pixel_ble", autoUnlockOnWake: true, automationActive: true, walkBackWakeEnabled: true, phoneInUnlockRange: false, phoneUnlocked: true) == "phone_not_in_proximity",
             "Sleep Mode exit from a distant phone is wake-only");
-        Expect(SleepExitUnlockSkipReason("pixel_ble", autoUnlockOnWake: true, phoneInUnlockRange: true, phoneUnlocked: false) == "phone_locked",
+        Expect(SleepExitUnlockSkipReason("pixel_ble", autoUnlockOnWake: true, automationActive: true, walkBackWakeEnabled: true, phoneInUnlockRange: true, phoneUnlocked: false) == "phone_locked",
             "Sleep Mode exit from a locked phone is wake-only");
-        Expect(SleepExitUnlockSkipReason("pixel_ble", autoUnlockOnWake: false, phoneInUnlockRange: true, phoneUnlocked: true) != null
-               && SleepExitUnlockSkipReason("pixel_ble", autoUnlockOnWake: true, phoneInUnlockRange: true, phoneUnlocked: true) == null,
+        Expect(SleepExitUnlockSkipReason("pixel_ble", autoUnlockOnWake: false, automationActive: true, walkBackWakeEnabled: true, phoneInUnlockRange: true, phoneUnlocked: true) != null
+               && SleepExitUnlockSkipReason("pixel_ble", autoUnlockOnWake: true, automationActive: true, walkBackWakeEnabled: true, phoneInUnlockRange: true, phoneUnlocked: true) == null,
             "Sleep Mode exit auto-unlocks only for an unlocked phone at the desk with sleep_mode_auto_unlock_on_wake");
         Expect(IsPhoneInUnlockRange(ageSec: 1.0, hasRssi: true, emaRssi: -65.0, docked: false, unlockRssiDbm: -70.0, deskPresentRssiDbm: -78.0)
                && IsPhoneInUnlockRange(ageSec: 1.0, hasRssi: true, emaRssi: -75.0, docked: true, unlockRssiDbm: -70.0, deskPresentRssiDbm: -78.0)
@@ -1206,15 +1212,36 @@ public static class Program
                && !IsPhoneInUnlockRange(ageSec: 3.0, hasRssi: true, emaRssi: -50.0, docked: true, unlockRssiDbm: -70.0, deskPresentRssiDbm: -78.0)
                && !IsPhoneInUnlockRange(ageSec: 9999.0, hasRssi: false, emaRssi: 0.0, docked: false, unlockRssiDbm: -70.0, deskPresentRssiDbm: -78.0),
             "Unlock proximity needs a fresh verified beacon at unlock strength (or docked at desk strength)");
-        Expect(UnlockDenialReason(UnlockTrigger.WalkBack, phoneInUnlockRange: false, agentAllowUnlock: true, agentUnlockRequiresProximity: false) == "phone_not_in_proximity"
-               && UnlockDenialReason(UnlockTrigger.SleepExit, phoneInUnlockRange: false, agentAllowUnlock: true, agentUnlockRequiresProximity: false) == "phone_not_in_proximity"
-               && UnlockDenialReason(UnlockTrigger.WalkBack, phoneInUnlockRange: true, agentAllowUnlock: false, agentUnlockRequiresProximity: true) == null,
+        Expect(UnlockDenialReason(UnlockTrigger.WalkBack, phoneInUnlockRange: false, automationActive: true, agentAllowUnlock: true, agentUnlockRequiresProximity: false) == "phone_not_in_proximity"
+               && UnlockDenialReason(UnlockTrigger.SleepExit, phoneInUnlockRange: false, automationActive: true, agentAllowUnlock: true, agentUnlockRequiresProximity: false) == "phone_not_in_proximity"
+               && UnlockDenialReason(UnlockTrigger.WalkBack, phoneInUnlockRange: true, automationActive: true, agentAllowUnlock: false, agentUnlockRequiresProximity: true) == null,
             "Walk-back and sleep-exit unlocks always require proximity");
-        Expect(UnlockDenialReason(UnlockTrigger.Agent, phoneInUnlockRange: true, agentAllowUnlock: false, agentUnlockRequiresProximity: true) == "unlock_disabled_by_guardrail"
-               && UnlockDenialReason(UnlockTrigger.Agent, phoneInUnlockRange: false, agentAllowUnlock: true, agentUnlockRequiresProximity: true) == "phone_not_in_proximity"
-               && UnlockDenialReason(UnlockTrigger.Agent, phoneInUnlockRange: true, agentAllowUnlock: true, agentUnlockRequiresProximity: true) == null
-               && UnlockDenialReason(UnlockTrigger.Agent, phoneInUnlockRange: false, agentAllowUnlock: true, agentUnlockRequiresProximity: false) == null,
+        Expect(UnlockDenialReason(UnlockTrigger.Agent, phoneInUnlockRange: true, automationActive: true, agentAllowUnlock: false, agentUnlockRequiresProximity: true) == "unlock_disabled_by_guardrail"
+               && UnlockDenialReason(UnlockTrigger.Agent, phoneInUnlockRange: false, automationActive: true, agentAllowUnlock: true, agentUnlockRequiresProximity: true) == "phone_not_in_proximity"
+               && UnlockDenialReason(UnlockTrigger.Agent, phoneInUnlockRange: true, automationActive: true, agentAllowUnlock: true, agentUnlockRequiresProximity: true) == null
+               && UnlockDenialReason(UnlockTrigger.Agent, phoneInUnlockRange: false, automationActive: true, agentAllowUnlock: true, agentUnlockRequiresProximity: false) == null,
             "Agent unlock needs the on-disk opt-in and, by default, proximity");
+        Expect(SleepExitUnlockSkipReason("pixel_ble", autoUnlockOnWake: true, automationActive: false, walkBackWakeEnabled: true, phoneInUnlockRange: true, phoneUnlocked: true) == "automation_paused"
+               && SleepExitUnlockSkipReason("pixel_ble", autoUnlockOnWake: true, automationActive: true, walkBackWakeEnabled: false, phoneInUnlockRange: true, phoneUnlocked: true) == "walk_back_wake_disabled"
+               && UnlockDenialReason(UnlockTrigger.SleepExit, phoneInUnlockRange: true, automationActive: false, agentAllowUnlock: true, agentUnlockRequiresProximity: false) == "automation_paused"
+               && UnlockDenialReason(UnlockTrigger.WalkBack, phoneInUnlockRange: true, automationActive: false, agentAllowUnlock: true, agentUnlockRequiresProximity: false) == "automation_paused",
+            "Paused automation or walk_back_wake_enabled=false keeps Sleep Mode exit wake-only");
+        Expect(IsAutomationActive(enabled: true, pausedUntilMs: 0, nowMs: 1000) && !IsAutomationActive(enabled: false, pausedUntilMs: 0, nowMs: 1000)
+               && !IsAutomationActive(enabled: true, pausedUntilMs: 2000, nowMs: 1000) && IsAutomationActive(enabled: true, pausedUntilMs: 500, nowMs: 1000),
+            "Automation counts as paused when disabled or before paused_until_ms");
+        {
+            var prevCulture = CultureInfo.CurrentCulture;
+            bool invariantDefault = CultureInfo.CurrentCulture.Equals(CultureInfo.InvariantCulture) && $"{-68.2:F1}" == "-68.2";
+            string stamp;
+            try
+            {
+                CultureInfo.CurrentCulture = new CultureInfo("th-TH");
+                stamp = FormatEventTimestamp(new DateTime(2026, 1, 2, 3, 4, 5, 678, DateTimeKind.Utc));
+            }
+            finally { CultureInfo.CurrentCulture = prevCulture; }
+            Expect(invariantDefault && stamp == "2026-01-02T03:04:05.678Z",
+                $"Event strings and timestamps are culture-invariant ISO-8601 UTC ({stamp})");
+        }
         Expect(FileOnlyConfigKeys.All(k => IsFileOnlyConfigKey(k)) && IsFileOnlyConfigKey("AgentAllowUnlock") && IsFileOnlyConfigKey("agentMcpEnabled")
                && !MutableConfigKeys.Any(IsFileOnlyConfigKey),
             "Guardrail keys are file-only in every key style and absent from the mutable allow-list");
@@ -1834,6 +1861,8 @@ public static class Program
         string? unlockSkip = SleepExitUnlockSkipReason(
             source,
             _config.SleepModeAutoUnlockOnWake,
+            AutomationActiveLocked(),
+            _config.WalkBackWakeEnabled,
             PhoneInUnlockRangeLocked(DateTime.UtcNow),
             (_pixelFlags & DPProtocol.FlagDeviceUnlocked) != 0);
         if (unlockSkip != null && _screenLocked)
@@ -1882,9 +1911,11 @@ public static class Program
     }
 
     /// <summary>Returns null when leaving Sleep Mode may auto-unlock, otherwise the reason it must stay wake-only.</summary>
-    internal static string? SleepExitUnlockSkipReason(string source, bool autoUnlockOnWake, bool phoneInUnlockRange, bool phoneUnlocked)
+    internal static string? SleepExitUnlockSkipReason(string source, bool autoUnlockOnWake, bool automationActive, bool walkBackWakeEnabled, bool phoneInUnlockRange, bool phoneUnlocked)
     {
         if (!autoUnlockOnWake) return "auto_unlock_on_wake_disabled";
+        if (!automationActive) return "automation_paused";
+        if (!walkBackWakeEnabled) return "walk_back_wake_disabled";
         if (!string.Equals(source, "pixel_ble", StringComparison.Ordinal)) return "source_not_phone";
         if (!phoneInUnlockRange) return "phone_not_in_proximity";
         if (!phoneUnlocked) return "phone_locked";
@@ -1892,15 +1923,24 @@ public static class Program
     }
 
     /// <summary>Single policy for every UNLOCK: returns null when allowed, otherwise the denial reason.</summary>
-    internal static string? UnlockDenialReason(UnlockTrigger trigger, bool phoneInUnlockRange, bool agentAllowUnlock, bool agentUnlockRequiresProximity)
+    internal static string? UnlockDenialReason(UnlockTrigger trigger, bool phoneInUnlockRange, bool automationActive, bool agentAllowUnlock, bool agentUnlockRequiresProximity)
     {
         if (trigger == UnlockTrigger.Agent)
         {
             if (!agentAllowUnlock) return "unlock_disabled_by_guardrail";
             return agentUnlockRequiresProximity && !phoneInUnlockRange ? "phone_not_in_proximity" : null;
         }
+        // Automatic unlocks never run while the user has paused proximity automation.
+        if (!automationActive) return "automation_paused";
         return phoneInUnlockRange ? null : "phone_not_in_proximity";
     }
+
+    /// <summary>True unless proximity automation is disabled or paused (enabled=false or paused_until_ms in the future).</summary>
+    internal static bool IsAutomationActive(bool enabled, long pausedUntilMs, long nowMs)
+        => enabled && pausedUntilMs <= nowMs;
+
+    private static bool AutomationActiveLocked()
+        => IsAutomationActive(_config.Enabled, _config.PausedUntilMs, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
 
     private static void ResetUnlockStateLocked()
     {
@@ -2427,7 +2467,7 @@ public static class Program
     private static bool StartUnlockAttemptLocked(string reason, UnlockTrigger trigger)
     {
         if (_unlockInFlight) return false;
-        string? denied = UnlockDenialReason(trigger, PhoneInUnlockRangeLocked(DateTime.UtcNow), _config.AgentAllowUnlock, _config.AgentUnlockRequiresProximity);
+        string? denied = UnlockDenialReason(trigger, PhoneInUnlockRangeLocked(DateTime.UtcNow), AutomationActiveLocked(), _config.AgentAllowUnlock, _config.AgentUnlockRequiresProximity);
         if (denied != null)
         {
             _lastEvent = $"unlock_denied:{reason}:{denied}";
@@ -2537,10 +2577,14 @@ public static class Program
                 if (File.Exists(backup)) File.Delete(backup);
                 File.Move(EventsLogPath, backup);
             }
-            File.AppendAllText(EventsLogPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] {message}{Environment.NewLine}");
+            File.AppendAllText(EventsLogPath, $"[{FormatEventTimestamp(DateTime.UtcNow)}] {message}{Environment.NewLine}");
         }
         catch { }
     }
+
+    /// <summary>Culture-independent ISO-8601 UTC timestamp used for events.log lines.</summary>
+    internal static string FormatEventTimestamp(DateTime utc)
+        => utc.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
 
     internal static string ResolveNodeName()
         => !string.IsNullOrWhiteSpace(_config.NodeName) ? _config.NodeName.Trim() : Environment.MachineName;
@@ -2921,6 +2965,7 @@ public static class Program
                     string? unlockDenied = UnlockDenialReason(
                         UnlockTrigger.Agent,
                         PhoneInUnlockRangeLocked(DateTime.UtcNow),
+                        AutomationActiveLocked(),
                         _config.AgentAllowUnlock,
                         _config.AgentUnlockRequiresProximity);
                     if (unlockDenied != null)
