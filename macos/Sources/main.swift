@@ -567,65 +567,100 @@ enum MacPowerControl {
             usleep(200_000)
         }
 
-        var focused = false
-        if let f = field {
-            _ = AXUIElementSetAttributeValue(f, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-            usleep(120_000)
-            focused = isSecureFieldFocused()
-            if !focused, let frame = axFrame(of: f) {
-                let pt = CGPoint(x: frame.midX, y: frame.midY)
-                if let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
-                   let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
-                    down.post(tap: .cghidEventTap)
-                    usleep(40_000)
-                    up.post(tap: .cghidEventTap)
-                    usleep(150_000)
-                }
-                focused = isSecureFieldFocused()
+        // Never type blind: without a password field there is nothing safe to send keystrokes to.
+        guard let f = field else {
+            let stillLocked = isScreenLocked()
+            return UnlockResult(unlocked: !stillLocked,
+                                detail: stillLocked ? "still_locked_no_ax_field_secinput_\(secureInput)" : "unlocked_while_waiting",
+                                fieldFound: false, fieldFocused: false, secureInput: secureInput, keyMapCount: 0)
+        }
+        // The field must belong to Apple's loginwindow (code-signature check), not to some other app's secure field.
+        var ownerPid: pid_t = 0
+        guard AXUIElementGetPid(f, &ownerPid) == .success, isTrustedLoginWindowProcess(pid: ownerPid) else {
+            return UnlockResult(unlocked: false, detail: "aborted_field_owner_not_loginwindow", fieldFound: true, fieldFocused: false, secureInput: secureInput, keyMapCount: 0)
+        }
+
+        _ = AXUIElementSetAttributeValue(f, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        usleep(120_000)
+        var focused = isPasswordFieldFocused(f, ownerPid: ownerPid)
+        if !focused, let frame = axFrame(of: f), isScreenLocked() {
+            let pt = CGPoint(x: frame.midX, y: frame.midY)
+            if let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
+               let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
+                down.post(tap: .cghidEventTap)
+                usleep(40_000)
+                up.post(tap: .cghidEventTap)
+                usleep(150_000)
             }
+            focused = isPasswordFieldFocused(f, ownerPid: ownerPid)
         }
 
         // 2) Build hardware-mapped CGKeyCode map SAFELY on main thread (+ US-QWERTY fallback)
         let keyMap = buildKeyboardMapSafe()
         let src = CGEventSource(stateID: .privateState)
 
-        // Clear any stale text in password box (Cmd+A, Delete)
-        let aKey = keyMap[UniChar(UnicodeScalar("a").value)]?.0 ?? CGKeyCode(kVK_ANSI_A)
-        postModifiers(source: src, flags: .maskCommand, isDown: true)
-        postMappedKey(source: src, keyCode: aKey, flags: .maskCommand, chars: nil)
-        postModifiers(source: src, flags: .maskCommand, isDown: false)
-        postMappedKey(source: src, keyCode: CGKeyCode(kVK_Delete), flags: [], chars: nil)
-        usleep(50_000)
-
-        for ch in pw.utf16 {
-            let uc = UniChar(ch)
-            if let (kc, flags) = keyMap[uc] {
-                postModifiers(source: src, flags: flags, isDown: true)
-                postMappedKey(source: src, keyCode: kc, flags: flags, chars: [uc])
-                postModifiers(source: src, flags: flags, isDown: false)
-            } else {
-                postMappedKey(source: src, keyCode: 0, flags: [], chars: [uc])
-            }
-        }
-        usleep(60_000)
-        postMappedKey(source: src, keyCode: CGKeyCode(kVK_Return), flags: [], chars: nil)
-
-        // Poll briefly for unlock completion
-        for _ in 0..<7 {
-            usleep(200_000)
-            if !isScreenLocked() {
-                return UnlockResult(unlocked: true, detail: "unlocked_cgevent_ok", fieldFound: field != nil, fieldFocused: focused, secureInput: secureInput, keyMapCount: keyMap.count)
-            }
+        // Re-evaluated immediately before every injected key: the screen must still be locked and
+        // loginwindow's password field must still hold focus. A Touch ID / Apple Watch / manual unlock
+        // while we are busy therefore stops the typing instead of sending the password to the frontmost app.
+        func entryBlockReason() -> String? {
+            return passwordEntryBlockReason(
+                screenLocked: isScreenLocked(),
+                fieldFound: true,
+                fieldOwnerTrusted: true,
+                fieldFocused: isPasswordFieldFocused(f, ownerPid: ownerPid))
         }
 
-        // 3) Fallback: if still locked and AXSecureTextField is available, try AX set-value + confirm + Return
-        if isScreenLocked(), let f = (field ?? findLoginWindowPasswordField()) {
+        var typingBlock = entryBlockReason()
+        if typingBlock == nil {
+            // Clear stale text through AX on the verified field only (no global Cmd+A / Delete keystrokes).
+            _ = AXUIElementSetAttributeValue(f, kAXValueAttribute as CFString, "" as CFString)
+            usleep(50_000)
+            for ch in pw.utf16 {
+                typingBlock = entryBlockReason()
+                if typingBlock != nil { break }
+                let uc = UniChar(ch)
+                if let (kc, flags) = keyMap[uc] {
+                    postModifiers(source: src, flags: flags, isDown: true)
+                    postMappedKey(source: src, keyCode: kc, flags: flags, chars: [uc])
+                    postModifiers(source: src, flags: flags, isDown: false)
+                } else {
+                    postMappedKey(source: src, keyCode: 0, flags: [], chars: [uc])
+                }
+            }
+        }
+        if typingBlock == nil {
+            usleep(60_000)
+            typingBlock = entryBlockReason()
+            if typingBlock == nil {
+                postMappedKey(source: src, keyCode: CGKeyCode(kVK_Return), flags: [], chars: nil)
+            }
+        }
+        focused = focused || typingBlock == nil
+
+        if typingBlock == nil {
+            // Poll briefly for unlock completion
+            for _ in 0..<7 {
+                usleep(200_000)
+                if !isScreenLocked() {
+                    return UnlockResult(unlocked: true, detail: "unlocked_cgevent_ok", fieldFound: true, fieldFocused: focused, secureInput: secureInput, keyMapCount: keyMap.count)
+                }
+            }
+        } else if !isScreenLocked() {
+            // Someone else (Touch ID, Apple Watch, typed password) unlocked first; nothing more to send.
+            return UnlockResult(unlocked: true, detail: "unlocked_externally_typing_aborted", fieldFound: true, fieldFocused: focused, secureInput: secureInput, keyMapCount: keyMap.count)
+        }
+
+        // 3) Fallback: if still locked, set the value through AX on the verified loginwindow field + confirm + Return.
+        //    The AX write is addressed to that element, so it cannot land in another application.
+        if isScreenLocked() {
             _ = AXUIElementSetAttributeValue(f, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-            if AXUIElementSetAttributeValue(f, kAXValueAttribute as CFString, pw as CFString) == .success {
+            if isScreenLocked(), AXUIElementSetAttributeValue(f, kAXValueAttribute as CFString, pw as CFString) == .success {
                 usleep(60_000)
                 _ = AXUIElementPerformAction(f, kAXConfirmAction as CFString)
                 usleep(60_000)
-                postMappedKey(source: src, keyCode: CGKeyCode(kVK_Return), flags: [], chars: nil)
+                if isScreenLocked() {
+                    postMappedKey(source: src, keyCode: CGKeyCode(kVK_Return), flags: [], chars: nil)
+                }
                 for _ in 0..<6 {
                     usleep(200_000)
                     if !isScreenLocked() {
@@ -636,24 +671,66 @@ enum MacPowerControl {
         }
 
         let stillLocked = isScreenLocked()
-        let detail = !stillLocked
-            ? "unlocked_ok"
-            : (field == nil
-                ? "still_locked_no_ax_field_secinput_\(secureInput)"
-                : "still_locked_secinput_\(secureInput)_focused_\(focused)")
-        return UnlockResult(unlocked: !stillLocked, detail: detail, fieldFound: field != nil, fieldFocused: focused, secureInput: secureInput, keyMapCount: keyMap.count)
+        let detail: String
+        if !stillLocked {
+            detail = "unlocked_ok"
+        } else if let reason = typingBlock {
+            detail = "still_locked_typing_aborted_\(reason)_secinput_\(secureInput)"
+        } else {
+            detail = "still_locked_secinput_\(secureInput)_focused_\(focused)"
+        }
+        return UnlockResult(unlocked: !stillLocked, detail: detail, fieldFound: true, fieldFocused: focused, secureInput: secureInput, keyMapCount: keyMap.count)
     }
 
-    private static func isSecureFieldFocused() -> Bool {
+    /// Why the stored login password must not be typed right now (nil = every precondition holds).
+    /// Pure so the self-test can cover it; the live inputs are sampled right before each injected key.
+    static func passwordEntryBlockReason(screenLocked: Bool, fieldFound: Bool, fieldOwnerTrusted: Bool, fieldFocused: Bool) -> String? {
+        if !screenLocked { return "screen_not_locked" }
+        if !fieldFound { return "no_ax_field" }
+        if !fieldOwnerTrusted { return "field_owner_not_loginwindow" }
+        if !fieldFocused { return "field_not_focused" }
+        return nil
+    }
+
+    /// True only if `pid` is Apple's own loginwindow: its running code must satisfy the code-signing
+    /// requirement `identifier "com.apple.loginwindow" and anchor apple`. A bundle identifier alone can be
+    /// claimed by any app; the Apple anchor cannot.
+    static func isTrustedLoginWindowProcess(pid: pid_t) -> Bool {
+        guard pid > 0 else { return false }
+        var codeRef: SecCode?
+        let attrs = [kSecGuestAttributePid as String: NSNumber(value: pid)] as CFDictionary
+        guard SecCodeCopyGuestWithAttributes(nil, attrs, [], &codeRef) == errSecSuccess, let code = codeRef else { return false }
+        var reqRef: SecRequirement?
+        let reqText = "identifier \"com.apple.loginwindow\" and anchor apple"
+        guard SecRequirementCreateWithString(reqText as CFString, [], &reqRef) == errSecSuccess, let req = reqRef else { return false }
+        return SecCodeCheckValidity(code, [], req) == errSecSuccess
+    }
+
+    /// The system-wide focused UI element, if it is a secure text field.
+    private static func focusedSecureField() -> AXUIElement? {
         let sys = AXUIElementCreateSystemWide()
         var focusedRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
-              let focused = focusedRef, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return false }
+              let focused = focusedRef, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
         let el = focused as! AXUIElement
         var subRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(el, kAXSubroleAttribute as CFString, &subRef) == .success,
-              let sub = subRef as? String else { return false }
-        return sub == "AXSecureTextField"
+              let sub = subRef as? String, sub == "AXSecureTextField" else { return nil }
+        return el
+    }
+
+    /// True while `field` (a secure text field of the verified loginwindow process `ownerPid`) holds keyboard
+    /// focus: either the field reports it itself, or the system-wide focused element is a secure field of that
+    /// same process. A field that went away with the lock screen answers neither.
+    private static func isPasswordFieldFocused(_ field: AXUIElement, ownerPid: pid_t) -> Bool {
+        var selfRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(field, kAXFocusedAttribute as CFString, &selfRef) == .success,
+           let isFocused = selfRef as? Bool, isFocused {
+            return true
+        }
+        guard let el = focusedSecureField() else { return false }
+        var pid: pid_t = 0
+        return AXUIElementGetPid(el, &pid) == .success && pid == ownerPid
     }
 
     private static func axFrame(of el: AXUIElement) -> CGRect? {
@@ -2740,6 +2817,19 @@ func runSelfTest() -> Int32 {
     let mutableOverlap: Bool = D.mutableConfigKeys.contains(where: { D.isFileOnlyConfigKey($0) })
     expect(fileOnlyAll && fileOnlyStyles && !mutableOverlap,
            "Guardrail keys are file-only in every key style and absent from the mutable allow-list")
+
+    // Password entry gate: typed only into a focused, loginwindow-owned field while the screen is locked
+    typealias P = MacPowerControl
+    let entryOk: String? = P.passwordEntryBlockReason(screenLocked: true, fieldFound: true, fieldOwnerTrusted: true, fieldFocused: true)
+    let entryUnlocked: String? = P.passwordEntryBlockReason(screenLocked: false, fieldFound: true, fieldOwnerTrusted: true, fieldFocused: true)
+    let entryNoField: String? = P.passwordEntryBlockReason(screenLocked: true, fieldFound: false, fieldOwnerTrusted: false, fieldFocused: false)
+    let entryForeign: String? = P.passwordEntryBlockReason(screenLocked: true, fieldFound: true, fieldOwnerTrusted: false, fieldFocused: true)
+    let entryUnfocused: String? = P.passwordEntryBlockReason(screenLocked: true, fieldFound: true, fieldOwnerTrusted: true, fieldFocused: false)
+    expect(entryOk == nil && entryUnlocked == "screen_not_locked" && entryNoField == "no_ax_field"
+           && entryForeign == "field_owner_not_loginwindow" && entryUnfocused == "field_not_focused",
+           "Unlock password is typed only while locked into a focused loginwindow-owned secure field")
+    expect(!P.isTrustedLoginWindowProcess(pid: getpid()) && !P.isTrustedLoginWindowProcess(pid: 0),
+           "loginwindow code-signature check rejects this process and invalid pids")
 
     // 3) CRITICAL: Verify buildKeyboardMapSafe() from a BACKGROUND thread does NOT SIGTRAP on macOS 15–27
     final class MapBox: @unchecked Sendable {
