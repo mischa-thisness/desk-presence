@@ -28,7 +28,7 @@ Licensed under the [MIT License](LICENSE).
   - **Universal Stdio & Standalone HTTP MCP (`mcp/desk_presence_mcp.py`):** Pure Python 3.9+ stdlib (zero pip packages) supporting fast-path proxy to `:18431/mcp`, full offline config/IPC/HMAC fallback, `--http` mode, `--print-config`, and isolated `--self-test`.
   - **10 Intent-Shaped Tools + 4 Live Resources + 3 Prompts:** Full read/write control over live proximity telemetry, transition logs, Bedtime Sleep Mode, timed pause/resume, RSSI hysteresis calibration, peer management, cryptographic BLE frame verification, sanitized config, diagnostics, and strictly gated power actions.
   - **Local REST API v1 + OpenAPI 3.1 + Live SSE Events:** `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` real-time SSE stream, plus repo-root [llms.txt](llms.txt), [AGENTS.md](AGENTS.md), and portable [skills/desk-presence/SKILL.md](skills/desk-presence/SKILL.md).
-  - **Built-In Security Guardrails:** Loopback-only (`127.0.0.1`) default, browser `Origin:` CSRF rejection (`403`), `Cache-Control: no-store`, optional constant-time Bearer token auth, `agent_mcp_enabled` kill switch, double-gated unlock (`agent_allow_unlock: false` by default + `confirm: true`), and zero secret leakage.
+  - **Built-In Security Guardrails:** Loopback-only (`127.0.0.1`) default, browser `Origin:` CSRF rejection (`403`), `Cache-Control: no-store`, optional constant-time Bearer token auth, `agent_mcp_enabled` kill switch, gated unlock (`agent_allow_unlock: false` by default, file-only opt-in + `confirm: true` + phone proximity), file-only security guardrails, and zero secret leakage.
 
 - **Cryptographically Signed BLE Beacons (Zero Pairing · Zero Cloud):**
   - 15-byte canonical payload (`version || node_id || flags || 30s_time_bucket || HMAC-SHA256[:8]`) over Service UUID `0xFD43` / Company ID `0x4D47` (Manufacturer Data on Android/Windows; Base64URL `DP...` LocalName on macOS). See [protocol/PROTOCOL.md](protocol/PROTOCOL.md).
@@ -86,10 +86,10 @@ Generate client snippets automatically with `python3 mcp/desk_presence_mcp.py --
 | `presence_sleep_mode` | No | No | `get` / `enable` / `disable` / `toggle` Bedtime Sleep Mode (mute audio + keep displays dark) |
 | `presence_pause` | No | No | `status` / `pause` (indefinite or `duration_minutes` auto-resume) / `resume` auto-lock |
 | `presence_thresholds` | No | No | Read or calibrate RSSI hysteresis (`lock_rssi_dbm`, `unlock_rssi_dbm`, `desk_present_rssi_dbm`) & timers |
-| `presence_power_action` | No | Yes | `lock`, `display_off`, `wake`, or `unlock` (`unlock` strictly gated by `agent_allow_unlock: true` + `confirm: true`) |
+| `presence_power_action` | No | Yes | `lock`, `display_off`, `wake`, or `unlock` (`unlock` gated by the on-disk `agent_allow_unlock: true`, `confirm: true`, and phone proximity) |
 | `presence_peers` | No | No | `list` / `upsert` / `remove` configured workstation and mobile beacon peer nodes |
 | `presence_verify_packet` | Yes | No | Cryptographically verify a 15B hex, 17B mfg hex, or macOS `DP...` LocalName frame via HMAC-SHA256 |
-| `presence_config` | No | No | `get` (secrets redacted) or `set` non-secret daemon & guardrail settings |
+| `presence_config` | No | No | `get` (secrets redacted) or `set` allow-listed tunables (security guardrails are file-only) |
 | `presence_diagnostics` | Yes | No | Run BLE, Credential Provider / LaunchAgent, secret-hygiene, and config self-check |
 
 - **4 Live Resources (`resources/read`):** `presence://status`, `presence://events`, `presence://peers`, `presence://config` *(all keys & tokens strictly redacted)*.
@@ -101,7 +101,7 @@ Generate client snippets automatically with `python3 mcp/desk_presence_mcp.py --
 - **Calibrate RSSI hysteresis safely (Write):** *"Widen my lock/unlock hysteresis to `-86 dBm` / `-70 dBm` with a 20-second absent timer so brief pocket drops never lock the desk."* → calls `presence_thresholds` (enforcing safe hysteresis bounds).
 - **Toggle Bedtime Sleep Mode or pause auto-lock (Write):** *"Turn on Bedtime Sleep Mode — mute all audio outputs and keep the monitors dark until morning"* or *"Pause proximity auto-lock for 60 minutes while I present."* → calls `presence_sleep_mode(action="enable")` or `presence_pause(action="pause", duration_minutes=60)`.
 - **Cryptographically verify BLE frames (Read):** *"Validate this captured 15-byte hex BLE payload against my configured 256-bit HMAC-SHA256 secret and check its 30-second time bucket."* → calls `presence_verify_packet` without ever exposing raw key material.
-- **Double-gated workstation unlock (Guardrail):** *"Lock my desk now"* succeeds via `presence_power_action(action="lock")`, whereas *"Unlock my workstation"* is blocked unless BOTH `agent_allow_unlock: true` is explicitly enabled in `~/.config/desk-presence/config.json` AND `confirm: true` is supplied.
+- **Gated workstation unlock (Guardrail):** *"Lock my desk now"* succeeds via `presence_power_action(action="lock")`, whereas *"Unlock my workstation"* is blocked unless `agent_allow_unlock: true` has been edited into `~/.config/desk-presence/config.json` on disk (it cannot be set through the API), `confirm: true` is supplied, and the phone is at the desk.
 
 ### Local REST API v1, OpenAPI 3.1 & Real-Time SSE
 
@@ -255,7 +255,10 @@ Both macOS and Windows daemons and `mcp/desk_presence_mcp.py` share a unified co
 | `agent_mcp_port` | `18431` | Local HTTP port (overridable via `DESK_PRESENCE_MCP_PORT`) |
 | `agent_allow_lock` | `true` | Allow AI agents to lock the workstation via `presence_power_action` |
 | `agent_allow_unlock` | `false` | Opt-in gate for AI-triggered workstation unlock (also requires explicit `confirm: true`) |
+| `agent_unlock_requires_proximity` | `true` | Agent unlock additionally needs a fresh verified phone beacon at unlock range; set `false` only if you really want unlock without the phone nearby |
 | `agent_remote_token` | `""` | Leave blank for loopback-only; set a strong secret to authorize remote `Bearer` clients |
+
+Security guardrails are **file-only**: `agent_allow_unlock`, `agent_allow_lock`, `agent_mcp_enabled`, `agent_mcp_port`, `agent_unlock_requires_proximity`, `walk_back_auto_unlock_enabled`, `sleep_mode_auto_unlock_on_wake` (and all tokens) can only be changed by editing `config.json`; `presence_config` and `POST /api/v1/config` reject them with `guardrail_file_only`.
 
 ---
 
@@ -263,7 +266,7 @@ Both macOS and Windows daemons and `mcp/desk_presence_mcp.py` share a unified co
 
 - **Zero Cloud / Zero Pairing:** All proximity advertisements are stateless, non-connectable BLE frames authenticated with 256-bit `HMAC-SHA256` and 30-second rolling time buckets.
 - **OS-Native Credential Isolation:** Windows unlock credentials use `LocalMachine` DPAPI + `secret.hex` entropy under a `SYSTEM` + `Administrators`-only directory and single-use `SecureZeroMemory` wiping; macOS uses stock login Keychain silent reads (`LAContext.interactionNotAllowed = true`).
-- **Hardened Loopback MCP Plane:** Strict `127.0.0.1` bind by default, browser `Origin:` CSRF rejection (`403`), `Cache-Control: no-store`, constant-time Bearer auth, automatic secret redaction in `presence://config`, and double-gated `unlock` protection.
+- **Hardened Loopback MCP Plane:** Strict `127.0.0.1` bind by default, browser `Origin:` CSRF rejection (`403`), `Cache-Control: no-store`, constant-time Bearer auth, automatic secret redaction in `presence://config`, file-only guardrails, and proximity-gated `unlock` protection.
 
 Read the full threat model in [SECURITY.md](SECURITY.md).
 

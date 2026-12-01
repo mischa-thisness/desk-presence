@@ -54,6 +54,7 @@ public sealed class DeskConfig
     public int AgentMcpPort { get; set; } = AgentServer.DefaultPort;
     public bool AgentAllowLock { get; set; } = true;
     public bool AgentAllowUnlock { get; set; } = false;
+    public bool AgentUnlockRequiresProximity { get; set; } = true;
     public string AgentRemoteToken { get; set; } = "";
 }
 
@@ -1187,6 +1188,37 @@ public static class Program
         Expect(ShouldExitSleepModeOnRemoteClear(sleepModeActive: true, sleepModeFromRemote: false, prevRemote: true),
             "Exit local sleep mode when Pixel toggles sleep_flag true->false");
 
+        // Unlock policy: Sleep Mode exit only auto-unlocks for the phone's own beacon at the desk; API/CLI sources are wake-only
+        Expect(SleepExitUnlockSkipReason("agent_mcp", autoUnlockOnWake: true, phoneInUnlockRange: true, phoneUnlocked: true) == "source_not_phone",
+            "Sleep Mode exit via agent API never auto-unlocks");
+        Expect(SleepExitUnlockSkipReason("local_cli", autoUnlockOnWake: true, phoneInUnlockRange: true, phoneUnlocked: true) == "source_not_phone",
+            "Sleep Mode exit via queued local command never auto-unlocks");
+        Expect(SleepExitUnlockSkipReason("pixel_ble", autoUnlockOnWake: true, phoneInUnlockRange: false, phoneUnlocked: true) == "phone_not_in_proximity",
+            "Sleep Mode exit from a distant phone is wake-only");
+        Expect(SleepExitUnlockSkipReason("pixel_ble", autoUnlockOnWake: true, phoneInUnlockRange: true, phoneUnlocked: false) == "phone_locked",
+            "Sleep Mode exit from a locked phone is wake-only");
+        Expect(SleepExitUnlockSkipReason("pixel_ble", autoUnlockOnWake: false, phoneInUnlockRange: true, phoneUnlocked: true) != null
+               && SleepExitUnlockSkipReason("pixel_ble", autoUnlockOnWake: true, phoneInUnlockRange: true, phoneUnlocked: true) == null,
+            "Sleep Mode exit auto-unlocks only for an unlocked phone at the desk with sleep_mode_auto_unlock_on_wake");
+        Expect(IsPhoneInUnlockRange(ageSec: 1.0, hasRssi: true, emaRssi: -65.0, docked: false, unlockRssiDbm: -70.0, deskPresentRssiDbm: -78.0)
+               && IsPhoneInUnlockRange(ageSec: 1.0, hasRssi: true, emaRssi: -75.0, docked: true, unlockRssiDbm: -70.0, deskPresentRssiDbm: -78.0)
+               && !IsPhoneInUnlockRange(ageSec: 1.0, hasRssi: true, emaRssi: -75.0, docked: false, unlockRssiDbm: -70.0, deskPresentRssiDbm: -78.0)
+               && !IsPhoneInUnlockRange(ageSec: 3.0, hasRssi: true, emaRssi: -50.0, docked: true, unlockRssiDbm: -70.0, deskPresentRssiDbm: -78.0)
+               && !IsPhoneInUnlockRange(ageSec: 9999.0, hasRssi: false, emaRssi: 0.0, docked: false, unlockRssiDbm: -70.0, deskPresentRssiDbm: -78.0),
+            "Unlock proximity needs a fresh verified beacon at unlock strength (or docked at desk strength)");
+        Expect(UnlockDenialReason(UnlockTrigger.WalkBack, phoneInUnlockRange: false, agentAllowUnlock: true, agentUnlockRequiresProximity: false) == "phone_not_in_proximity"
+               && UnlockDenialReason(UnlockTrigger.SleepExit, phoneInUnlockRange: false, agentAllowUnlock: true, agentUnlockRequiresProximity: false) == "phone_not_in_proximity"
+               && UnlockDenialReason(UnlockTrigger.WalkBack, phoneInUnlockRange: true, agentAllowUnlock: false, agentUnlockRequiresProximity: true) == null,
+            "Walk-back and sleep-exit unlocks always require proximity");
+        Expect(UnlockDenialReason(UnlockTrigger.Agent, phoneInUnlockRange: true, agentAllowUnlock: false, agentUnlockRequiresProximity: true) == "unlock_disabled_by_guardrail"
+               && UnlockDenialReason(UnlockTrigger.Agent, phoneInUnlockRange: false, agentAllowUnlock: true, agentUnlockRequiresProximity: true) == "phone_not_in_proximity"
+               && UnlockDenialReason(UnlockTrigger.Agent, phoneInUnlockRange: true, agentAllowUnlock: true, agentUnlockRequiresProximity: true) == null
+               && UnlockDenialReason(UnlockTrigger.Agent, phoneInUnlockRange: false, agentAllowUnlock: true, agentUnlockRequiresProximity: false) == null,
+            "Agent unlock needs the on-disk opt-in and, by default, proximity");
+        Expect(FileOnlyConfigKeys.All(k => IsFileOnlyConfigKey(k)) && IsFileOnlyConfigKey("AgentAllowUnlock") && IsFileOnlyConfigKey("agentMcpEnabled")
+               && !MutableConfigKeys.Any(IsFileOnlyConfigKey),
+            "Guardrail keys are file-only in every key style and absent from the mutable allow-list");
+
         // Win32 hidden power/session window lifecycle
         using (var mon = new Win32PowerMonitor(_ => { }, () => { }, () => { }, _ => { }))
         {
@@ -1259,6 +1291,50 @@ public static class Program
             string unlockTxt = http.PostAsync($"{baseUrl}/mcp", unlockBody).GetAwaiter().GetResult().Content.ReadAsStringAsync().GetAwaiter().GetResult();
             Expect(unlockTxt.Contains("unlock_disabled_by_guardrail"),
                 "presence_power_action(unlock) blocked by default agent_allow_unlock=false guardrail");
+
+            // Guardrails are file-only: no API caller may lift its own gates through presence_config.
+            string PostTool(string name, string argsJson)
+            {
+                var body = new StringContent("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"" + name + "\",\"arguments\":" + argsJson + "}}", Encoding.UTF8, "application/json");
+                return http.PostAsync($"{baseUrl}/mcp", body).GetAwaiter().GetResult().Content.ReadAsStringAsync().GetAwaiter().GetResult();
+            }
+            _config.WalkBackAutoUnlockEnabled = false;
+            _config.SleepModeAutoUnlockOnWake = false;
+            bool allFileOnlyRejected = true;
+            foreach (var (key, val) in new[]
+            {
+                ("agent_allow_unlock", "true"), ("agentAllowUnlock", "true"), ("AgentAllowLock", "true"),
+                ("agent_mcp_enabled", "false"), ("agent_mcp_port", "20000"), ("agent_unlock_requires_proximity", "false"),
+                ("walk_back_auto_unlock_enabled", "true"), ("sleep_mode_auto_unlock_on_wake", "true")
+            })
+            {
+                string txt = PostTool("presence_config", "{\"action\":\"set\",\"updates\":{\"node_name\":\"changed-by-api\",\"" + key + "\":" + val + "}}");
+                if (!txt.Contains("guardrail_file_only")) allFileOnlyRejected = false;
+            }
+            Expect(allFileOnlyRejected && !_config.AgentAllowUnlock && _config.AgentMcpEnabled && _config.AgentUnlockRequiresProximity
+                   && !_config.WalkBackAutoUnlockEnabled && !_config.SleepModeAutoUnlockOnWake && _config.NodeName == "win-workstation",
+                "presence_config(set) rejects every file-only guardrail key and applies nothing from the request");
+            var restCfg = http.PostAsync($"{baseUrl}/api/v1/config",
+                new StringContent("""{"action":"set","updates":{"agent_allow_unlock":true}}""", Encoding.UTF8, "application/json")).GetAwaiter().GetResult();
+            Expect(!restCfg.IsSuccessStatusCode && restCfg.Content.ReadAsStringAsync().GetAwaiter().GetResult().Contains("guardrail_file_only") && !_config.AgentAllowUnlock,
+                "POST /api/v1/config cannot enable agent_allow_unlock");
+            Expect(PostTool("presence_config", """{"action":"set","updates":{"walk_back_wake_enabled":true}}""").Contains("applied"),
+                "presence_config(set) still accepts allow-listed tunables");
+
+            // Agent unlock stays gated by proximity even after the on-disk opt-in.
+            _config.AgentAllowUnlock = true;
+            Expect(PostTool("presence_power_action", """{"action":"unlock","confirm":true}""").Contains("phone_not_in_proximity"),
+                "presence_power_action(unlock) denied without a fresh verified phone beacon at unlock range");
+            _config.AgentUnlockRequiresProximity = false;
+            Expect(PostTool("presence_power_action", """{"action":"unlock","confirm":true}""").Contains("triggered"),
+                "presence_power_action(unlock) honours on-disk agent_unlock_requires_proximity=false opt-out");
+            _config.AgentAllowUnlock = false;
+            _config.AgentUnlockRequiresProximity = true;
+
+            // Toggling Sleep Mode over the API must never reach an unlock.
+            Expect(PostTool("presence_sleep_mode", """{"action":"enable"}""").Contains("sleep_mode") && PostTool("presence_sleep_mode", """{"action":"disable"}""").Contains("sleep_mode")
+                   && !_unlockInFlight && _unlockAttemptsThisLock == 0,
+                "presence_sleep_mode enable->disable starts no unlock attempt");
         }
         finally
         {
@@ -1507,6 +1583,7 @@ public static class Program
             cfg.AgentMcpPort = Math.Clamp(GetInt(map, "agentmcpport", cfg.AgentMcpPort), 1024, 65535);
             cfg.AgentAllowLock = GetBool(map, "agentallowlock", cfg.AgentAllowLock);
             cfg.AgentAllowUnlock = GetBool(map, "agentallowunlock", cfg.AgentAllowUnlock);
+            cfg.AgentUnlockRequiresProximity = GetBool(map, "agentunlockrequiresproximity", cfg.AgentUnlockRequiresProximity);
             cfg.AgentRemoteToken = GetStr(map, "agentremotetoken", cfg.AgentRemoteToken);
 
             if (map.TryGetValue("peers", out var peersNode) && peersNode is JsonArray arr)
@@ -1748,10 +1825,21 @@ public static class Program
         StartPublisher(force: true);
         WriteStatus();
 
-        if (!wasOn && source != "local_cli") return;
+        // Clearing Sleep Mode that was never on (e.g. a queued "off" in sleep_mode.json) must not wake or unlock anything.
+        if (!wasOn) return;
 
         IntPtr hwnd = _powerMonitor?.Hwnd ?? IntPtr.Zero;
-        bool autoUnlock = _config.SleepModeAutoUnlockOnWake;
+        // Only the phone's own verified beacon may turn "Sleep Mode off" into an unlock, and only while it is
+        // at the desk and unlocked. API and CLI callers get a display wake; normal walk-back handles the rest.
+        string? unlockSkip = SleepExitUnlockSkipReason(
+            source,
+            _config.SleepModeAutoUnlockOnWake,
+            PhoneInUnlockRangeLocked(DateTime.UtcNow),
+            (_pixelFlags & DPProtocol.FlagDeviceUnlocked) != 0);
+        if (unlockSkip != null && _screenLocked)
+        {
+            AppendEventLog($"sleep_mode_wake_only:{source}:{unlockSkip}");
+        }
         byte[] secretCopy = _secret.Length == 32 ? (byte[])_secret.Clone() : Array.Empty<byte>();
 
         Task.Run(() =>
@@ -1761,19 +1849,57 @@ public static class Program
             bool lockedNow = Win32.IsWorkstationLocked();
             if (lockedNow)
             {
-                if (autoUnlock)
+                bool started = false;
+                if (unlockSkip == null)
                 {
                     lock (Sync)
                     {
-                        StartUnlockAttemptLocked("sleep_mode_wake");
+                        started = StartUnlockAttemptLocked("sleep_mode_wake", UnlockTrigger.SleepExit);
                     }
                 }
-                else if (secretCopy.Length == 32)
+                if (!started && secretCopy.Length == 32)
                 {
                     SendPipeCommand(secretCopy, "WAKE");
                 }
             }
         });
+    }
+
+    internal enum UnlockTrigger { WalkBack, SleepExit, Agent }
+
+    /// <summary>Maximum age of the last verified phone beacon for it to count as "at the desk" for an unlock.</summary>
+    internal const double UnlockFreshPacketSec = 2.5;
+
+    /// <summary>Proximity predicate shared by every unlock path: a fresh verified phone beacon at unlock strength (or docked at desk strength).</summary>
+    internal static bool IsPhoneInUnlockRange(double ageSec, bool hasRssi, double emaRssi, bool docked, double unlockRssiDbm, double deskPresentRssiDbm)
+        => ageSec <= UnlockFreshPacketSec && hasRssi && (emaRssi >= unlockRssiDbm || (docked && emaRssi >= deskPresentRssiDbm));
+
+    private static bool PhoneInUnlockRangeLocked(DateTime now)
+    {
+        double age = _pixelLastSeen.HasValue ? (now - _pixelLastSeen.Value).TotalSeconds : 9999.0;
+        bool docked = (_pixelFlags & DPProtocol.FlagWirelessDocked) != 0;
+        return IsPhoneInUnlockRange(age, _pixelHasRssi, _pixelEmaRssi, docked, _config.UnlockRssiDbm, _config.DeskPresentRssiDbm);
+    }
+
+    /// <summary>Returns null when leaving Sleep Mode may auto-unlock, otherwise the reason it must stay wake-only.</summary>
+    internal static string? SleepExitUnlockSkipReason(string source, bool autoUnlockOnWake, bool phoneInUnlockRange, bool phoneUnlocked)
+    {
+        if (!autoUnlockOnWake) return "auto_unlock_on_wake_disabled";
+        if (!string.Equals(source, "pixel_ble", StringComparison.Ordinal)) return "source_not_phone";
+        if (!phoneInUnlockRange) return "phone_not_in_proximity";
+        if (!phoneUnlocked) return "phone_locked";
+        return null;
+    }
+
+    /// <summary>Single policy for every UNLOCK: returns null when allowed, otherwise the denial reason.</summary>
+    internal static string? UnlockDenialReason(UnlockTrigger trigger, bool phoneInUnlockRange, bool agentAllowUnlock, bool agentUnlockRequiresProximity)
+    {
+        if (trigger == UnlockTrigger.Agent)
+        {
+            if (!agentAllowUnlock) return "unlock_disabled_by_guardrail";
+            return agentUnlockRequiresProximity && !phoneInUnlockRange ? "phone_not_in_proximity" : null;
+        }
+        return phoneInUnlockRange ? null : "phone_not_in_proximity";
     }
 
     private static void ResetUnlockStateLocked()
@@ -2268,7 +2394,7 @@ public static class Program
         // Instant desk-arrival shortcut: placing Pixel on the desk wireless dock wakes & unlocks immediately
         if (justDocked && docked && age <= 2.5 && _pixelHasRssi && _pixelEmaRssi >= _config.DeskPresentRssiDbm)
         {
-            StartUnlockAttemptLocked($"walk_back_dock_rssi_{_pixelEmaRssi:F1}");
+            StartUnlockAttemptLocked($"walk_back_dock_rssi_{_pixelEmaRssi:F1}", UnlockTrigger.WalkBack);
             return;
         }
 
@@ -2288,7 +2414,7 @@ public static class Program
 
             if ((now - _strongSince.Value).TotalSeconds >= _config.UnlockHoldSec && _strongPackets >= 2)
             {
-                StartUnlockAttemptLocked($"walk_back_wake_rssi_{_pixelEmaRssi:F1}");
+                StartUnlockAttemptLocked($"walk_back_wake_rssi_{_pixelEmaRssi:F1}", UnlockTrigger.WalkBack);
             }
         }
         else if (age > 3.0 || (_pixelHasRssi && _pixelEmaRssi < _config.UnlockRssiDbm - 3.0))
@@ -2298,9 +2424,17 @@ public static class Program
         }
     }
 
-    private static void StartUnlockAttemptLocked(string reason)
+    private static bool StartUnlockAttemptLocked(string reason, UnlockTrigger trigger)
     {
-        if (_unlockInFlight) return;
+        if (_unlockInFlight) return false;
+        string? denied = UnlockDenialReason(trigger, PhoneInUnlockRangeLocked(DateTime.UtcNow), _config.AgentAllowUnlock, _config.AgentUnlockRequiresProximity);
+        if (denied != null)
+        {
+            _lastEvent = $"unlock_denied:{reason}:{denied}";
+            AppendEventLog(_lastEvent);
+            WriteStatus();
+            return false;
+        }
         _unlockInFlight = true;
         _unlockAttemptsThisLock++;
         int attemptNum = _unlockAttemptsThisLock;
@@ -2364,6 +2498,7 @@ public static class Program
             }
             WriteStatus();
         }
+        return true;
     }
 
     private static string SendPipeCommand(byte[] secret, string verb)
@@ -2393,6 +2528,7 @@ public static class Program
 
     private static void AppendEventLog(string message)
     {
+        if (_selfTestMode) return;
         try
         {
             if (File.Exists(EventsLogPath) && new FileInfo(EventsLogPath).Length > 1_048_576)
@@ -2496,6 +2632,7 @@ public static class Program
                     ["agent_mcp_port"] = _agentServer?.Port ?? GetEffectiveMcpPort(),
                     ["agent_allow_lock"] = _config.AgentAllowLock,
                     ["agent_allow_unlock"] = _config.AgentAllowUnlock,
+                    ["agent_unlock_requires_proximity"] = _config.AgentUnlockRequiresProximity,
                     ["remote_token_configured"] = !string.IsNullOrWhiteSpace(GetAgentRemoteToken())
                 }
             };
@@ -2769,7 +2906,7 @@ public static class Program
                         {
                             ["ok"] = false,
                             ["error"] = "unlock_disabled_by_guardrail",
-                            ["hint"] = "Remote/agent unlock is disabled by default. Opt in explicitly by setting agent_allow_unlock=true in ~/.config/desk-presence/config.json and passing confirm=true."
+                            ["hint"] = "Remote/agent unlock is disabled by default. Opt in by editing agent_allow_unlock=true in ~/.config/desk-presence/config.json on disk (it cannot be set over the API) and pass confirm=true."
                         });
                     }
                     if (!confirm)
@@ -2781,7 +2918,23 @@ public static class Program
                             ["hint"] = "Pass confirm=true explicitly to execute workstation unlock."
                         });
                     }
-                    if (!_selfTestMode) StartUnlockAttemptLocked("agent_power_unlock");
+                    string? unlockDenied = UnlockDenialReason(
+                        UnlockTrigger.Agent,
+                        PhoneInUnlockRangeLocked(DateTime.UtcNow),
+                        _config.AgentAllowUnlock,
+                        _config.AgentUnlockRequiresProximity);
+                    if (unlockDenied != null)
+                    {
+                        AppendEventLog($"agent_power_unlock_denied:{unlockDenied}");
+                        return (false, new JsonObject
+                        {
+                            ["ok"] = false,
+                            ["error"] = unlockDenied,
+                            ["hint"] = "Agent unlock needs a fresh verified phone beacon at unlock range. agent_unlock_requires_proximity can only be changed in config.json on disk."
+                        });
+                    }
+                    if (!_selfTestMode && !StartUnlockAttemptLocked("agent_power_unlock", UnlockTrigger.Agent))
+                        return (false, new JsonObject { ["ok"] = false, ["error"] = "unlock_not_started", ["last_event"] = _lastEvent });
                     return (true, new JsonObject { ["ok"] = true, ["action"] = "unlock", ["triggered"] = true });
 
                 default:
@@ -2971,10 +3124,47 @@ public static class Program
                 ["agent_mcp_port"] = _config.AgentMcpPort,
                 ["agent_allow_lock"] = _config.AgentAllowLock,
                 ["agent_allow_unlock"] = _config.AgentAllowUnlock,
+                ["agent_unlock_requires_proximity"] = _config.AgentUnlockRequiresProximity,
+                ["file_only_keys"] = new JsonArray(FileOnlyConfigKeys.Select(k => (JsonNode?)JsonValue.Create(k)).ToArray()),
                 ["agent_remote_token"] = string.IsNullOrWhiteSpace(_config.AgentRemoteToken) ? "" : "***REDACTED***",
                 ["secret_hex"] = "***NEVER_EXPOSED***"
             };
         }
+    }
+
+    /// <summary>
+    /// Security gates that can only be changed by editing config.json on disk. They are never writable
+    /// through presence_config / POST /api/v1/config, so an API caller cannot lift its own guardrails.
+    /// </summary>
+    internal static readonly string[] FileOnlyConfigKeys =
+    {
+        "agent_allow_unlock",
+        "agent_allow_lock",
+        "agent_mcp_enabled",
+        "agent_mcp_port",
+        "agent_unlock_requires_proximity",
+        "walk_back_auto_unlock_enabled",
+        "sleep_mode_auto_unlock_on_wake"
+    };
+
+    /// <summary>The only keys presence_config(action=set) accepts (explicit allow-list of tunables).</summary>
+    internal static readonly string[] MutableConfigKeys =
+    {
+        "node_name",
+        "enabled",
+        "walk_away_lock_enabled",
+        "walk_back_wake_enabled",
+        "sleep_mode_keep_ble_awake",
+        "sleep_mode_locks_screen"
+    };
+
+    private static string NormalizeConfigKey(string key)
+        => key.Replace("_", "", StringComparison.Ordinal).ToLowerInvariant();
+
+    internal static bool IsFileOnlyConfigKey(string key)
+    {
+        string nk = NormalizeConfigKey(key);
+        return FileOnlyConfigKeys.Any(k => NormalizeConfigKey(k) == nk);
     }
 
     internal static (bool Ok, JsonObject Result) HandleConfigAction(string action, JsonObject? updates)
@@ -2989,9 +3179,10 @@ public static class Program
         lock (Sync)
         {
             var applied = new JsonArray();
+            // Validate every key before touching the live config so a rejected request changes nothing.
             foreach (var kv in updates)
             {
-                string nk = kv.Key.Replace("_", "", StringComparison.Ordinal).ToLowerInvariant();
+                string nk = NormalizeConfigKey(kv.Key);
                 if (nk.Contains("token") || nk.Contains("secret") || nk.Contains("password"))
                 {
                     return (false, new JsonObject
@@ -3002,6 +3193,23 @@ public static class Program
                         ["hint"] = "Edit tokens/secrets directly in ~/.config/desk-presence/ on disk; never mutate secrets over MCP."
                     });
                 }
+                if (IsFileOnlyConfigKey(kv.Key))
+                {
+                    AppendEventLog($"agent_config_rejected:guardrail_file_only:{nk}");
+                    return (false, new JsonObject
+                    {
+                        ["ok"] = false,
+                        ["error"] = "guardrail_file_only",
+                        ["field"] = kv.Key,
+                        ["hint"] = "Security guardrails can only be changed by editing ~/.config/desk-presence/config.json on disk; they are never writable over MCP/REST."
+                    });
+                }
+                if (!MutableConfigKeys.Any(k => NormalizeConfigKey(k) == nk))
+                    return (false, new JsonObject { ["ok"] = false, ["error"] = "unsupported_config_field", ["field"] = kv.Key });
+            }
+            foreach (var kv in updates)
+            {
+                string nk = NormalizeConfigKey(kv.Key);
                 if (kv.Value == null) continue;
                 switch (nk)
                 {
@@ -3009,14 +3217,8 @@ public static class Program
                     case "enabled": _config.Enabled = kv.Value.GetValue<bool>(); applied.Add(kv.Key); break;
                     case "walkawaylockenabled": _config.WalkAwayLockEnabled = kv.Value.GetValue<bool>(); applied.Add(kv.Key); break;
                     case "walkbackwakeenabled": _config.WalkBackWakeEnabled = kv.Value.GetValue<bool>(); applied.Add(kv.Key); break;
-                    case "walkbackautounlockenabled": _config.WalkBackAutoUnlockEnabled = kv.Value.GetValue<bool>(); applied.Add(kv.Key); break;
                     case "sleepmodekeepbleawake": _config.SleepModeKeepBleAwake = kv.Value.GetValue<bool>(); applied.Add(kv.Key); break;
                     case "sleepmodelocksscreen": _config.SleepModeLocksScreen = kv.Value.GetValue<bool>(); applied.Add(kv.Key); break;
-                    case "sleepmodeautounlockonwake": _config.SleepModeAutoUnlockOnWake = kv.Value.GetValue<bool>(); applied.Add(kv.Key); break;
-                    case "agentmcpenabled": _config.AgentMcpEnabled = kv.Value.GetValue<bool>(); applied.Add(kv.Key); break;
-                    case "agentmcpport": _config.AgentMcpPort = Math.Clamp(kv.Value.GetValue<int>(), 1024, 65535); applied.Add(kv.Key); break;
-                    case "agentallowlock": _config.AgentAllowLock = kv.Value.GetValue<bool>(); applied.Add(kv.Key); break;
-                    case "agentallowunlock": _config.AgentAllowUnlock = kv.Value.GetValue<bool>(); applied.Add(kv.Key); break;
                     default:
                         return (false, new JsonObject { ["ok"] = false, ["error"] = "unsupported_config_field", ["field"] = kv.Key });
                 }

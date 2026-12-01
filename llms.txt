@@ -17,10 +17,10 @@
 - `presence_sleep_mode`: `get` / `enable` / `disable` / `toggle` Bedtime Sleep Mode (mute all audio + keep displays dark while keeping BLE scanning awake)
 - `presence_pause`: `status` / `pause` (optional `duration_minutes`) / `resume` proximity automation
 - `presence_thresholds`: Inspect or tune RSSI hysteresis thresholds (`lock_rssi_dbm`, `unlock_rssi_dbm`, `desk_present_rssi_dbm`), hold/grace/absent timers, and dark-display policies
-- `presence_power_action`: Execute `lock`, `display_off`, `wake`, or `unlock` (`unlock` strictly gated by `agent_allow_unlock: true` [default `false`] + `confirm: true`)
+- `presence_power_action`: Execute `lock`, `display_off`, `wake`, or `unlock` (`unlock` gated by the file-only `agent_allow_unlock: true` [default `false`] + `confirm: true` + phone proximity)
 - `presence_peers`: `list` / `upsert` / `remove` configured workstation and mobile beacon peer nodes in `config.json`
 - `presence_verify_packet` (read-only): Cryptographically verify a 15-byte hex payload, 17-byte manufacturer data frame, or 22-char macOS `DP...` LocalName against HMAC-SHA256 & 30s replay window (never exposes secret key)
-- `presence_config`: `get` (all tokens/secrets redacted) or `set` non-secret daemon & guardrail settings
+- `presence_config`: `get` (all tokens/secrets redacted) or `set` allow-listed tunables (security guardrails are file-only: `guardrail_file_only`)
 - `presence_diagnostics` (read-only): Run BLE, Credential Provider / LaunchAgent, secret-presence, and config hygiene self-check
 
 ## MCP Resources (4)

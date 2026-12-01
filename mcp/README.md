@@ -78,10 +78,10 @@ python3 mcp/desk_presence_mcp.py --http --port 18431
 | `presence_sleep_mode` | No | No | `get` / `enable` / `disable` / `toggle` Bedtime Sleep Mode (mute all outputs + displays dark + BLE awake) |
 | `presence_pause` | No | No | `status` / `pause` (optional `duration_minutes` auto-resume) / `resume` proximity auto-lock |
 | `presence_thresholds` | No | No | Inspect or tune RSSI hysteresis (`lock_rssi_dbm`, `unlock_rssi_dbm`, `desk_present_rssi_dbm`) & timers |
-| `presence_power_action` | No | Yes | `lock`, `display_off`, `wake`, or `unlock` (**strictly gated** by `agent_allow_unlock: true` + `confirm: true`) |
+| `presence_power_action` | No | Yes | `lock`, `display_off`, `wake`, or `unlock` (**strictly gated** by the on-disk `agent_allow_unlock: true`, `confirm: true`, and phone proximity) |
 | `presence_peers` | No | No | `list` / `upsert` / `remove` configured workstation and mobile beacon nodes in `config.json` |
 | `presence_verify_packet` | Yes | No | Cryptographically verify a 15B hex payload, 17B mfg frame, or macOS `DP...` LocalName via HMAC-SHA256 |
-| `presence_config` | No | No | `get` sanitized `config.json` (secrets redacted) or `set` non-secret daemon & guardrail fields |
+| `presence_config` | No | No | `get` sanitized `config.json` (secrets redacted) or `set` allow-listed tunables (security guardrails are file-only) |
 | `presence_diagnostics` | Yes | No | Non-destructive BLE, Credential Provider / LaunchAgent, secret-presence, and config hygiene check |
 
 ### 4 Live Resources (`resources/read`)
@@ -129,7 +129,9 @@ curl -N http://127.0.0.1:18431/api/v1/events
 - **Loopback-Only Default (`127.0.0.1:18431`):** Rejects any browser `Origin:` header (`403 browser_origin_forbidden`) against CSRF and DNS-rebinding, and returns `Cache-Control: no-store`.
 - **Constant-Time Remote Auth:** Optional `"agent_remote_token"` in `config.json` (or `DESK_PRESENCE_TOKEN` env var) enforces constant-time `Authorization: Bearer <token>` on remote requests.
 - **Master Kill Switch (`agent_mcp_enabled`, default `true`):** Set `"agent_mcp_enabled": false` in `~/.config/desk-presence/config.json` to immediately return `503` on `/mcp` and `/api/v1/*`.
-- **Double-Gated Unlock (`agent_allow_unlock`, default `false`):** `presence_power_action(action="unlock")` is blocked by default unless you explicitly opt in (`"agent_allow_unlock": true`) AND the caller passes `"confirm": true`.
+- **Gated Unlock (`agent_allow_unlock`, default `false`):** `presence_power_action(action="unlock")` is blocked by default unless you opt in by editing `"agent_allow_unlock": true` into `config.json` on disk AND the caller passes `"confirm": true` AND a fresh verified phone beacon is at unlock range (`phone_not_in_proximity` otherwise; `"agent_unlock_requires_proximity": false` on disk lifts only the last condition).
+- **File-Only Guardrails:** `agent_allow_unlock`, `agent_allow_lock`, `agent_mcp_enabled`, `agent_mcp_port`, `agent_unlock_requires_proximity`, `walk_back_auto_unlock_enabled`, `sleep_mode_auto_unlock_on_wake` cannot be written through `presence_config` or `POST /api/v1/config` (`guardrail_file_only`). Only `node_name`, `enabled`, `walk_away_lock_enabled`, `walk_back_wake_enabled`, `sleep_mode_keep_ble_awake` and `sleep_mode_locks_screen` are writable there.
+- **Sleep Mode Never Unlocks For API Callers:** `presence_sleep_mode(action="disable"|"toggle")` un-mutes and wakes the displays only. An automatic unlock after Sleep Mode happens solely when the phone itself clears the flag while unlocked and at the desk.
 - **Zero Secret Leakage:** `secret.hex`, DPAPI credentials, Keychain passwords, and `agent_remote_token` are never exposed or remotely mutable over MCP.
 
 ## Self-Test (Isolated Temp Config — Zero Mutation)

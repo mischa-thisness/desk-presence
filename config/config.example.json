@@ -53,5 +53,6 @@
   "agent_mcp_port": 18431,
   "agent_allow_lock": true,
   "agent_allow_unlock": false,
+  "agent_unlock_requires_proximity": true,
   "agent_remote_token": ""
 }

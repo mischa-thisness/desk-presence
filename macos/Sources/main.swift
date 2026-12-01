@@ -84,6 +84,7 @@ struct DeskConfig: Codable {
     var agentMcpPort: Int = 18431
     var agentAllowLock: Bool = true
     var agentAllowUnlock: Bool = false
+    var agentUnlockRequiresProximity: Bool = true
     var agentRemoteToken: String = ""
 
     enum CodingKeys: String, CodingKey {
@@ -93,7 +94,7 @@ struct DeskConfig: Codable {
         case cooldownSec, deskPresentRssiDbm, unlockMaxRetries, unlockRetryDelaySec
         case skipWalkAwayWhenDisplaysOff, rearmAbsentSec, rearmWeakHoldSec
         case sleepModeKeepBleAwake, sleepModeLocksScreen, sleepModeAutoUnlockOnWake
-        case pausedUntilMs, peers, agentMcpEnabled, agentMcpPort, agentAllowLock, agentAllowUnlock, agentRemoteToken
+        case pausedUntilMs, peers, agentMcpEnabled, agentMcpPort, agentAllowLock, agentAllowUnlock, agentUnlockRequiresProximity, agentRemoteToken
     }
 
     init() {}
@@ -154,6 +155,7 @@ struct DeskConfig: Codable {
         agentMcpPort = max(1024, min(65535, intv("agentmcpport", d.agentMcpPort)))
         agentAllowLock = b("agentallowlock", d.agentAllowLock)
         agentAllowUnlock = b("agentallowunlock", d.agentAllowUnlock)
+        agentUnlockRequiresProximity = b("agentunlockrequiresproximity", d.agentUnlockRequiresProximity)
         agentRemoteToken = str("agentremotetoken", d.agentRemoteToken)
     }
 }
@@ -1094,6 +1096,80 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         return sleepModeActive && (sleepModeFromRemote || prevRemote == true)
     }
 
+    enum UnlockTrigger {
+        case walkBack, sleepExit, agent
+    }
+
+    /// Maximum age of the last verified phone beacon for it to count as "at the desk" for an unlock.
+    static let unlockFreshPacketSec: Double = 2.5
+
+    /// Proximity predicate shared by every unlock path: a fresh verified phone beacon at unlock strength (or docked at desk strength).
+    static func isPhoneInUnlockRange(ageSec: Double, hasRssi: Bool, emaRssi: Double, docked: Bool, unlockRssiDbm: Double, deskPresentRssiDbm: Double) -> Bool {
+        return ageSec <= unlockFreshPacketSec && hasRssi && (emaRssi >= unlockRssiDbm || (docked && emaRssi >= deskPresentRssiDbm))
+    }
+
+    /// Returns nil when leaving Sleep Mode may auto-unlock, otherwise the reason it must stay wake-only.
+    static func sleepExitUnlockSkipReason(source: String, autoUnlockOnWake: Bool, phoneInUnlockRange: Bool, phoneUnlocked: Bool) -> String? {
+        if !autoUnlockOnWake { return "auto_unlock_on_wake_disabled" }
+        if source != "pixel_ble" { return "source_not_phone" }
+        if !phoneInUnlockRange { return "phone_not_in_proximity" }
+        if !phoneUnlocked { return "phone_locked" }
+        return nil
+    }
+
+    /// Single policy for every unlock: returns nil when allowed, otherwise the denial reason.
+    static func unlockDenialReason(trigger: UnlockTrigger, phoneInUnlockRange: Bool, agentAllowUnlock: Bool, agentUnlockRequiresProximity: Bool) -> String? {
+        if trigger == .agent {
+            if !agentAllowUnlock { return "unlock_disabled_by_guardrail" }
+            return (agentUnlockRequiresProximity && !phoneInUnlockRange) ? "phone_not_in_proximity" : nil
+        }
+        return phoneInUnlockRange ? nil : "phone_not_in_proximity"
+    }
+
+    /// Security gates that can only be changed by editing config.json on disk. They are never writable
+    /// through presence_config / POST /api/v1/config, so an API caller cannot lift its own guardrails.
+    static let fileOnlyConfigKeys: [String] = [
+        "agent_allow_unlock",
+        "agent_allow_lock",
+        "agent_mcp_enabled",
+        "agent_mcp_port",
+        "agent_unlock_requires_proximity",
+        "walk_back_auto_unlock_enabled",
+        "sleep_mode_auto_unlock_on_wake"
+    ]
+
+    /// The only keys presence_config(action=set) accepts (explicit allow-list of tunables).
+    static let mutableConfigKeys: [String] = [
+        "node_name",
+        "enabled",
+        "walk_away_lock_enabled",
+        "walk_back_wake_enabled",
+        "sleep_mode_keep_ble_awake",
+        "sleep_mode_locks_screen"
+    ]
+
+    static func normalizeConfigKey(_ key: String) -> String {
+        return key.replacingOccurrences(of: "_", with: "").lowercased()
+    }
+
+    static func isFileOnlyConfigKey(_ key: String) -> Bool {
+        let nk = normalizeConfigKey(key)
+        return fileOnlyConfigKeys.contains { normalizeConfigKey($0) == nk }
+    }
+
+    private func phoneInUnlockRangeNow() -> Bool {
+        let age = pixelLastSeen.map { Date().timeIntervalSince($0) } ?? 9999.0
+        let docked = (pixelFlags & DPProtocol.flagWirelessDocked) != 0
+        return Self.isPhoneInUnlockRange(
+            ageSec: age,
+            hasRssi: pixelHasRssi,
+            emaRssi: pixelEmaRssi,
+            docked: docked,
+            unlockRssiDbm: config.unlockRssiDbm,
+            deskPresentRssiDbm: config.deskPresentRssiDbm
+        )
+    }
+
     private func loadSecret() {
         let p = configDir + "/secret.hex"
         if let txt = try? String(contentsOfFile: p, encoding: .utf8),
@@ -1250,16 +1326,29 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         refreshAdvertising(force: true)
         writeStatus()
 
-        guard wasOn || source == "local_cli" else { return }
+        // Clearing Sleep Mode that was never on (e.g. a queued "off" in sleep_mode.json) must not wake or unlock anything.
+        guard wasOn else { return }
+
+        // Only the phone's own verified beacon may turn "Sleep Mode off" into an unlock, and only while it is
+        // at the desk and unlocked. API and CLI callers get a display wake; normal walk-back handles the rest.
+        let unlockSkip = Self.sleepExitUnlockSkipReason(
+            source: source,
+            autoUnlockOnWake: config.sleepModeAutoUnlockOnWake,
+            phoneInUnlockRange: phoneInUnlockRangeNow(),
+            phoneUnlocked: (pixelFlags & DPProtocol.flagDeviceUnlocked) != 0
+        )
+        if let why = unlockSkip, screenLocked {
+            appendEventLog("sleep_mode_wake_only:\(source):\(why)")
+        }
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             _ = MacAudioControl.setAllOutputsMuted(false)
             MacPowerControl.wakeDisplays()
 
             guard let self = self else { return }
-            if self.config.sleepModeAutoUnlockOnWake && MacPowerControl.isScreenLocked() {
+            if unlockSkip == nil && MacPowerControl.isScreenLocked() {
                 self.bleQueue.async {
-                    self.startUnlockAttempt(reason: "sleep_mode_wake")
+                    self.startUnlockAttempt(reason: "sleep_mode_wake", trigger: .sleepExit)
                 }
             }
         }
@@ -1561,7 +1650,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
 
         // Instant desk-arrival shortcut: placing Pixel on the desk wireless dock wakes & unlocks immediately
         if justDocked && docked && age <= 2.5 && pixelHasRssi && pixelEmaRssi >= config.deskPresentRssiDbm {
-            startUnlockAttempt(reason: String(format: "walk_back_dock_rssi_%.1f", pixelEmaRssi))
+            startUnlockAttempt(reason: String(format: "walk_back_dock_rssi_%.1f", pixelEmaRssi), trigger: .walkBack)
             return
         }
 
@@ -1575,7 +1664,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
                 lastCountedUnlockPacket = pixelPackets
             }
             if now.timeIntervalSince(strongSince!) >= config.unlockHoldSec && strongPacketCount >= 2 {
-                startUnlockAttempt(reason: String(format: "walk_back_wake_rssi_%.1f", pixelEmaRssi))
+                startUnlockAttempt(reason: String(format: "walk_back_wake_rssi_%.1f", pixelEmaRssi), trigger: .walkBack)
             }
         } else if age > 3.0 || (pixelHasRssi && pixelEmaRssi < config.unlockRssiDbm - 3.0) {
             strongSince = nil
@@ -1583,8 +1672,20 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         }
     }
 
-    private func startUnlockAttempt(reason: String) {
-        guard !unlockInFlight else { return }
+    @discardableResult
+    private func startUnlockAttempt(reason: String, trigger: UnlockTrigger) -> Bool {
+        guard !unlockInFlight else { return false }
+        if let denied = Self.unlockDenialReason(
+            trigger: trigger,
+            phoneInUnlockRange: phoneInUnlockRangeNow(),
+            agentAllowUnlock: config.agentAllowUnlock,
+            agentUnlockRequiresProximity: config.agentUnlockRequiresProximity
+        ) {
+            lastEvent = "unlock_denied:\(reason):\(denied)"
+            appendEventLog(lastEvent)
+            writeStatus()
+            return false
+        }
         unlockInFlight = true
         unlockAttemptsThisLock += 1
         let attemptNum = unlockAttemptsThisLock
@@ -1629,9 +1730,11 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             lastUnlockDetail = lastUnlockOutcome
             writeStatus()
         }
+        return true
     }
 
     private func appendEventLog(_ message: String) {
+        if selfTestMode { return }
         let logPath = stateDir + "/events.log"
         let fm = FileManager.default
         if let attrs = try? fm.attributesOfItem(atPath: logPath),
@@ -1804,6 +1907,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
                     "agent_mcp_port": Int(agentServer?.boundPort ?? effectiveMcpPortLocked()),
                     "agent_allow_lock": config.agentAllowLock,
                     "agent_allow_unlock": config.agentAllowUnlock,
+                    "agent_unlock_requires_proximity": config.agentUnlockRequiresProximity,
                     "remote_token_configured": !resolvedRemoteTokenLocked().isEmpty
                 ]
             ]
@@ -1989,7 +2093,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
                     return (false, [
                         "ok": false,
                         "error": "unlock_disabled_by_guardrail",
-                        "hint": "Remote/agent unlock is disabled by default. Opt in explicitly by setting agent_allow_unlock=true in ~/.config/desk-presence/config.json and passing confirm=true."
+                        "hint": "Remote/agent unlock is disabled by default. Opt in by editing agent_allow_unlock=true in ~/.config/desk-presence/config.json on disk (it cannot be set over the API) and pass confirm=true."
                     ])
                 }
                 guard confirm else {
@@ -1999,7 +2103,22 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
                         "hint": "Pass confirm=true explicitly to execute workstation unlock."
                     ])
                 }
-                if !selfTestMode { startUnlockAttempt(reason: "agent_power_unlock") }
+                if let denied = DeskPresenceDaemon.unlockDenialReason(
+                    trigger: .agent,
+                    phoneInUnlockRange: phoneInUnlockRangeNow(),
+                    agentAllowUnlock: config.agentAllowUnlock,
+                    agentUnlockRequiresProximity: config.agentUnlockRequiresProximity
+                ) {
+                    appendEventLog("agent_power_unlock_denied:\(denied)")
+                    return (false, [
+                        "ok": false,
+                        "error": denied,
+                        "hint": "Agent unlock needs a fresh verified phone beacon at unlock range. agent_unlock_requires_proximity can only be changed in config.json on disk."
+                    ])
+                }
+                if !selfTestMode && !startUnlockAttempt(reason: "agent_power_unlock", trigger: .agent) {
+                    return (false, ["ok": false, "error": "unlock_not_started", "last_event": lastEvent])
+                }
                 return (true, ["ok": true, "action": "unlock", "triggered": true])
             default:
                 return (false, ["ok": false, "error": "invalid_action", "allowed": ["lock", "display_off", "wake", "unlock"]])
@@ -2163,6 +2282,8 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             "agent_mcp_port": config.agentMcpPort,
             "agent_allow_lock": config.agentAllowLock,
             "agent_allow_unlock": config.agentAllowUnlock,
+            "agent_unlock_requires_proximity": config.agentUnlockRequiresProximity,
+            "file_only_keys": Self.fileOnlyConfigKeys,
             "agent_remote_token": config.agentRemoteToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : "***REDACTED***",
             "secret_hex": "***NEVER_EXPOSED***"
         ]
@@ -2179,8 +2300,9 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         }
         return bleQueue.sync {
             var applied: [String] = []
-            for (k, v) in upd {
-                let nk = k.replacingOccurrences(of: "_", with: "").lowercased()
+            // Validate every key before touching the live config so a rejected request changes nothing.
+            for k in upd.keys {
+                let nk = DeskPresenceDaemon.normalizeConfigKey(k)
                 if nk.contains("token") || nk.contains("secret") || nk.contains("password") {
                     return (false, [
                         "ok": false,
@@ -2189,19 +2311,28 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
                         "hint": "Edit tokens/secrets directly in ~/.config/desk-presence/ on disk; never mutate secrets over MCP."
                     ])
                 }
+                if DeskPresenceDaemon.isFileOnlyConfigKey(k) {
+                    appendEventLog("agent_config_rejected:guardrail_file_only:\(nk)")
+                    return (false, [
+                        "ok": false,
+                        "error": "guardrail_file_only",
+                        "field": k,
+                        "hint": "Security guardrails can only be changed by editing ~/.config/desk-presence/config.json on disk; they are never writable over MCP/REST."
+                    ])
+                }
+                if !DeskPresenceDaemon.mutableConfigKeys.contains(where: { DeskPresenceDaemon.normalizeConfigKey($0) == nk }) {
+                    return (false, ["ok": false, "error": "unsupported_config_field", "field": k])
+                }
+            }
+            for (k, v) in upd {
+                let nk = DeskPresenceDaemon.normalizeConfigKey(k)
                 switch nk {
                 case "nodename": if let s = v as? String { config.nodeName = s; applied.append(k) }
                 case "enabled": if let b = v as? Bool { config.enabled = b; applied.append(k) }
                 case "walkawaylockenabled": if let b = v as? Bool { config.walkAwayLockEnabled = b; applied.append(k) }
                 case "walkbackwakeenabled": if let b = v as? Bool { config.walkBackWakeEnabled = b; applied.append(k) }
-                case "walkbackautounlockenabled": if let b = v as? Bool { config.walkBackAutoUnlockEnabled = b; applied.append(k) }
                 case "sleepmodekeepbleawake": if let b = v as? Bool { config.sleepModeKeepBleAwake = b; applied.append(k) }
                 case "sleepmodelocksscreen": if let b = v as? Bool { config.sleepModeLocksScreen = b; applied.append(k) }
-                case "sleepmodeautounlockonwake": if let b = v as? Bool { config.sleepModeAutoUnlockOnWake = b; applied.append(k) }
-                case "agentmcpenabled": if let b = v as? Bool { config.agentMcpEnabled = b; applied.append(k) }
-                case "agentmcpport": if let i = (v as? Int) ?? (v as? NSNumber)?.intValue { config.agentMcpPort = max(1024, min(65535, i)); applied.append(k) }
-                case "agentallowlock": if let b = v as? Bool { config.agentAllowLock = b; applied.append(k) }
-                case "agentallowunlock": if let b = v as? Bool { config.agentAllowUnlock = b; applied.append(k) }
                 default:
                     return (false, ["ok": false, "error": "unsupported_config_field", "field": k])
                 }
@@ -2496,6 +2627,46 @@ func runSelfTest() -> Int32 {
     expect(DeskPresenceDaemon.shouldExitSleepModeOnRemoteClear(sleepModeActive: true, sleepModeFromRemote: false, prevRemote: true),
            "Exit local sleep mode when Pixel toggles sleep_flag true->false")
 
+    // 2c) Unlock policy: Sleep Mode exit only auto-unlocks for the phone's own beacon at the desk; API/CLI sources are wake-only
+    typealias D = DeskPresenceDaemon
+    let skipAgent: String? = D.sleepExitUnlockSkipReason(source: "agent_mcp", autoUnlockOnWake: true, phoneInUnlockRange: true, phoneUnlocked: true)
+    expect(skipAgent == "source_not_phone", "Sleep Mode exit via agent API never auto-unlocks")
+    let skipCli: String? = D.sleepExitUnlockSkipReason(source: "local_cli", autoUnlockOnWake: true, phoneInUnlockRange: true, phoneUnlocked: true)
+    expect(skipCli == "source_not_phone", "Sleep Mode exit via queued local command never auto-unlocks")
+    let skipFar: String? = D.sleepExitUnlockSkipReason(source: "pixel_ble", autoUnlockOnWake: true, phoneInUnlockRange: false, phoneUnlocked: true)
+    expect(skipFar == "phone_not_in_proximity", "Sleep Mode exit from a distant phone is wake-only")
+    let skipLocked: String? = D.sleepExitUnlockSkipReason(source: "pixel_ble", autoUnlockOnWake: true, phoneInUnlockRange: true, phoneUnlocked: false)
+    expect(skipLocked == "phone_locked", "Sleep Mode exit from a locked phone is wake-only")
+    let skipOptOut: String? = D.sleepExitUnlockSkipReason(source: "pixel_ble", autoUnlockOnWake: false, phoneInUnlockRange: true, phoneUnlocked: true)
+    let skipNone: String? = D.sleepExitUnlockSkipReason(source: "pixel_ble", autoUnlockOnWake: true, phoneInUnlockRange: true, phoneUnlocked: true)
+    expect(skipOptOut != nil && skipNone == nil,
+           "Sleep Mode exit auto-unlocks only for an unlocked phone at the desk with sleep_mode_auto_unlock_on_wake")
+
+    let rangeStrong: Bool = D.isPhoneInUnlockRange(ageSec: 1.0, hasRssi: true, emaRssi: -65.0, docked: false, unlockRssiDbm: -70.0, deskPresentRssiDbm: -78.0)
+    let rangeDocked: Bool = D.isPhoneInUnlockRange(ageSec: 1.0, hasRssi: true, emaRssi: -75.0, docked: true, unlockRssiDbm: -70.0, deskPresentRssiDbm: -78.0)
+    let rangeWeak: Bool = D.isPhoneInUnlockRange(ageSec: 1.0, hasRssi: true, emaRssi: -75.0, docked: false, unlockRssiDbm: -70.0, deskPresentRssiDbm: -78.0)
+    let rangeStale: Bool = D.isPhoneInUnlockRange(ageSec: 3.0, hasRssi: true, emaRssi: -50.0, docked: true, unlockRssiDbm: -70.0, deskPresentRssiDbm: -78.0)
+    let rangeNever: Bool = D.isPhoneInUnlockRange(ageSec: 9999.0, hasRssi: false, emaRssi: 0.0, docked: false, unlockRssiDbm: -70.0, deskPresentRssiDbm: -78.0)
+    expect(rangeStrong && rangeDocked && !rangeWeak && !rangeStale && !rangeNever,
+           "Unlock proximity needs a fresh verified beacon at unlock strength (or docked at desk strength)")
+
+    let denyWalkFar: String? = D.unlockDenialReason(trigger: .walkBack, phoneInUnlockRange: false, agentAllowUnlock: true, agentUnlockRequiresProximity: false)
+    let denySleepFar: String? = D.unlockDenialReason(trigger: .sleepExit, phoneInUnlockRange: false, agentAllowUnlock: true, agentUnlockRequiresProximity: false)
+    let denyWalkNear: String? = D.unlockDenialReason(trigger: .walkBack, phoneInUnlockRange: true, agentAllowUnlock: false, agentUnlockRequiresProximity: true)
+    expect(denyWalkFar == "phone_not_in_proximity" && denySleepFar == "phone_not_in_proximity" && denyWalkNear == nil,
+           "Walk-back and sleep-exit unlocks always require proximity")
+    let denyAgentOff: String? = D.unlockDenialReason(trigger: .agent, phoneInUnlockRange: true, agentAllowUnlock: false, agentUnlockRequiresProximity: true)
+    let denyAgentFar: String? = D.unlockDenialReason(trigger: .agent, phoneInUnlockRange: false, agentAllowUnlock: true, agentUnlockRequiresProximity: true)
+    let denyAgentNear: String? = D.unlockDenialReason(trigger: .agent, phoneInUnlockRange: true, agentAllowUnlock: true, agentUnlockRequiresProximity: true)
+    let denyAgentOptOut: String? = D.unlockDenialReason(trigger: .agent, phoneInUnlockRange: false, agentAllowUnlock: true, agentUnlockRequiresProximity: false)
+    expect(denyAgentOff == "unlock_disabled_by_guardrail" && denyAgentFar == "phone_not_in_proximity" && denyAgentNear == nil && denyAgentOptOut == nil,
+           "Agent unlock needs the on-disk opt-in and, by default, proximity")
+    let fileOnlyAll: Bool = D.fileOnlyConfigKeys.allSatisfy { D.isFileOnlyConfigKey($0) }
+    let fileOnlyStyles: Bool = D.isFileOnlyConfigKey("AgentAllowUnlock") && D.isFileOnlyConfigKey("agentMcpEnabled")
+    let mutableOverlap: Bool = D.mutableConfigKeys.contains(where: { D.isFileOnlyConfigKey($0) })
+    expect(fileOnlyAll && fileOnlyStyles && !mutableOverlap,
+           "Guardrail keys are file-only in every key style and absent from the mutable allow-list")
+
     // 3) CRITICAL: Verify buildKeyboardMapSafe() from a BACKGROUND thread does NOT SIGTRAP on macOS 15–27
     final class MapBox: @unchecked Sendable {
         let lock = NSLock()
@@ -2602,6 +2773,51 @@ func runSelfTest() -> Int32 {
         let (uCode, uTxt) = httpCall(method: "POST", path: "/mcp", body: #"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"presence_power_action","arguments":{"action":"unlock","confirm":true}}}"#)
         expect(uCode == 200 && uTxt.contains("unlock_disabled_by_guardrail"),
                "presence_power_action(unlock) blocked by default agent_allow_unlock=false guardrail")
+
+        // Guardrails are file-only: no API caller may lift its own gates through presence_config.
+        func callTool(_ name: String, _ argsJson: String) -> String {
+            let body = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"" + name + "\",\"arguments\":" + argsJson + "}}"
+            return httpCall(method: "POST", path: "/mcp", body: body).1
+        }
+        var allFileOnlyRejected = true
+        let fileOnlyProbes: [(String, String)] = [
+            ("agent_allow_unlock", "true"), ("agentAllowUnlock", "true"), ("AgentAllowLock", "true"),
+            ("agent_mcp_enabled", "false"), ("agent_mcp_port", "20000"), ("agent_unlock_requires_proximity", "false"),
+            ("walk_back_auto_unlock_enabled", "false"), ("sleep_mode_auto_unlock_on_wake", "false")
+        ]
+        for (key, val) in fileOnlyProbes {
+            let txt = callTool("presence_config", "{\"action\":\"set\",\"updates\":{\"node_name\":\"changed-by-api\",\"" + key + "\":" + val + "}}")
+            if !txt.contains("guardrail_file_only") { allFileOnlyRejected = false }
+        }
+        let cfgAfter = testDaemon.getSanitizedConfigDict()
+        let unlockStillOff: Bool = (cfgAfter["agent_allow_unlock"] as? Bool ?? true) == false
+        let mcpStillOn: Bool = cfgAfter["agent_mcp_enabled"] as? Bool ?? false
+        let proximityStillOn: Bool = cfgAfter["agent_unlock_requires_proximity"] as? Bool ?? false
+        let walkBackUnlockKept: Bool = cfgAfter["walk_back_auto_unlock_enabled"] as? Bool ?? false
+        let sleepUnlockKept: Bool = cfgAfter["sleep_mode_auto_unlock_on_wake"] as? Bool ?? false
+        let nodeNameKept: Bool = (cfgAfter["node_name"] as? String ?? "") == "mac-workstation"
+        let gatesUntouched: Bool = unlockStillOff && mcpStillOn && proximityStillOn && walkBackUnlockKept && sleepUnlockKept && nodeNameKept
+        expect(allFileOnlyRejected && gatesUntouched,
+               "presence_config(set) rejects every file-only guardrail key and applies nothing from the request")
+        let (rcCode, rcTxt) = httpCall(method: "POST", path: "/api/v1/config", body: #"{"action":"set","updates":{"agent_allow_unlock":true}}"#)
+        let restUnlockStillOff: Bool = (testDaemon.getSanitizedConfigDict()["agent_allow_unlock"] as? Bool ?? true) == false
+        expect(rcCode != 200 && rcTxt.contains("guardrail_file_only") && restUnlockStillOff,
+               "POST /api/v1/config cannot enable agent_allow_unlock")
+        let tunableTxt = callTool("presence_config", #"{"action":"set","updates":{"walk_back_wake_enabled":true}}"#)
+        expect(tunableTxt.contains("applied") && !tunableTxt.contains("guardrail_file_only"),
+               "presence_config(set) still accepts allow-listed tunables")
+
+        // Agent unlock stays gated by proximity even after the on-disk opt-in.
+        var optInCfg = testCfg
+        optInCfg.agentAllowUnlock = true
+        testDaemon.configureForSelfTest(config: optInCfg, secret: sec)
+        expect(callTool("presence_power_action", #"{"action":"unlock","confirm":true}"#).contains("phone_not_in_proximity"),
+               "presence_power_action(unlock) denied without a fresh verified phone beacon at unlock range")
+        optInCfg.agentUnlockRequiresProximity = false
+        testDaemon.configureForSelfTest(config: optInCfg, secret: sec)
+        expect(callTool("presence_power_action", #"{"action":"unlock","confirm":true}"#).contains("triggered"),
+               "presence_power_action(unlock) honours on-disk agent_unlock_requires_proximity=false opt-out")
+        testDaemon.configureForSelfTest(config: testCfg, secret: sec)
     }
 
     print(failures == 0 ? "ALL MACOS SELF-TESTS PASSED." : "FAILED \(failures) CHECK(S).")

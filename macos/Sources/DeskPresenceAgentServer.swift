@@ -711,7 +711,7 @@ final class DeskPresenceAgentServer: @unchecked Sendable {
                         "rearm_weak_hold_sec": ["type": "number"]
                     ]),
             toolDef(name: "presence_power_action", title: "Execute Workstation Power / Lock Action",
-                    desc: "Lock screen, turn displays off, wake displays, or unlock workstation (unlock strictly requires agent_allow_unlock=true AND confirm=true).",
+                    desc: "Lock screen, turn displays off, wake displays, or unlock workstation (unlock requires the on-disk opt-in agent_allow_unlock=true, confirm=true, and by default the phone at the desk).",
                     props: [
                         "action": ["type": "string", "enum": ["lock", "display_off", "wake", "unlock"]],
                         "confirm": ["type": "boolean"]
@@ -736,7 +736,7 @@ final class DeskPresenceAgentServer: @unchecked Sendable {
                         "max_bucket_skew": ["type": "integer", "minimum": 0, "maximum": 5]
                     ], readOnly: true),
             toolDef(name: "presence_config", title: "Read or Update Non-Secret Configuration",
-                    desc: "Read sanitized ~/.config/desk-presence/config.json (secrets redacted) or update non-secret daemon & guardrail settings.",
+                    desc: "Read sanitized ~/.config/desk-presence/config.json (secrets redacted) or update allow-listed non-security tunables. Security guardrails (agent_*, auto-unlock switches) are file-only and rejected with guardrail_file_only.",
                     props: [
                         "action": ["type": "string", "enum": ["get", "set"]],
                         "updates": ["type": "object"]

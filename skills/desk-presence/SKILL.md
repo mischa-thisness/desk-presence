@@ -32,6 +32,6 @@ Use this skill whenever the user wants to inspect desk proximity status, toggle 
 
 ## Safety Guardrails
 
-- **Never Bypass Unlock Guardrails:** `presence_power_action(action="unlock")` requires both `"agent_allow_unlock": true` in `~/.config/desk-presence/config.json` (default `false`) AND explicit `"confirm": true`. Never enable `agent_allow_unlock` or call `unlock` unless the user explicitly asked for it.
+- **Never Bypass Unlock Guardrails:** `presence_power_action(action="unlock")` requires both `"agent_allow_unlock": true` in `~/.config/desk-presence/config.json` (default `false`) AND explicit `"confirm": true`. The opt-in and every other security guardrail (`agent_*`, `walk_back_auto_unlock_enabled`, `sleep_mode_auto_unlock_on_wake`) are file-only: `presence_config` rejects them with `guardrail_file_only`, so never try to change them and never ask the user to do so on your own initiative. Unlock additionally needs the phone at the desk (`phone_not_in_proximity` otherwise). Never call `unlock` unless the user explicitly asked for it.
 - **Zero Secret Leakage:** Never read, print, or attempt to mutate `secret.hex`, Windows DPAPI `cred.dpapi`, macOS Keychain passwords, or `agent_remote_token`. `presence://config` redacts all sensitive fields automatically.
 - **Preserve Hysteresis:** Always confirm `lock_rssi_dbm` is strictly weaker (more negative) than `unlock_rssi_dbm` before writing thresholds.

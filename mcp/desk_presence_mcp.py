@@ -97,6 +97,7 @@ CONFIG_KEY_MAP: Dict[str, Tuple[str, str, Any]] = {
     "agent_mcp_port": ("agentMcpPort", "AgentMcpPort", DEFAULT_PORT),
     "agent_allow_lock": ("agentAllowLock", "AgentAllowLock", True),
     "agent_allow_unlock": ("agentAllowUnlock", "AgentAllowUnlock", False),
+    "agent_unlock_requires_proximity": ("agentUnlockRequiresProximity", "AgentUnlockRequiresProximity", True),
     "agent_remote_token": ("agentRemoteToken", "AgentRemoteToken", ""),
 }
 
@@ -119,20 +120,30 @@ THRESHOLD_KEYS = (
     "rearm_weak_hold_sec",
 )
 
+# The only keys presence_config(action=set) accepts (explicit allow-list of tunables).
 MUTABLE_CONFIG_KEYS = {
     "node_name",
     "enabled",
     "walk_away_lock_enabled",
     "walk_back_wake_enabled",
-    "walk_back_auto_unlock_enabled",
     "sleep_mode_keep_ble_awake",
     "sleep_mode_locks_screen",
-    "sleep_mode_auto_unlock_on_wake",
+}
+
+# Security gates that can only be changed by editing config.json on disk. They are never writable
+# through presence_config / POST /api/v1/config, so an API caller cannot lift its own guardrails.
+FILE_ONLY_CONFIG_KEYS = (
+    "agent_allow_unlock",
+    "agent_allow_lock",
     "agent_mcp_enabled",
     "agent_mcp_port",
-    "agent_allow_lock",
-    "agent_allow_unlock",
-}
+    "agent_unlock_requires_proximity",
+    "walk_back_auto_unlock_enabled",
+    "sleep_mode_auto_unlock_on_wake",
+)
+
+# Maximum age of the last verified phone beacon for it to count as "at the desk" for an unlock.
+UNLOCK_FRESH_PACKET_SEC = 2.5
 
 SECRET_FIELD_FRAGMENTS = ("token", "secret", "password", "passphrase", "private_key", "dpapi")
 
@@ -350,6 +361,54 @@ def _load_secret_bytes() -> Optional[bytes]:
         return None
 
 
+def cfg_flag(cfg: Dict[str, Any], key: str) -> bool:
+    """Reads a boolean config flag strictly: anything that is not a JSON boolean falls back to the
+    built-in default, so a hand-edited "false" string can never switch a guardrail on."""
+    default = bool(CONFIG_KEY_MAP[key][2])
+    val = cfg.get(key, default)
+    return val if isinstance(val, bool) else default
+
+
+def is_phone_in_unlock_range(age_sec: float, has_rssi: bool, ema_rssi: float, docked: bool,
+                             unlock_rssi_dbm: float, desk_present_rssi_dbm: float) -> bool:
+    """Proximity predicate shared with the native daemons: a fresh verified phone beacon at unlock
+    strength (or docked at desk strength)."""
+    return (
+        age_sec <= UNLOCK_FRESH_PACKET_SEC
+        and has_rssi
+        and (ema_rssi >= unlock_rssi_dbm or (docked and ema_rssi >= desk_present_rssi_dbm))
+    )
+
+
+def unlock_denial_reason(agent_allow_unlock: bool, requires_proximity: bool, phone_in_unlock_range: bool) -> Optional[str]:
+    """Agent unlock policy (same as the daemons): None when allowed, otherwise the denial reason."""
+    if not agent_allow_unlock:
+        return "unlock_disabled_by_guardrail"
+    if requires_proximity and not phone_in_unlock_range:
+        return "phone_not_in_proximity"
+    return None
+
+
+def _live_phone_in_unlock_range(cfg: Dict[str, Any]) -> bool:
+    """Best-effort proximity from the daemon's live status.json (the fallback has no BLE radio)."""
+    live, status_age = _read_status_file()
+    px = live.get("pixel") if isinstance(live, dict) else None
+    if not isinstance(px, dict) or status_age < 0 or px.get("seen") is not True:
+        return False
+    try:
+        age_ms = float(px.get("age_ms", -1))
+        ema = float(px.get("ema_rssi", -127.0))
+        unlock_rssi = float(cfg.get("unlock_rssi_dbm", -70.0))
+        desk_rssi = float(cfg.get("desk_present_rssi_dbm", -78.0))
+    except (TypeError, ValueError):
+        return False
+    if age_ms < 0:
+        return False
+    return is_phone_in_unlock_range(
+        age_ms / 1000.0 + status_age, True, ema, px.get("wireless_docked") is True, unlock_rssi, desk_rssi
+    )
+
+
 def redact_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     for k, v in cfg.items():
@@ -359,6 +418,7 @@ def redact_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
         else:
             out[k] = v
     out["secret_hex"] = "***NEVER_EXPOSED***"
+    out["file_only_keys"] = list(FILE_ONLY_CONFIG_KEYS)
     out["config_path"] = "~/.config/desk-presence/config.json"
     out["resolved_node_name"] = resolve_node_name(cfg)
     return out
@@ -682,10 +742,11 @@ def standalone_status(include_peers: bool = True) -> Dict[str, Any]:
         }),
         "thresholds": _thresholds_view(cfg),
         "agent_guardrails": {
-            "agent_mcp_enabled": bool(cfg.get("agent_mcp_enabled", True)),
+            "agent_mcp_enabled": cfg_flag(cfg, "agent_mcp_enabled"),
             "agent_mcp_port": effective_port(cfg),
-            "agent_allow_lock": bool(cfg.get("agent_allow_lock", True)),
-            "agent_allow_unlock": bool(cfg.get("agent_allow_unlock", False)),
+            "agent_allow_lock": cfg_flag(cfg, "agent_allow_lock"),
+            "agent_allow_unlock": cfg_flag(cfg, "agent_allow_unlock"),
+            "agent_unlock_requires_proximity": cfg_flag(cfg, "agent_unlock_requires_proximity"),
             "remote_token_configured": bool(resolved_remote_token(cfg)),
         },
     }
@@ -883,7 +944,7 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
         act = str(args.get("action", "") or "").strip().lower()
         confirm = bool(args.get("confirm", False))
         if act == "lock":
-            if not bool(cfg.get("agent_allow_lock", True)):
+            if not cfg_flag(cfg, "agent_allow_lock"):
                 return False, {"ok": False, "error": "lock_disabled_by_guardrail", "hint": "Set agent_allow_lock=true in config.json."}
             ok, detail = _execute_os_power_action("lock", dry_run=dry_run)
             _append_event(f"agent_power_lock:{detail}")
@@ -893,17 +954,29 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
             _append_event(f"agent_power_{act}:{detail}")
             return ok, {"ok": ok, "action": act, "triggered": ok, "detail": detail}
         if act == "unlock":
-            if not bool(cfg.get("agent_allow_unlock", False)):
+            if not cfg_flag(cfg, "agent_allow_unlock"):
                 return False, {
                     "ok": False,
                     "error": "unlock_disabled_by_guardrail",
-                    "hint": "Remote/agent unlock is disabled by default. Opt in explicitly by setting agent_allow_unlock=true in ~/.config/desk-presence/config.json and passing confirm=true.",
+                    "hint": "Remote/agent unlock is disabled by default. Opt in by editing agent_allow_unlock=true in ~/.config/desk-presence/config.json on disk (it cannot be set over the API) and pass confirm=true.",
                 }
             if not confirm:
                 return False, {
                     "ok": False,
                     "error": "confirmation_required",
                     "hint": "Pass confirm=true explicitly to execute workstation unlock.",
+                }
+            denied = unlock_denial_reason(
+                True,
+                cfg_flag(cfg, "agent_unlock_requires_proximity"),
+                _live_phone_in_unlock_range(cfg),
+            )
+            if denied:
+                _append_event(f"agent_power_unlock_denied:{denied}")
+                return False, {
+                    "ok": False,
+                    "error": denied,
+                    "hint": "Agent unlock needs a fresh verified phone beacon at unlock range. agent_unlock_requires_proximity can only be changed in config.json on disk.",
                 }
             ok, detail = _execute_os_power_action("unlock", dry_run=dry_run)
             _append_event(f"agent_power_unlock:{detail}")
@@ -968,7 +1041,8 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
         if not isinstance(updates, dict) or not updates:
             return False, {"ok": False, "error": "missing_updates"}
         applied: List[str] = []
-        for k, v in updates.items():
+        # Validate every key before touching the config so a rejected request changes nothing.
+        for k in updates:
             kl = str(k).lower()
             if any(frag in kl for frag in SECRET_FIELD_FRAGMENTS):
                 return False, {
@@ -978,11 +1052,19 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
                     "hint": "Edit tokens/secrets directly on disk in ~/.config/desk-presence/; never mutate secrets over MCP.",
                 }
             sk = _NORM_TO_SNAKE.get(str(k).replace("_", "").lower())
+            if sk in FILE_ONLY_CONFIG_KEYS:
+                _append_event(f"agent_config_rejected:guardrail_file_only:{sk}")
+                return False, {
+                    "ok": False,
+                    "error": "guardrail_file_only",
+                    "field": k,
+                    "hint": "Security guardrails can only be changed by editing ~/.config/desk-presence/config.json on disk; they are never writable over MCP/REST.",
+                }
             if not sk or sk not in MUTABLE_CONFIG_KEYS:
                 return False, {"ok": False, "error": "unsupported_config_field", "field": k}
-            if sk == "agent_mcp_port":
-                cfg[sk] = max(1024, min(65535, int(v)))
-            elif sk == "node_name":
+        for k, v in updates.items():
+            sk = _NORM_TO_SNAKE[str(k).replace("_", "").lower()]
+            if sk == "node_name":
                 cfg[sk] = str(v)
             else:
                 cfg[sk] = bool(v)
@@ -1130,7 +1212,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     _tool(
         "presence_power_action",
         "Execute Workstation Power / Lock Action",
-        "Lock workstation, turn displays off, wake displays, or unlock workstation (unlock strictly requires agent_allow_unlock=true AND confirm=true).",
+        "Lock workstation, turn displays off, wake displays, or unlock workstation (unlock requires the on-disk opt-in agent_allow_unlock=true, confirm=true, and by default the phone at the desk).",
         {
             "action": {"type": "string", "enum": ["lock", "display_off", "wake", "unlock"]},
             "confirm": {"type": "boolean"},
@@ -1169,7 +1251,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     _tool(
         "presence_config",
         "Read or Update Non-Secret Configuration",
-        "Read sanitized ~/.config/desk-presence/config.json (secrets redacted) or update non-secret daemon & guardrail settings.",
+        "Read sanitized ~/.config/desk-presence/config.json (secrets redacted) or update allow-listed non-security tunables. Security guardrails (agent_*, auto-unlock switches) are file-only and rejected with guardrail_file_only.",
         {
             "action": {"type": "string", "enum": ["get", "set"]},
             "updates": {"type": "object"},
@@ -1229,7 +1311,7 @@ def build_agent_manifest(port: int) -> Dict[str, Any]:
             "transport": "streamable-http",
             "endpoint": f"http://127.0.0.1:{port}/mcp",
             "protocol_versions": sorted(SUPPORTED_PROTOCOLS),
-            "enabled": bool(cfg.get("agent_mcp_enabled", True)),
+            "enabled": cfg_flag(cfg, "agent_mcp_enabled"),
         },
         "rest": {
             "openapi": f"http://127.0.0.1:{port}/openapi.json",
@@ -1458,7 +1540,7 @@ def _make_http_handler(session_id: str):
                 self._send_json(200, build_openapi_schema(port))
                 return
 
-            if not bool(load_config().get("agent_mcp_enabled", True)):
+            if not cfg_flag(load_config(), "agent_mcp_enabled"):
                 self._send_json(503, {"ok": False, "error": "agent_mcp_disabled", "hint": "Set agent_mcp_enabled=true in ~/.config/desk-presence/config.json."})
                 return
 
@@ -1527,7 +1609,7 @@ def _make_http_handler(session_id: str):
         def do_POST(self) -> None:
             if not self._authorize():
                 return
-            if not bool(load_config().get("agent_mcp_enabled", True)):
+            if not cfg_flag(load_config(), "agent_mcp_enabled"):
                 self._send_json(503, {"ok": False, "error": "agent_mcp_disabled", "hint": "Set agent_mcp_enabled=true in ~/.config/desk-presence/config.json."})
                 return
             raw = self._read_body()
@@ -1743,6 +1825,51 @@ def run_self_test() -> int:
 
             ok_ul, ul_res = execute_standalone_tool("presence_power_action", {"action": "unlock", "confirm": True})
             expect((not ok_ul) and ul_res.get("error") == "unlock_disabled_by_guardrail", "presence_power_action(unlock) blocked when agent_allow_unlock=false")
+            # Guardrails are file-only: no API caller may lift its own gates through presence_config.
+            all_file_only_rejected = True
+            for gk, gv in (("agent_allow_unlock", True), ("agentAllowUnlock", True), ("AgentAllowLock", True),
+                           ("agent_mcp_enabled", False), ("agent_mcp_port", 20000), ("agent_unlock_requires_proximity", False),
+                           ("walk_back_auto_unlock_enabled", False), ("sleep_mode_auto_unlock_on_wake", False)):
+                ok_g, res_g = execute_standalone_tool("presence_config", {"action": "set", "updates": {"node_name": "changed-by-api", gk: gv}})
+                if ok_g or res_g.get("error") != "guardrail_file_only":
+                    all_file_only_rejected = False
+            cfg_after = load_config()
+            expect(all_file_only_rejected and cfg_after["agent_allow_unlock"] is False and cfg_after["agent_mcp_enabled"] is True
+                   and cfg_after["agent_unlock_requires_proximity"] is True and cfg_after["walk_back_auto_unlock_enabled"] is True
+                   and cfg_after["sleep_mode_auto_unlock_on_wake"] is True and cfg_after["node_name"] == "test-workstation",
+                   "presence_config(set) rejects every file-only guardrail key and applies nothing from the request")
+            expect(not (MUTABLE_CONFIG_KEYS & set(FILE_ONLY_CONFIG_KEYS)) and "agent_allow_unlock" not in MUTABLE_CONFIG_KEYS,
+                   "guardrail keys are absent from the mutable allow-list")
+            ok_ul2, ul_res2 = execute_standalone_tool("presence_power_action", {"action": "unlock", "confirm": True})
+            expect((not ok_ul2) and ul_res2.get("error") == "unlock_disabled_by_guardrail",
+                   "presence_power_action(unlock) still blocked after rejected presence_config attempts")
+
+            # Agent unlock stays gated by proximity even after the on-disk opt-in.
+            def _edit_config_on_disk(**changes: Any) -> None:
+                raw_cfg = json.loads((td_path / "config.json").read_text(encoding="utf-8"))
+                raw_cfg.update(changes)
+                (td_path / "config.json").write_text(json.dumps(raw_cfg, indent=2), encoding="utf-8")
+
+            _edit_config_on_disk(agent_allow_unlock=True)
+            ok_ul3, ul_res3 = execute_standalone_tool("presence_power_action", {"action": "unlock", "confirm": True})
+            expect((not ok_ul3) and ul_res3.get("error") == "phone_not_in_proximity",
+                   "presence_power_action(unlock) denied without a fresh verified phone beacon at unlock range")
+            _edit_config_on_disk(agent_unlock_requires_proximity=False)
+            ok_ul4, ul_res4 = execute_standalone_tool("presence_power_action", {"action": "unlock", "confirm": True})
+            expect(ok_ul4 and ul_res4.get("triggered") is True,
+                   "presence_power_action(unlock) honours on-disk agent_unlock_requires_proximity=false opt-out (dry-run)")
+            _edit_config_on_disk(agent_allow_unlock="false", agent_unlock_requires_proximity=True)
+            ok_ul5, ul_res5 = execute_standalone_tool("presence_power_action", {"action": "unlock", "confirm": True})
+            expect((not ok_ul5) and ul_res5.get("error") == "unlock_disabled_by_guardrail",
+                   "non-boolean agent_allow_unlock in config.json never enables unlock")
+            _edit_config_on_disk(agent_allow_unlock=False)
+            expect(is_phone_in_unlock_range(1.0, True, -65.0, False, -70.0, -78.0)
+                   and is_phone_in_unlock_range(1.0, True, -75.0, True, -70.0, -78.0)
+                   and not is_phone_in_unlock_range(1.0, True, -75.0, False, -70.0, -78.0)
+                   and not is_phone_in_unlock_range(3.0, True, -50.0, True, -70.0, -78.0)
+                   and not is_phone_in_unlock_range(9999.0, False, 0.0, False, -70.0, -78.0),
+                   "unlock proximity needs a fresh verified beacon at unlock strength (or docked at desk strength)")
+
             ok_lk, lk_res = execute_standalone_tool("presence_power_action", {"action": "lock"})
             expect(ok_lk and lk_res.get("triggered") is True, "presence_power_action(lock) succeeds in dry-run")
 
@@ -1825,7 +1952,7 @@ def run_self_test() -> int:
                            "HTTP POST /mcp returns structuredContent + Mcp-Session-Id")
 
                 # Kill switch test (agent_mcp_enabled: false -> 503)
-                execute_standalone_tool("presence_config", {"action": "set", "updates": {"agent_mcp_enabled": False}})
+                _edit_config_on_disk(agent_mcp_enabled=False)
                 ks_code = 0
                 try:
                     urllib.request.urlopen(f"{base}/api/v1/status", timeout=5)

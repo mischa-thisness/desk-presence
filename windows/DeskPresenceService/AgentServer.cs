@@ -820,7 +820,7 @@ public sealed class AgentServer : IDisposable
                 ["rearm_weak_hold_sec"] = new JsonObject { ["type"] = "number" }
             }),
         ToolDef("presence_power_action", "Execute Workstation Power / Lock Action",
-            "Lock workstation, turn displays off, wake displays, or unlock workstation (unlock strictly requires agent_allow_unlock=true AND confirm=true).",
+            "Lock workstation, turn displays off, wake displays, or unlock workstation (unlock requires the on-disk opt-in agent_allow_unlock=true, confirm=true, and by default the phone at the desk).",
             new JsonObject
             {
                 ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("lock", "display_off", "wake", "unlock") },
@@ -851,7 +851,7 @@ public sealed class AgentServer : IDisposable
             },
             readOnly: true),
         ToolDef("presence_config", "Read or Update Non-Secret Configuration",
-            "Read sanitized ~/.config/desk-presence/config.json (secrets redacted) or update non-secret daemon & guardrail settings.",
+            "Read sanitized ~/.config/desk-presence/config.json (secrets redacted) or update allow-listed non-security tunables. Security guardrails (agent_*, auto-unlock switches) are file-only and rejected with guardrail_file_only.",
             new JsonObject
             {
                 ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("get", "set") },
