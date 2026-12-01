@@ -1,7 +1,9 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -17,8 +19,9 @@ namespace DeskPresence;
 ///   - POST /api/v1/{tool/&lt;name&gt;|sleep-mode|pause|thresholds|power|peers|verify-packet|config}
 ///   - GET  /openapi.json (OpenAPI 3.1.0 schema)
 ///   - GET  /.well-known/agent.json (machine-readable agent discovery manifest)
-/// Security: loopback-only by default, browser Origin: CSRF block (403), Cache-Control: no-store,
-/// optional constant-time Bearer token auth, master agent_mcp_enabled kill switch, secret redaction.
+/// Security: loopback-only by default, per-install Bearer token required on every route (401 otherwise,
+/// loopback included), browser Origin: CSRF block (403), Cache-Control: no-store, constant-time token
+/// comparison, master agent_mcp_enabled kill switch, secret redaction.
 /// </summary>
 public sealed class AgentServer : IDisposable
 {
@@ -106,26 +109,141 @@ public sealed class AgentServer : IDisposable
         return CryptographicOperations.FixedTimeEquals(ab, bb);
     }
 
+    public const string AgentTokenFileName = "agent_token";
+    public const string AgentTokenDisplayPath = "~/.config/desk-presence/agent_token";
+    public const string AgentTokenPlaceholder = "REPLACE_WITH_CONTENTS_OF_agent_token";
+    private const string UnauthorizedJson =
+        "{\"ok\":false,\"error\":\"unauthorized\",\"hint\":\"Send 'Authorization: Bearer <token>' with the per-install token stored in "
+        + AgentTokenDisplayPath + " (the bundled stdio proxy mcp/desk_presence_mcp.py does this automatically).\"}";
+
+    /// <summary>
+    /// Every request must carry a Bearer token, loopback included: being able to open a TCP connection to
+    /// 127.0.0.1 does not identify the caller (other accounts, services, WSL and sandboxed processes can too).
+    /// Loopback peers may present the per-install token (agent_token file, readable by the owning user only)
+    /// or the configured agent_remote_token; non-loopback peers must present agent_remote_token.
+    /// </summary>
     public static bool AuthorizeRequest(IPAddress remoteIp, string? bearerToken)
     {
-        string expected = Program.GetAgentRemoteToken();
-        if (IPAddress.IsLoopback(remoteIp))
-        {
-            // Loopback is trusted by default; if a caller explicitly supplies an Authorization header
-            // while a token is configured, verify it in constant time.
-            if (!string.IsNullOrEmpty(expected) && !string.IsNullOrEmpty(bearerToken))
-                return ConstantTimeEquals(bearerToken.Trim(), expected);
-            return true;
-        }
-        if (string.IsNullOrEmpty(expected) || string.IsNullOrEmpty(bearerToken))
-            return false;
-        return ConstantTimeEquals(bearerToken.Trim(), expected);
+        string provided = bearerToken?.Trim() ?? "";
+        if (provided.Length == 0) return false;
+
+        string remote = Program.GetAgentRemoteToken();
+        bool remoteOk = !string.IsNullOrEmpty(remote) && ConstantTimeEquals(provided, remote);
+        if (!IPAddress.IsLoopback(remoteIp)) return remoteOk;
+        if (remoteOk) return true;
+
+        string local = Program.GetAgentLocalToken();
+        if (!string.IsNullOrEmpty(local) && ConstantTimeEquals(provided, local)) return true;
+
+        // The token file may have been replaced since it was loaded (rotation); re-read it at most every few seconds.
+        local = Program.GetAgentLocalToken(reloadFromDisk: true);
+        return !string.IsNullOrEmpty(local) && ConstantTimeEquals(provided, local);
     }
 
-    public static string FormatMcpClientConfig(string client = "http", int port = DefaultPort)
+    public static bool IsWellFormedAgentToken(string? token)
+    {
+        if (token == null || token.Length < 32 || token.Length > 128) return false;
+        foreach (char ch in token)
+        {
+            if (!(char.IsAsciiLetterOrDigit(ch) || ch == '-' || ch == '_')) return false;
+        }
+        return true;
+    }
+
+    /// <summary>Reads the per-install token from <paramref name="configDir"/>; returns "" when it is missing or malformed.</summary>
+    public static string ReadAgentToken(string configDir)
+    {
+        try
+        {
+            string path = Path.Combine(configDir, AgentTokenFileName);
+            var fi = new FileInfo(path);
+            if (!fi.Exists || fi.Length > 256 || fi.LinkTarget != null) return "";
+            string txt = File.ReadAllText(path, Encoding.ASCII).Trim();
+            return IsWellFormedAgentToken(txt) ? txt : "";
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    private static FileSecurity BuildOwnerOnlyFileSecurity()
+    {
+        var sec = new FileSecurity();
+        sec.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        var sids = new List<SecurityIdentifier>
+        {
+            new(WellKnownSidType.LocalSystemSid, null),
+            new(WellKnownSidType.BuiltinAdministratorsSid, null)
+        };
+        using (var me = WindowsIdentity.GetCurrent())
+        {
+            if (me.User != null) sids.Add(me.User);
+        }
+        foreach (var sid in sids)
+            sec.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl, AccessControlType.Allow));
+        return sec;
+    }
+
+    /// <summary>
+    /// Returns the per-install control-plane token, creating <c>agent_token</c> (256 random bits, hex) on first use.
+    /// The file is created with a protected ACL that grants only the owning user, SYSTEM and Administrators,
+    /// so other accounts on the machine cannot read it. The token is never logged.
+    /// Returns "" when no token can be stored; the server then rejects every request (fails closed).
+    /// </summary>
+    public static string LoadOrCreateAgentToken(string configDir)
+    {
+        string path = Path.Combine(configDir, AgentTokenFileName);
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            string existing = ReadAgentToken(configDir);
+            if (existing.Length > 0)
+            {
+                // Re-assert the owner-only ACL in case the file was copied or restored with inherited permissions.
+                try { new FileInfo(path).SetAccessControl(BuildOwnerOnlyFileSecurity()); } catch { }
+                return existing;
+            }
+
+            try
+            {
+                Directory.CreateDirectory(configDir);
+                if (File.Exists(path))
+                {
+                    // Another process may be writing it right now; give it a moment before replacing a bad file.
+                    if (attempt == 0) { Thread.Sleep(150); continue; }
+                    File.Delete(path);
+                }
+                string token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+                byte[] bytes = Encoding.ASCII.GetBytes(token + "\n");
+                using (var fs = new FileInfo(path).Create(FileMode.CreateNew, FileSystemRights.Read | FileSystemRights.Write,
+                           FileShare.None, 4096, FileOptions.None, BuildOwnerOnlyFileSecurity()))
+                {
+                    fs.Write(bytes, 0, bytes.Length);
+                }
+                return token;
+            }
+            catch
+            {
+                // Lost a creation race or the directory is not writable: loop and re-read.
+                Thread.Sleep(50);
+            }
+        }
+        return ReadAgentToken(configDir);
+    }
+
+    /// <summary>
+    /// MCP client snippet. HTTP clients must send the per-install token; it is only embedded when
+    /// <paramref name="token"/> is supplied (--include-token), otherwise a placeholder is printed so the
+    /// secret does not end up in terminal scrollback or logs by default.
+    /// </summary>
+    public static string FormatMcpClientConfig(string client = "http", int port = DefaultPort, string? token = null)
     {
         string c = (client ?? "http").Trim().ToLowerInvariant();
         string url = $"http://127.0.0.1:{port}/mcp";
+        JsonObject AuthHeaders() => new()
+        {
+            ["Authorization"] = "Bearer " + (string.IsNullOrEmpty(token) ? AgentTokenPlaceholder : token)
+        };
         JsonObject obj = c switch
         {
             "vscode" => new JsonObject
@@ -135,7 +253,8 @@ public sealed class AgentServer : IDisposable
                     ["desk-presence"] = new JsonObject
                     {
                         ["type"] = "http",
-                        ["url"] = url
+                        ["url"] = url,
+                        ["headers"] = AuthHeaders()
                     }
                 }
             },
@@ -156,7 +275,8 @@ public sealed class AgentServer : IDisposable
                 {
                     ["desk-presence"] = new JsonObject
                     {
-                        ["url"] = url
+                        ["url"] = url,
+                        ["headers"] = AuthHeaders()
                     }
                 }
             }
@@ -309,9 +429,11 @@ public sealed class AgentServer : IDisposable
                     bearer = authHdr["Bearer ".Length..].Trim();
                 }
 
+                // Authentication gates every route (discovery, OpenAPI, MCP, REST and SSE), loopback included.
                 if (!AuthorizeRequest(remoteIp, bearer))
                 {
-                    await WriteJsonAsync(stream, 401, "{\"ok\":false,\"error\":\"unauthorized\"}", null, ct).ConfigureAwait(false);
+                    await WriteJsonAsync(stream, 401, UnauthorizedJson,
+                        new Dictionary<string, string> { ["WWW-Authenticate"] = "Bearer realm=\"desk-presence\"" }, ct).ConfigureAwait(false);
                     return;
                 }
 
@@ -470,7 +592,7 @@ public sealed class AgentServer : IDisposable
     public Task<(int StatusCode, string ContentType, byte[] Body, Dictionary<string, string>? ExtraHeaders)> HandleHttpAsync(
         string method, string routeKey, string queryString, byte[] body)
     {
-        // Always serve discovery manifest & OpenAPI schema on loopback even when MCP is toggled off
+        // Discovery manifest & OpenAPI schema are served to authenticated callers even when MCP is toggled off
         if (routeKey == ".well-known/agent.json")
         {
             if (method is not ("GET" or "HEAD"))
@@ -934,6 +1056,8 @@ public sealed class AgentServer : IDisposable
         ["security"] = new JsonObject
         {
             ["loopback_only_default"] = true,
+            ["bearer_token_required"] = true,
+            ["token_file"] = AgentTokenDisplayPath,
             ["rejects_browser_origin"] = true,
             ["cache_control"] = "no-store",
             ["unlock_requires_opt_in_and_confirm"] = true,
@@ -951,6 +1075,19 @@ public sealed class AgentServer : IDisposable
             ["description"] = "Loopback-only REST, SSE, and Streamable HTTP MCP control plane for DeskPresence."
         },
         ["servers"] = new JsonArray(new JsonObject { ["url"] = $"http://127.0.0.1:{_port}" }),
+        ["components"] = new JsonObject
+        {
+            ["securitySchemes"] = new JsonObject
+            {
+                ["bearerAuth"] = new JsonObject
+                {
+                    ["type"] = "http",
+                    ["scheme"] = "bearer",
+                    ["description"] = "Per-install token from " + AgentTokenDisplayPath + " (required on every route, loopback included)."
+                }
+            }
+        },
+        ["security"] = new JsonArray(new JsonObject { ["bearerAuth"] = new JsonArray() }),
         ["paths"] = new JsonObject
         {
             ["/mcp"] = new JsonObject { ["post"] = new JsonObject { ["summary"] = "Streamable HTTP MCP JSON-RPC 2.0 endpoint" } },

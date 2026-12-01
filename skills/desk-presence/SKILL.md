@@ -13,6 +13,7 @@ Use this skill whenever the user wants to inspect desk proximity status, toggle 
    - Connect via Streamable HTTP at `http://127.0.0.1:18431/mcp` (embedded in both macOS `DeskPresence.app` and Windows `DeskPresenceService.exe`), OR stdio via `python3 mcp/desk_presence_mcp.py`.
    - Call `presence_status` (or read `presence://status`) first whenever live proximity or lock state is unknown.
 2. **Local REST API / SSE (Non-MCP Agents):**
+   - Every HTTP request (MCP and REST alike) must send `Authorization: Bearer <token>`, where the token is the content of `~/.config/desk-presence/agent_token`; without it the server answers `401`. Never print, log or store that token anywhere else. The stdio server needs no token.
    - Inspect live schema at `GET http://127.0.0.1:18431/openapi.json` and manifest at `GET http://127.0.0.1:18431/.well-known/agent.json`.
    - Read state via `GET http://127.0.0.1:18431/api/v1/status`, subscribe to live updates via `GET http://127.0.0.1:18431/api/v1/events`, or invoke any tool via `POST http://127.0.0.1:18431/api/v1/tool/<tool_name>`.
 3. **Native CLI Fallback:**

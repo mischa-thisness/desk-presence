@@ -6,7 +6,8 @@ Pure Python 3.9+ stdlib (zero pip packages required). Works on macOS, Windows 11
   1. Stdio MCP (default):
      - Fast Path: Proxies MCP JSON-RPC 2.0 to the embedded Streamable HTTP MCP server inside
        DeskPresence.app (macOS) or DeskPresenceService.exe (Windows) at http://127.0.0.1:18431/mcp
-       (override via DESK_PRESENCE_URL, DESK_PRESENCE_MCP_PORT, and optional DESK_PRESENCE_TOKEN).
+       (override via DESK_PRESENCE_URL, DESK_PRESENCE_MCP_PORT, and optional DESK_PRESENCE_TOKEN). The per-install
+       bearer token every route requires is read from ~/.config/desk-presence/agent_token automatically.
      - Standalone Fallback (daemon closed / headless / Linux): Reads/writes ~/.config/desk-presence/config.json,
        inspects live status.json & events.log, cryptographically verifies HMAC-SHA256 BLE frames,
        and executes safe OS sleep-mode/pause/lock/display actions with identical security guardrails.
@@ -17,7 +18,8 @@ Pure Python 3.9+ stdlib (zero pip packages required). Works on macOS, Windows 11
 Usage:
   python3 mcp/desk_presence_mcp.py                              # Start stdio MCP server
   python3 mcp/desk_presence_mcp.py --http --port 18431          # Start Streamable HTTP MCP + REST + SSE server
-  python3 mcp/desk_presence_mcp.py --print-config http          # Print MCP client JSON snippet
+  python3 mcp/desk_presence_mcp.py --print-config http          # Print MCP client JSON snippet (token placeholder)
+  python3 mcp/desk_presence_mcp.py --print-config http --include-token  # ... with the per-install token embedded
   python3 mcp/desk_presence_mcp.py --self-test                  # Run isolated self-tests (zero mutation to real config)
 """
 from __future__ import annotations
@@ -215,6 +217,82 @@ def effective_port(cfg: Optional[Dict[str, Any]] = None) -> int:
         except Exception:
             pass
     return DEFAULT_PORT
+
+
+AGENT_TOKEN_FILE_NAME = "agent_token"
+AGENT_TOKEN_DISPLAY_PATH = "~/.config/desk-presence/agent_token"
+AGENT_TOKEN_PLACEHOLDER = "REPLACE_WITH_CONTENTS_OF_agent_token"
+_AGENT_TOKEN_CHARS = frozenset("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_")
+
+
+def agent_token_path() -> Path:
+    return config_dir() / AGENT_TOKEN_FILE_NAME
+
+
+def is_well_formed_agent_token(token: Any) -> bool:
+    return isinstance(token, str) and 32 <= len(token) <= 128 and all(ch in _AGENT_TOKEN_CHARS for ch in token)
+
+
+def read_agent_token() -> str:
+    """Per-install control-plane token, or "" when the file is missing, malformed, a symlink or (POSIX) not ours.
+
+    The value is a credential: it is never logged and never returned by any tool, resource or route.
+    """
+    p = agent_token_path()
+    try:
+        st = os.lstat(p)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 256:
+            return ""
+        if os.name == "posix":
+            if st.st_uid != os.getuid():
+                return ""
+            if st.st_mode & 0o077:
+                os.chmod(p, 0o600)
+        token = p.read_text(encoding="ascii").strip()
+    except Exception:
+        return ""
+    return token if is_well_formed_agent_token(token) else ""
+
+
+def load_or_create_agent_token() -> str:
+    """Returns the per-install token, creating agent_token (256 random bits, hex, mode 0600) on first use.
+
+    The native daemons create the same file with the same format, so whichever component starts first wins and
+    the others reuse it. On Windows the file inherits the user-profile ACL (owner, SYSTEM, Administrators); the
+    native daemon additionally pins that ACL. Returns "" when no token can be stored (callers then fail closed).
+    """
+    p = agent_token_path()
+    for attempt in range(3):
+        existing = read_agent_token()
+        if existing:
+            return existing
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            if os.path.lexists(p):
+                # Another process may be writing it right now; give it a moment before replacing a bad file.
+                if attempt == 0:
+                    time.sleep(0.15)
+                    continue
+                os.unlink(p)
+            token = secrets.token_hex(32)
+            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                os.write(fd, (token + "\n").encode("ascii"))
+            finally:
+                os.close(fd)
+            return token
+        except Exception:
+            # Lost a creation race or the directory is not writable: loop and re-read.
+            time.sleep(0.05)
+    return read_agent_token()
+
+
+def _is_loopback_url(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    except Exception:
+        return False
+    return host in ("127.0.0.1", "localhost", "::1")
 
 
 def resolved_remote_token(cfg: Optional[Dict[str, Any]] = None) -> str:
@@ -683,7 +761,11 @@ def proxy_to_desktop_mcp(raw_line: str) -> Optional[Tuple[int, str]]:
     if os.environ.get("DESK_PRESENCE_STANDALONE", "").strip() == "1":
         return None
     base_url = desktop_mcp_base_url()
+    # An explicit DESK_PRESENCE_TOKEN wins (remote daemons). Otherwise present the per-install token, but only
+    # to a loopback daemon: it must never be sent to another host named by DESK_PRESENCE_URL.
     token = os.environ.get("DESK_PRESENCE_TOKEN", "").strip()
+    if not token and _is_loopback_url(base_url):
+        token = read_agent_token()
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -775,6 +857,7 @@ def standalone_status(include_peers: bool = True) -> Dict[str, Any]:
             "agent_allow_lock": cfg_flag(cfg, "agent_allow_lock"),
             "agent_allow_unlock": cfg_flag(cfg, "agent_allow_unlock"),
             "agent_unlock_requires_proximity": cfg_flag(cfg, "agent_unlock_requires_proximity"),
+            "local_token_required": True,
             "remote_token_configured": bool(resolved_remote_token(cfg)),
         },
     }
@@ -1142,6 +1225,7 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
             "secret_loaded": sec_ok,
             "secret_permissions_strict": perm_ok,
             "config_exists": config_path().exists(),
+            "agent_token_present": bool(read_agent_token()),
             "daemon_status_live": daemon_live,
             "status_age_sec": age,
             "ble_advertising": bool(live.get("advertising", False)),
@@ -1375,6 +1459,8 @@ def build_agent_manifest(port: int) -> Dict[str, Any]:
         },
         "security": {
             "loopback_only_default": True,
+            "bearer_token_required": True,
+            "token_file": AGENT_TOKEN_DISPLAY_PATH,
             "rejects_browser_origin": True,
             "cache_control": "no-store",
             "unlock_requires_opt_in_and_confirm": True,
@@ -1392,6 +1478,16 @@ def build_openapi_schema(port: int) -> Dict[str, Any]:
             "description": "Loopback-only REST, SSE, and Streamable HTTP MCP control plane for DeskPresence.",
         },
         "servers": [{"url": f"http://127.0.0.1:{port}"}],
+        "components": {
+            "securitySchemes": {
+                "bearerAuth": {
+                    "type": "http",
+                    "scheme": "bearer",
+                    "description": "Per-install token from " + AGENT_TOKEN_DISPLAY_PATH + " (required on every route, loopback included).",
+                }
+            }
+        },
+        "security": [{"bearerAuth": []}],
         "paths": {
             "/mcp": {"post": {"summary": "Streamable HTTP MCP JSON-RPC 2.0 endpoint"}},
             "/.well-known/agent.json": {"get": {"summary": "Agent discovery manifest"}},
@@ -1516,7 +1612,32 @@ class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
 
 
-def _make_http_handler(session_id: str):
+_UNAUTHORIZED_BODY = {
+    "ok": False,
+    "error": "unauthorized",
+    "hint": "Send 'Authorization: Bearer <token>' with the per-install token stored in " + AGENT_TOKEN_DISPLAY_PATH
+            + " (the bundled stdio proxy mcp/desk_presence_mcp.py does this automatically).",
+}
+
+
+def authorize_bearer(is_loopback: bool, provided: str, local_token: str, remote_token: str) -> bool:
+    """Every request needs a Bearer token, loopback included: reaching 127.0.0.1 does not identify the caller.
+
+    Loopback peers may present the per-install token or agent_remote_token; other peers need agent_remote_token.
+    """
+    if not provided:
+        return False
+    given = provided.encode("utf-8")
+    remote_ok = bool(remote_token) and hmac.compare_digest(given, remote_token.encode("utf-8"))
+    if not is_loopback:
+        return remote_ok
+    local_ok = bool(local_token) and hmac.compare_digest(given, local_token.encode("utf-8"))
+    return remote_ok or local_ok
+
+
+def _make_http_handler(session_id: str, local_token: Optional[str] = None):
+    """local_token pins the per-install token (tests); by default it is read from agent_token on every request,
+    so a rotated file takes effect without a restart."""
     class DeskPresenceHTTPHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -1544,16 +1665,12 @@ def _make_http_handler(session_id: str):
                 return False
             client_ip = (self.client_address[0] if self.client_address else "")
             is_loopback = client_ip in ("127.0.0.1", "::1")
-            expected = resolved_remote_token()
             auth = (self.headers.get("Authorization") or "").strip()
             provided = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-            if is_loopback:
-                if expected and provided and not hmac.compare_digest(provided, expected):
-                    self._send_json(401, {"ok": False, "error": "unauthorized"})
-                    return False
-                return True
-            if not expected or not provided or not hmac.compare_digest(provided, expected):
-                self._send_json(401, {"ok": False, "error": "unauthorized"})
+            # Authentication gates every route (discovery, OpenAPI, MCP, REST and SSE), loopback included.
+            expected_local = local_token if local_token is not None else read_agent_token()
+            if not authorize_bearer(is_loopback, provided, expected_local, resolved_remote_token()):
+                self._send_json(401, _UNAUTHORIZED_BODY, {"WWW-Authenticate": 'Bearer realm="desk-presence"'})
                 return False
             return True
 
@@ -1738,10 +1855,14 @@ def serve_http(host: str, port: int) -> int:
     if host not in ("127.0.0.1", "localhost", "::1") and not resolved_remote_token():
         sys.stderr.write("Refusing to bind non-loopback host without DESK_PRESENCE_TOKEN or agent_remote_token configured.\n")
         return 2
+    if not load_or_create_agent_token():
+        sys.stderr.write(f"Could not read or create {agent_token_path()}; refusing to serve an unauthenticated control plane.\n")
+        return 2
     session_id = "deskpresence-py-" + secrets.token_hex(6)
     srv = _ThreadingHTTPServer((host, port), _make_http_handler(session_id))
     actual_port = srv.server_address[1]
     sys.stderr.write(f"DeskPresence MCP/REST/SSE server listening on http://{host}:{actual_port}/mcp\n")
+    sys.stderr.write(f"Every request must send 'Authorization: Bearer <token>' with the token stored in {agent_token_path()}\n")
     sys.stderr.flush()
     try:
         srv.serve_forever()
@@ -1785,17 +1906,33 @@ def serve_stdio() -> int:
     return 0
 
 
-def print_client_config(client: str) -> None:
+def build_client_config(client: str, token: Optional[str] = None) -> Dict[str, Any]:
+    """MCP client snippet. HTTP clients must send the per-install token; it is embedded only when `token` is
+    given (--include-token), otherwise a placeholder is printed so the secret stays out of scrollback and logs."""
     script_path = str(Path(__file__).resolve())
     port = effective_port()
     c = client.lower()
+    headers = {"Authorization": "Bearer " + (token or AGENT_TOKEN_PLACEHOLDER)}
     if c == "vscode":
-        out: Dict[str, Any] = {"servers": {"desk-presence": {"type": "http", "url": f"http://127.0.0.1:{port}/mcp"}}}
-    elif c in ("claude", "stdio"):
-        out = {"mcpServers": {"desk-presence": {"command": "python3", "args": [script_path]}}}
-    else:
-        out = {"mcpServers": {"desk-presence": {"url": f"http://127.0.0.1:{port}/mcp"}}}
+        return {"servers": {"desk-presence": {"type": "http", "url": f"http://127.0.0.1:{port}/mcp", "headers": headers}}}
+    if c in ("claude", "stdio"):
+        return {"mcpServers": {"desk-presence": {"command": "python3", "args": [script_path]}}}
+    return {"mcpServers": {"desk-presence": {"url": f"http://127.0.0.1:{port}/mcp", "headers": headers}}}
+
+
+def print_client_config(client: str, include_token: bool = False) -> int:
+    token: Optional[str] = None
+    if include_token:
+        token = load_or_create_agent_token()
+        if not token:
+            sys.stderr.write(f"Could not read or create {agent_token_path()}\n")
+            return 1
+    out = build_client_config(client, token)
     print(json.dumps(out, indent=2))
+    if token is None and client.lower() not in ("claude", "stdio"):
+        sys.stderr.write(f"HTTP clients must send the per-install token from {agent_token_path()}; "
+                         "re-run with --include-token to embed it. The stdio proxy reads it automatically.\n")
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -2009,28 +2146,140 @@ def run_self_test() -> int:
                    "presence_diagnostics checks hygiene without exposing secrets")
 
             # 3) Live ephemeral --http endpoint verification (MCP, REST, OpenAPI, Manifest, SSE, CSRF 403, Kill Switch 503)
+            # Per-install control-plane token: created once, owner-only, stable, never sent to other hosts.
+            agent_token = load_or_create_agent_token()
+            tok_mode = stat.S_IMODE(os.stat(agent_token_path()).st_mode)
+            expect(is_well_formed_agent_token(agent_token) and len(agent_token) == 64 and agent_token_path().is_file()
+                   and (os.name != "posix" or tok_mode == 0o600),
+                   "agent_token created with 256 random bits (mode 0600 on POSIX)")
+            expect(load_or_create_agent_token() == agent_token and read_agent_token() == agent_token,
+                   "agent_token is stable across restarts (existing file is reused)")
+            agent_token_path().write_text("short\n", encoding="ascii")
+            regenerated = load_or_create_agent_token()
+            expect(is_well_formed_agent_token(regenerated) and regenerated != agent_token and read_agent_token() == regenerated,
+                   "Malformed agent_token file is replaced with a fresh random token")
+            agent_token = regenerated
+            wrong_token = "0" * 64
+            expect(not authorize_bearer(True, "", agent_token, "") and not authorize_bearer(True, wrong_token, agent_token, "")
+                   and not authorize_bearer(True, agent_token, "", "") and authorize_bearer(True, agent_token, agent_token, ""),
+                   "Loopback requests are authorized only with the per-install token")
+            expect(not authorize_bearer(False, agent_token, agent_token, "") and not authorize_bearer(False, agent_token, agent_token, "remote-secret-token")
+                   and authorize_bearer(False, "remote-secret-token", agent_token, "remote-secret-token")
+                   and authorize_bearer(True, "remote-secret-token", agent_token, "remote-secret-token"),
+                   "Non-loopback requests need agent_remote_token; the per-install token is not accepted remotely")
+            cfg_placeholder = json.dumps(build_client_config("http"))
+            expect("Authorization" in cfg_placeholder and agent_token not in cfg_placeholder
+                   and ("Bearer " + agent_token) in json.dumps(build_client_config("vscode", agent_token))
+                   and agent_token not in json.dumps(build_client_config("stdio", agent_token)),
+                   "--print-config prints a token placeholder unless --include-token is given")
+            expect(agent_token not in json.dumps(standalone_status()) and agent_token not in json.dumps(diag)
+                   and agent_token not in json.dumps(redact_config(load_config())) and diag.get("checks", {}).get("agent_token_present") is not None,
+                   "Status, diagnostics and config output never contain the per-install token")
+
+            # 3) Live ephemeral --http endpoint verification (401 without token, MCP, REST, OpenAPI, Manifest, SSE, CSRF 403, Kill Switch 503)
             session_id = "selftest-" + secrets.token_hex(4)
             httpd = _ThreadingHTTPServer(("127.0.0.1", 0), _make_http_handler(session_id))
             port = httpd.server_address[1]
             t = threading.Thread(target=httpd.serve_forever, daemon=True)
             t.start()
+
+            # The stdio proxy presents the token to a loopback daemon and never to another host.
+            class _CaptureHandler(http.server.BaseHTTPRequestHandler):
+                seen: List[str] = []
+
+                def log_message(self, format: str, *args: Any) -> None:
+                    return
+
+                def do_POST(self) -> None:
+                    _CaptureHandler.seen.append(self.headers.get("Authorization") or "")
+                    self.rfile.read(int(self.headers.get("Content-Length", "0") or 0))
+                    body = b'{"jsonrpc":"2.0","id":1,"result":{}}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            capture = _ThreadingHTTPServer(("127.0.0.1", 0), _CaptureHandler)
+            threading.Thread(target=capture.serve_forever, daemon=True).start()
+            saved_proxy_env = {k: os.environ.get(k) for k in ("DESK_PRESENCE_URL", "DESK_PRESENCE_STANDALONE")}
+            try:
+                os.environ.pop("DESK_PRESENCE_STANDALONE", None)
+                ping = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+                os.environ["DESK_PRESENCE_URL"] = f"http://127.0.0.1:{capture.server_address[1]}"
+                proxied_capture = proxy_to_desktop_mcp(ping)
+                os.environ["DESK_PRESENCE_URL"] = f"http://127.0.0.1:{port}"
+                proxied_real = proxy_to_desktop_mcp(ping)
+                expect(proxied_capture is not None and _CaptureHandler.seen == ["Bearer " + agent_token]
+                       and proxied_real is not None and proxied_real[0] == 200 and '"result"' in proxied_real[1],
+                       "stdio proxy sends the per-install token to the loopback daemon and is accepted")
+                expect(not _is_loopback_url("http://192.0.2.10:18431") and not _is_loopback_url("http://127.0.0.1.example.com:18431")
+                       and _is_loopback_url("http://localhost:18431") and _is_loopback_url("http://[::1]:18431/mcp"),
+                       "stdio proxy never offers the per-install token to a non-loopback DESK_PRESENCE_URL")
+            finally:
+                for k, v in saved_proxy_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+                capture.shutdown()
+                capture.server_close()
+
+            _real_urlopen = urllib.request.urlopen
+
+            def _authed_urlopen(target: Any, timeout: float = 5.0) -> Any:
+                """urlopen that presents the per-install token, as every legitimate client must."""
+                req_obj = target if isinstance(target, urllib.request.Request) else urllib.request.Request(target)
+                req_obj.add_header("Authorization", "Bearer " + agent_token)
+                return _real_urlopen(req_obj, timeout=timeout)
+
+            def _status_of(req_obj: Any) -> Tuple[int, str, str]:
+                try:
+                    with _real_urlopen(req_obj, timeout=5) as r:
+                        return r.status, r.headers.get("WWW-Authenticate", ""), r.read(4096).decode("utf-8", "replace")
+                except urllib.error.HTTPError as e:
+                    return e.code, e.headers.get("WWW-Authenticate", ""), e.read().decode("utf-8", "replace")
+
             try:
                 base = f"http://127.0.0.1:{port}"
-                with urllib.request.urlopen(f"{base}/.well-known/agent.json", timeout=5) as resp:
+
+                # Every route answers 401 without the token, loopback included.
+                all_unauthorized = True
+                for route in ("/.well-known/agent.json", "/openapi.json", "/mcp", "/api/v1/status", "/api/v1/events?once=1",
+                              "/api/v1/history", "/api/v1/peers", "/api/v1/config", "/api/v1/diagnostics", "/nope"):
+                    code, challenge, text = _status_of(f"{base}{route}")
+                    if code != 401 or not challenge.startswith("Bearer") or agent_token in text:
+                        all_unauthorized = False
+                for route in ("/mcp", "/api/v1/power", "/api/v1/pause", "/api/v1/sleep-mode", "/api/v1/config", "/api/v1/tool/presence_status"):
+                    post = urllib.request.Request(f"{base}{route}", data=b'{"jsonrpc":"2.0","id":1,"method":"tools/list","action":"status"}',
+                                                  headers={"Content-Type": "application/json"}, method="POST")
+                    if _status_of(post)[0] != 401:
+                        all_unauthorized = False
+                if _status_of(urllib.request.Request(f"{base}/mcp", method="DELETE"))[0] != 401:
+                    all_unauthorized = False
+                if _status_of(urllib.request.Request(f"{base}/api/v1/status", headers={"Authorization": "Bearer " + wrong_token}))[0] != 401:
+                    all_unauthorized = False
+                if _status_of(urllib.request.Request(f"{base}/api/v1/status", headers={"Authorization": "Basic " + agent_token}))[0] != 401:
+                    all_unauthorized = False
+                expect(all_unauthorized, "Every route (discovery, MCP, REST, SSE) returns 401 + WWW-Authenticate without the per-install token")
+
+                with _authed_urlopen(f"{base}/.well-known/agent.json", timeout=5) as resp:
                     cc = resp.headers.get("Cache-Control", "")
                     m = json.loads(resp.read().decode("utf-8"))
-                    expect(resp.status == 200 and "no-store" in cc and m.get("name") == "desk-presence",
-                           "HTTP GET /.well-known/agent.json returns 200 + Cache-Control: no-store")
+                    expect(resp.status == 200 and "no-store" in cc and m.get("name") == "desk-presence"
+                           and m.get("security", {}).get("bearer_token_required") is True and agent_token not in json.dumps(m),
+                           "HTTP GET /.well-known/agent.json returns 200 + Cache-Control: no-store with the token")
 
-                with urllib.request.urlopen(f"{base}/openapi.json", timeout=5) as resp:
+                with _authed_urlopen(f"{base}/openapi.json", timeout=5) as resp:
                     oa = json.loads(resp.read().decode("utf-8"))
                     expect(resp.status == 200 and oa.get("openapi") == "3.1.0", "HTTP GET /openapi.json returns OpenAPI 3.1.0")
 
-                with urllib.request.urlopen(f"{base}/api/v1/status", timeout=5) as resp:
+                with _authed_urlopen(f"{base}/api/v1/status", timeout=5) as resp:
                     st_http = json.loads(resp.read().decode("utf-8"))
                     expect(resp.status == 200 and st_http.get("ok") is True, "HTTP GET /api/v1/status returns 200")
 
-                with urllib.request.urlopen(f"{base}/api/v1/events?once=1", timeout=5) as resp:
+                with _authed_urlopen(f"{base}/api/v1/events?once=1", timeout=5) as resp:
                     sse_body = resp.read().decode("utf-8")
                     expect("event: status" in sse_body and "data: " in sse_body, "HTTP GET /api/v1/events emits live SSE status frame")
 
@@ -2038,7 +2287,7 @@ def run_self_test() -> int:
                 csrf_req = urllib.request.Request(f"{base}/api/v1/status", headers={"Origin": "https://evil.example"})
                 csrf_code = 0
                 try:
-                    urllib.request.urlopen(csrf_req, timeout=5)
+                    _authed_urlopen(csrf_req, timeout=5)
                 except urllib.error.HTTPError as e:
                     csrf_code = e.code
                 expect(csrf_code == 403, "HTTP rejects browser Origin header with 403")
@@ -2050,7 +2299,7 @@ def run_self_test() -> int:
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
-                with urllib.request.urlopen(mcp_req, timeout=5) as resp:
+                with _authed_urlopen(mcp_req, timeout=5) as resp:
                     mcp_res = json.loads(resp.read().decode("utf-8"))
                     expect(resp.status == 200 and resp.headers.get("Mcp-Session-Id") == session_id
                            and mcp_res.get("result", {}).get("structuredContent", {}).get("ok") is True,
@@ -2060,7 +2309,7 @@ def run_self_test() -> int:
                 _edit_config_on_disk(agent_mcp_enabled=False)
                 ks_code = 0
                 try:
-                    urllib.request.urlopen(f"{base}/api/v1/status", timeout=5)
+                    _authed_urlopen(f"{base}/api/v1/status", timeout=5)
                 except urllib.error.HTTPError as e:
                     ks_code = e.code
                 expect(ks_code == 503, "HTTP returns 503 when agent_mcp_enabled=false kill switch engaged")
@@ -2093,12 +2342,13 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1", help="Bind address for --http mode (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=0, help="Port for --http mode (default: DESK_PRESENCE_MCP_PORT or 18431)")
     parser.add_argument("--print-config", choices=["http", "stdio", "claude", "cursor", "antigravity", "codex", "vscode"])
+    parser.add_argument("--include-token", action="store_true",
+                        help="With --print-config: embed the per-install agent_token instead of a placeholder")
     parser.add_argument("--self-test", action="store_true", help="Run isolated self-test suite")
     args = parser.parse_args()
 
     if args.print_config:
-        print_client_config(args.print_config)
-        return
+        sys.exit(print_client_config(args.print_config, args.include_token))
     if args.self_test:
         sys.exit(run_self_test())
     if args.http:

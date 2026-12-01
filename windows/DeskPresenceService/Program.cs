@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.IO.Pipes;
+using System.Net;
 using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
@@ -884,6 +885,9 @@ public static class Program
     private static AgentServer? _agentServer;
     private static string _lastSseFingerprint = "";
     private static bool _selfTestMode;
+    // Per-install control-plane token (agent_token file). Never logged, never returned by any tool or route.
+    private static string _agentLocalToken = "";
+    private static long _agentTokenReloadedAtMs;
 
     private static BluetoothLEAdvertisementPublisher? _publisher;
     private static BluetoothLEAdvertisementWatcher? _watcher;
@@ -950,8 +954,17 @@ public static class Program
         if (args.Contains("--mcp-config"))
         {
             int idx = Array.IndexOf(args, "--mcp-config");
-            string client = (idx >= 0 && idx + 1 < args.Length) ? args[idx + 1] : "http";
-            Console.WriteLine(AgentServer.FormatMcpClientConfig(client, GetEffectiveMcpPort()));
+            string client = (idx >= 0 && idx + 1 < args.Length && !args[idx + 1].StartsWith("--", StringComparison.Ordinal)) ? args[idx + 1] : "http";
+            // The token is only printed on explicit request; by default the snippet carries a placeholder.
+            string? token = args.Contains("--include-token") ? AgentServer.LoadOrCreateAgentToken(UserConfigDir) : null;
+            if (args.Contains("--include-token") && string.IsNullOrEmpty(token))
+            {
+                Console.Error.WriteLine($"Could not read or create {Path.Combine(UserConfigDir, AgentServer.AgentTokenFileName)}");
+                return 1;
+            }
+            Console.WriteLine(AgentServer.FormatMcpClientConfig(client, GetEffectiveMcpPort(), token));
+            if (token == null)
+                Console.Error.WriteLine($"HTTP clients must send the per-install token from {Path.Combine(UserConfigDir, AgentServer.AgentTokenFileName)}; re-run with --include-token to embed it. The stdio proxy reads it automatically.");
             return 0;
         }
         if (args.Contains("--status"))
@@ -1047,6 +1060,10 @@ public static class Program
         _agentServer = new AgentServer(mcpPort);
         try
         {
+            string agentToken = AgentServer.LoadOrCreateAgentToken(UserConfigDir);
+            lock (Sync) { _agentLocalToken = agentToken; }
+            if (agentToken.Length == 0)
+                AppendEventLog("agent_token_unavailable: local MCP/REST clients will be rejected until agent_token can be written");
             _agentServer.Start(bindLoopbackOnly: !bindAll);
             AppendEventLog($"agent_mcp_started endpoint=http://127.0.0.1:{_agentServer.Port}/mcp enabled={_config.AgentMcpEnabled}");
         }
@@ -1115,6 +1132,7 @@ public static class Program
               --clear-unlock-password      Delete DPAPI unlock credential
               --sync-system-secret         Copy secret.hex to C:\ProgramData\DeskPresence (ACL locked)
               --mcp-config [client]        Print MCP client JSON (http|stdio|claude|cursor|antigravity|codex|vscode)
+              --include-token              With --mcp-config: embed the per-install agent_token instead of a placeholder
             """);
     }
 
@@ -1273,20 +1291,104 @@ public static class Program
 
         var savedConfig = _config;
         var savedSecret = _secret;
+        var savedAgentToken = _agentLocalToken;
+        string tokenDir = Path.Combine(Path.GetTempPath(), "desk-presence-selftest-" + Guid.NewGuid().ToString("N"));
         _selfTestMode = true;
         try
         {
             _config = snakeCfg;
             _secret = secret ?? Array.Empty<byte>();
+
+            // Per-install control-plane token: created once, owner-only ACL, stable across reloads.
+            Directory.CreateDirectory(tokenDir);
+            string agentToken = AgentServer.LoadOrCreateAgentToken(tokenDir);
+            string tokenFile = Path.Combine(tokenDir, AgentServer.AgentTokenFileName);
+            bool tokenAclOk = false;
+            try
+            {
+                var tokenSec = new FileInfo(tokenFile).GetAccessControl();
+                var allowedSids = new HashSet<string>
+                {
+                    new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null).Value,
+                    new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null).Value,
+                    WindowsIdentity.GetCurrent().User?.Value ?? ""
+                };
+                var tokenRules = tokenSec.GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>().ToList();
+                tokenAclOk = tokenSec.AreAccessRulesProtected && tokenRules.Count > 0
+                             && tokenRules.All(r => r.AccessControlType == AccessControlType.Allow && allowedSids.Contains(r.IdentityReference.Value));
+            }
+            catch { }
+            Expect(AgentServer.IsWellFormedAgentToken(agentToken) && agentToken.Length == 64 && File.Exists(tokenFile) && tokenAclOk,
+                "agent_token created with 256 random bits and an owner-only protected ACL");
+            Expect(AgentServer.LoadOrCreateAgentToken(tokenDir) == agentToken && AgentServer.ReadAgentToken(tokenDir) == agentToken,
+                "agent_token is stable across restarts (existing file is reused)");
+            File.WriteAllText(tokenFile, "short");
+            string regenerated = AgentServer.LoadOrCreateAgentToken(tokenDir);
+            Expect(AgentServer.IsWellFormedAgentToken(regenerated) && regenerated != agentToken && regenerated != "short",
+                "Malformed agent_token file is replaced with a fresh random token");
+            agentToken = regenerated;
+            _agentLocalToken = agentToken;
+            _config.AgentRemoteToken = "selftest-remote-token-0123456789abcdef";
+            bool envTokenSet = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("DESK_PRESENCE_TOKEN"));
+            Expect(!AgentServer.AuthorizeRequest(IPAddress.Loopback, null) && !AgentServer.AuthorizeRequest(IPAddress.Loopback, "")
+                   && !AgentServer.AuthorizeRequest(IPAddress.Loopback, agentToken[..^1] + (agentToken[^1] == '0' ? "1" : "0"))
+                   && AgentServer.AuthorizeRequest(IPAddress.Loopback, agentToken),
+                "Loopback requests are authorized only with the per-install token");
+            Expect(!AgentServer.AuthorizeRequest(IPAddress.Parse("192.0.2.10"), agentToken) && !AgentServer.AuthorizeRequest(IPAddress.Parse("192.0.2.10"), null)
+                   && (envTokenSet || (AgentServer.AuthorizeRequest(IPAddress.Parse("192.0.2.10"), _config.AgentRemoteToken)
+                                       && AgentServer.AuthorizeRequest(IPAddress.Loopback, _config.AgentRemoteToken))),
+                "Non-loopback requests need agent_remote_token; the per-install token is not accepted remotely");
+            _config.AgentRemoteToken = "";
+            string cfgPlaceholder = AgentServer.FormatMcpClientConfig("http", 18431);
+            string cfgWithToken = AgentServer.FormatMcpClientConfig("vscode", 18431, agentToken);
+            Expect(cfgPlaceholder.Contains("Authorization") && !cfgPlaceholder.Contains(agentToken) && cfgWithToken.Contains("Bearer " + agentToken)
+                   && !AgentServer.FormatMcpClientConfig("stdio", 18431, agentToken).Contains(agentToken),
+                "--mcp-config prints a token placeholder unless --include-token is given");
+
             using var srv = new AgentServer(preferredPort: 0);
             srv.Start(bindLoopbackOnly: true);
             Expect(srv.Port > 0, $"Embedded AgentServer bound loopback ephemeral port ({srv.Port})");
 
-            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
             string baseUrl = $"http://127.0.0.1:{srv.Port}";
 
+            // Every route answers 401 without the token, loopback included.
+            using (var anon = new HttpClient { Timeout = TimeSpan.FromSeconds(5) })
+            {
+                bool allUnauthorized = true;
+                bool challengeSeen = true;
+                foreach (string route in new[] { "/.well-known/agent.json", "/openapi.json", "/mcp", "/api/v1/status", "/api/v1/events", "/api/v1/history", "/api/v1/peers", "/api/v1/config", "/api/v1/diagnostics", "/nope" })
+                {
+                    var r = anon.GetAsync(baseUrl + route).GetAwaiter().GetResult();
+                    if ((int)r.StatusCode != 401) allUnauthorized = false;
+                    if (!r.Headers.WwwAuthenticate.Any(h => h.Scheme == "Bearer")) challengeSeen = false;
+                    if (r.Content.ReadAsStringAsync().GetAwaiter().GetResult().Contains(agentToken)) allUnauthorized = false;
+                }
+                foreach (string route in new[] { "/mcp", "/api/v1/power", "/api/v1/pause", "/api/v1/sleep-mode", "/api/v1/config", "/api/v1/tool/presence_status" })
+                {
+                    var r = anon.PostAsync(baseUrl + route, new StringContent("""{"jsonrpc":"2.0","id":1,"method":"tools/list","action":"status"}""", Encoding.UTF8, "application/json")).GetAwaiter().GetResult();
+                    if ((int)r.StatusCode != 401) allUnauthorized = false;
+                }
+                var wrongReq = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/api/v1/status");
+                wrongReq.Headers.TryAddWithoutValidation("Authorization", "Bearer " + new string('0', 64));
+                if ((int)anon.SendAsync(wrongReq).GetAwaiter().GetResult().StatusCode != 401) allUnauthorized = false;
+                var basicReq = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/api/v1/status");
+                basicReq.Headers.TryAddWithoutValidation("Authorization", "Basic " + agentToken);
+                if ((int)anon.SendAsync(basicReq).GetAwaiter().GetResult().StatusCode != 401) allUnauthorized = false;
+                Expect(allUnauthorized && challengeSeen, "Every route (discovery, MCP, REST, SSE) returns 401 + WWW-Authenticate without the per-install token");
+            }
+
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+            http.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", "Bearer " + agentToken);
+
             var manifestResp = http.GetAsync($"{baseUrl}/.well-known/agent.json").GetAwaiter().GetResult();
-            Expect((int)manifestResp.StatusCode == 200, "GET /.well-known/agent.json returns 200");
+            string manifestTxt = manifestResp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+            Expect((int)manifestResp.StatusCode == 200 && manifestTxt.Contains("bearer_token_required") && !manifestTxt.Contains(agentToken),
+                "GET /.well-known/agent.json returns 200 with the token and never echoes it");
+            string statusTxt = http.GetAsync($"{baseUrl}/api/v1/status").GetAwaiter().GetResult().Content.ReadAsStringAsync().GetAwaiter().GetResult();
+            string diagTxt = http.GetAsync($"{baseUrl}/api/v1/diagnostics").GetAwaiter().GetResult().Content.ReadAsStringAsync().GetAwaiter().GetResult();
+            string cfgTxt = http.GetAsync($"{baseUrl}/api/v1/config").GetAwaiter().GetResult().Content.ReadAsStringAsync().GetAwaiter().GetResult();
+            Expect(statusTxt.Contains("local_token_required") && !statusTxt.Contains(agentToken) && !diagTxt.Contains(agentToken) && !cfgTxt.Contains(agentToken),
+                "Status, diagnostics and config responses never contain the per-install token");
 
             var oaResp = http.GetAsync($"{baseUrl}/openapi.json").GetAwaiter().GetResult();
             Expect((int)oaResp.StatusCode == 200 && oaResp.Content.ReadAsStringAsync().GetAwaiter().GetResult().Contains("3.1.0"),
@@ -1398,6 +1500,8 @@ public static class Program
             _selfTestMode = false;
             _config = savedConfig;
             _secret = savedSecret;
+            _agentLocalToken = savedAgentToken;
+            try { Directory.Delete(tokenDir, recursive: true); } catch { }
         }
 
         Console.WriteLine(failures == 0 ? "ALL WINDOWS SELF-TESTS PASSED." : $"FAILED {failures} CHECK(S).");
@@ -2671,6 +2775,28 @@ public static class Program
         lock (Sync) { return _config.AgentMcpEnabled; }
     }
 
+    /// <summary>
+    /// Per-install token every loopback MCP/REST client must present. With <paramref name="reloadFromDisk"/> the
+    /// agent_token file is re-read (at most once every 3 s) so a rotated token is picked up without a restart.
+    /// </summary>
+    internal static string GetAgentLocalToken(bool reloadFromDisk = false)
+    {
+        lock (Sync)
+        {
+            if (reloadFromDisk && !_selfTestMode)
+            {
+                long now = Environment.TickCount64;
+                if (now - _agentTokenReloadedAtMs >= 3000)
+                {
+                    _agentTokenReloadedAtMs = now;
+                    string fresh = AgentServer.ReadAgentToken(UserConfigDir);
+                    if (fresh.Length > 0) _agentLocalToken = fresh;
+                }
+            }
+            return _agentLocalToken;
+        }
+    }
+
     internal static string GetAgentRemoteToken()
     {
         string? envTok = Environment.GetEnvironmentVariable("DESK_PRESENCE_TOKEN");
@@ -2746,6 +2872,7 @@ public static class Program
                     ["agent_allow_lock"] = _config.AgentAllowLock,
                     ["agent_allow_unlock"] = _config.AgentAllowUnlock,
                     ["agent_unlock_requires_proximity"] = _config.AgentUnlockRequiresProximity,
+                    ["local_token_required"] = true,
                     ["remote_token_configured"] = !string.IsNullOrWhiteSpace(GetAgentRemoteToken())
                 }
             };
@@ -3385,6 +3512,7 @@ public static class Program
                     ["workstation_locked"] = Win32.IsWorkstationLocked(),
                     ["default_audio_muted"] = WinAudioControl.IsDefaultOutputMuted(),
                     ["config_exists"] = File.Exists(ConfigPath),
+                    ["agent_token_present"] = _agentLocalToken.Length > 0,
                     ["mcp_server_listening"] = _agentServer?.IsListening ?? false,
                     ["mcp_port"] = _agentServer?.Port ?? GetEffectiveMcpPort()
                 }

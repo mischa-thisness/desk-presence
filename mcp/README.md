@@ -20,7 +20,8 @@ Works with **Antigravity, Cursor, Claude Code, Codex, Windsurf, OpenAI Agents SD
 {
   "mcpServers": {
     "desk-presence": {
-      "url": "http://127.0.0.1:18431/mcp"
+      "url": "http://127.0.0.1:18431/mcp",
+      "headers": { "Authorization": "Bearer REPLACE_WITH_CONTENTS_OF_agent_token" }
     }
   }
 }
@@ -32,14 +33,17 @@ Works with **Antigravity, Cursor, Claude Code, Codex, Windsurf, OpenAI Agents SD
   "servers": {
     "desk-presence": {
       "type": "http",
-      "url": "http://127.0.0.1:18431/mcp"
+      "url": "http://127.0.0.1:18431/mcp",
+      "headers": { "Authorization": "Bearer REPLACE_WITH_CONTENTS_OF_agent_token" }
     }
   }
 }
 ```
 
+The token is the content of `~/.config/desk-presence/agent_token` (Windows: `%USERPROFILE%\.config\desk-presence\agent_token`), created by the daemon on first start and readable by your user only. Requests without it get `401 unauthorized`, on loopback too.
+
 ### Option B — Universal Stdio MCP (Claude Desktop / Offline Fallback / Linux)
-Pure Python 3.9+ stdlib (zero pip installs):
+Pure Python 3.9+ stdlib (zero pip installs). It reads `agent_token` itself when proxying to the local daemon, so this config needs no token:
 ```json
 {
   "mcpServers": {
@@ -59,11 +63,16 @@ python3 mcp/desk_presence_mcp.py --print-config vscode        # VS Code .vscode/
 desk-presence --mcp-config http                               # macOS native CLI
 DeskPresenceService.exe --mcp-config http                     # Windows native CLI
 ```
+HTTP snippets contain the placeholder `REPLACE_WITH_CONTENTS_OF_agent_token`. Append `--include-token` to any of the commands above to embed the real token instead (it is then written to your terminal, so avoid that in shared or recorded sessions).
+
+### Upgrading From a Version Without the Token
+Existing HTTP client configs and scripts start receiving `401 unauthorized` after the upgrade. Start the new daemon once (it creates `agent_token`), then add the `Authorization` header to each HTTP client, or switch the client to the stdio config above, which needs no change. To rotate the token, delete `agent_token`, restart the daemon and update the clients.
 
 ### Standalone HTTP Mode (Headless / Daemon Closed)
 ```bash
 python3 mcp/desk_presence_mcp.py --http --port 18431
 ```
+The standalone server enforces the same per-install token (it creates `agent_token` if the daemon has not done so yet).
 
 ---
 
@@ -100,26 +109,30 @@ python3 mcp/desk_presence_mcp.py --http --port 18431
 ## Local REST API v1 & Live SSE
 
 ```bash
+# Per-install token, required on every request
+TOKEN="$(cat ~/.config/desk-presence/agent_token)"
+AUTH="Authorization: Bearer $TOKEN"
+
 # Live unified status
-curl -s http://127.0.0.1:18431/api/v1/status
+curl -s -H "$AUTH" http://127.0.0.1:18431/api/v1/status
 
 # Enable Bedtime Sleep Mode
 curl -s -X POST http://127.0.0.1:18431/api/v1/sleep-mode \
-  -H "Content-Type: application/json" \
+  -H "$AUTH" -H "Content-Type: application/json" \
   -d '{"action":"enable"}'
 
 # Pause proximity auto-lock for 30 minutes
 curl -s -X POST http://127.0.0.1:18431/api/v1/pause \
-  -H "Content-Type: application/json" \
+  -H "$AUTH" -H "Content-Type: application/json" \
   -d '{"action":"pause","duration_minutes":30}'
 
 # Verify a signed BLE beacon frame (PROTOCOL.md test vector)
 curl -s -X POST http://127.0.0.1:18431/api/v1/verify-packet \
-  -H "Content-Type: application/json" \
+  -H "$AUTH" -H "Content-Type: application/json" \
   -d '{"local_name":"DPAQEVA5FygNzbR5_bqR1W","now_epoch_sec":1795910410}'
 
 # Subscribe to real-time SSE proximity/power updates
-curl -N http://127.0.0.1:18431/api/v1/events
+curl -N -H "$AUTH" http://127.0.0.1:18431/api/v1/events
 ```
 
 ---
@@ -127,6 +140,7 @@ curl -N http://127.0.0.1:18431/api/v1/events
 ## Safety & Security Guardrails
 
 - **Loopback-Only Default (`127.0.0.1:18431`):** Rejects any browser `Origin:` header (`403 browser_origin_forbidden`) against CSRF and DNS-rebinding, and returns `Cache-Control: no-store`.
+- **Per-Install Token on Every Route:** All routes (`/mcp`, `/api/v1/*`, SSE, `/openapi.json`, `/.well-known/agent.json`) require `Authorization: Bearer <contents of agent_token>` and answer `401` otherwise, loopback included. The token is never logged or returned by any tool, and the stdio proxy only sends it to a loopback daemon.
 - **Constant-Time Remote Auth:** Optional `"agent_remote_token"` in `config.json` (or `DESK_PRESENCE_TOKEN` env var) enforces constant-time `Authorization: Bearer <token>` on remote requests.
 - **Master Kill Switch (`agent_mcp_enabled`, default `true`):** Set `"agent_mcp_enabled": false` in `~/.config/desk-presence/config.json` to immediately return `503` on `/mcp` and `/api/v1/*`. The stdio fallback honours it too: `tools/call` and `resources/read` answer with the JSON-RPC error `agent_mcp_disabled`.
 - **Gated Unlock (`agent_allow_unlock`, default `false`):** `presence_power_action(action="unlock")` is blocked by default unless you opt in by editing `"agent_allow_unlock": true` into `config.json` on disk AND the caller passes `"confirm": true` AND a fresh verified phone beacon is at unlock range (`phone_not_in_proximity` otherwise; `"agent_unlock_requires_proximity": false` on disk lifts only the last condition).

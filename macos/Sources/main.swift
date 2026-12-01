@@ -1106,6 +1106,11 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         let mcpPort = effectiveMcpPortLocked()
         let bindAll = (ProcessInfo.processInfo.environment["DESK_PRESENCE_BIND_ALL"] == "1") && !resolvedRemoteTokenLocked().isEmpty
         let srv = DeskPresenceAgentServer(backend: self)
+        let agentToken = DeskPresenceAgentServer.loadOrCreateAgentToken(configDir: configDir)
+        srv.setLocalToken(agentToken, reloadDir: configDir)
+        if agentToken.isEmpty {
+            appendEventLog("agent_token_unavailable: local MCP/REST clients will be rejected until agent_token can be written")
+        }
         if srv.start(port: mcpPort, bindLoopbackOnly: !bindAll) {
             agentServer = srv
             appendEventLog("agent_mcp_started endpoint=http://127.0.0.1:\(srv.boundPort)/mcp enabled=\(config.agentMcpEnabled)")
@@ -2045,6 +2050,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
                     "agent_allow_lock": config.agentAllowLock,
                     "agent_allow_unlock": config.agentAllowUnlock,
                     "agent_unlock_requires_proximity": config.agentUnlockRequiresProximity,
+                    "local_token_required": true,
                     "remote_token_configured": !resolvedRemoteTokenLocked().isEmpty
                 ]
             ]
@@ -2519,6 +2525,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
                     "secure_input_enabled": IsSecureEventInputEnabled(),
                     "launch_agent_installed": FileManager.default.fileExists(atPath: plistPath),
                     "config_exists": FileManager.default.fileExists(atPath: configDir + "/config.json"),
+                    "agent_token_present": agentServer?.hasLocalToken ?? false,
                     "mcp_server_listening": agentServer?.isListening ?? false,
                     "mcp_port": Int(agentServer?.boundPort ?? effectiveMcpPortLocked())
                 ]
@@ -2878,14 +2885,44 @@ func runSelfTest() -> Int32 {
         let testDaemon = DeskPresenceDaemon()
         testDaemon.configureForSelfTest(config: testCfg, secret: sec)
         let srv = DeskPresenceAgentServer(backend: testDaemon)
+
+        // Per-install control-plane token: created once with mode 0600, stable across reloads.
+        typealias S = DeskPresenceAgentServer
+        let tokenDir: String = NSTemporaryDirectory() + "desk-presence-selftest-" + UUID().uuidString
+        defer { try? FileManager.default.removeItem(atPath: tokenDir) }
+        let tokenFile: String = tokenDir + "/" + S.agentTokenFileName
+        let firstToken: String = S.loadOrCreateAgentToken(configDir: tokenDir)
+        let tokenMode: Int = ((try? FileManager.default.attributesOfItem(atPath: tokenFile))?[.posixPermissions] as? NSNumber)?.intValue ?? -1
+        expect(S.isWellFormedAgentToken(firstToken) && firstToken.count == 64 && tokenMode == 0o600,
+               "agent_token created with 256 random bits and mode 0600")
+        expect(S.loadOrCreateAgentToken(configDir: tokenDir) == firstToken && S.readAgentToken(configDir: tokenDir) == firstToken,
+               "agent_token is stable across restarts (existing file is reused)")
+        try? "short\n".write(toFile: tokenFile, atomically: false, encoding: .utf8)
+        let testToken: String = S.loadOrCreateAgentToken(configDir: tokenDir)
+        expect(S.isWellFormedAgentToken(testToken) && testToken != firstToken,
+               "Malformed agent_token file is replaced with a fresh random token")
+        srv.setLocalToken(testToken, reloadDir: nil)
+        let wrongToken: String = String(repeating: "0", count: 64)
+        expect(!srv.authorize(remoteIP: "127.0.0.1", bearer: nil) && !srv.authorize(remoteIP: "127.0.0.1", bearer: "")
+               && !srv.authorize(remoteIP: "127.0.0.1", bearer: wrongToken) && srv.authorize(remoteIP: "127.0.0.1", bearer: testToken),
+               "Loopback requests are authorized only with the per-install token")
+        expect(!srv.authorize(remoteIP: "192.0.2.10", bearer: testToken) && !srv.authorize(remoteIP: "192.0.2.10", bearer: nil),
+               "The per-install token is not accepted from non-loopback peers")
+        let cfgPlaceholder: String = S.formatMcpClientConfig(client: "http", port: 18431)
+        let cfgWithToken: String = S.formatMcpClientConfig(client: "vscode", port: 18431, token: testToken)
+        let cfgStdio: String = S.formatMcpClientConfig(client: "stdio", port: 18431, token: testToken)
+        expect(cfgPlaceholder.contains("Authorization") && !cfgPlaceholder.contains(testToken) && cfgWithToken.contains("Bearer " + testToken) && !cfgStdio.contains(testToken),
+               "--mcp-config prints a token placeholder unless --include-token is given")
+
         let started = srv.start(port: 0, bindLoopbackOnly: true)
         defer { srv.stop() }
         expect(started && srv.boundPort > 0, "Embedded DeskPresenceAgentServer bound loopback ephemeral port (\(srv.boundPort))")
 
-        func httpCall(method: String, path: String, body: String? = nil, origin: String? = nil) -> (Int, String) {
+        func httpCall(method: String, path: String, body: String? = nil, origin: String? = nil, bearer: String? = nil, anonymous: Bool = false) -> (Int, String) {
             var req = URLRequest(url: URL(string: "http://127.0.0.1:\(srv.boundPort)\(path)")!)
             req.httpMethod = method
             req.timeoutInterval = 5.0
+            if !anonymous { req.setValue("Bearer " + (bearer ?? testToken), forHTTPHeaderField: "Authorization") }
             if let b = body {
                 req.httpBody = Data(b.utf8)
                 req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -2920,8 +2957,27 @@ func runSelfTest() -> Int32 {
             return out
         }
 
-        let (mCode, _) = httpCall(method: "GET", path: "/.well-known/agent.json")
-        expect(mCode == 200, "GET /.well-known/agent.json returns 200")
+        // Every route answers 401 without the token, loopback included.
+        var allUnauthorized = true
+        for route in ["/.well-known/agent.json", "/openapi.json", "/mcp", "/api/v1/status", "/api/v1/events", "/api/v1/history", "/api/v1/peers", "/api/v1/config", "/api/v1/diagnostics", "/nope"] {
+            let (code, txt) = httpCall(method: "GET", path: route, anonymous: true)
+            if code != 401 || txt.contains(testToken) { allUnauthorized = false }
+        }
+        for route in ["/mcp", "/api/v1/power", "/api/v1/pause", "/api/v1/sleep-mode", "/api/v1/config", "/api/v1/tool/presence_status"] {
+            let (code, _) = httpCall(method: "POST", path: route, body: #"{"jsonrpc":"2.0","id":1,"method":"tools/list","action":"status"}"#, anonymous: true)
+            if code != 401 { allUnauthorized = false }
+        }
+        if httpCall(method: "GET", path: "/api/v1/status", bearer: wrongToken).0 != 401 { allUnauthorized = false }
+        expect(allUnauthorized, "Every route (discovery, MCP, REST, SSE) returns 401 without the per-install token")
+
+        let (mCode, mTxt) = httpCall(method: "GET", path: "/.well-known/agent.json")
+        expect(mCode == 200 && mTxt.contains("bearer_token_required") && !mTxt.contains(testToken),
+               "GET /.well-known/agent.json returns 200 with the token and never echoes it")
+        let statusTxt: String = httpCall(method: "GET", path: "/api/v1/status").1
+        let diagTxt: String = httpCall(method: "GET", path: "/api/v1/diagnostics").1
+        let cfgTxt: String = httpCall(method: "GET", path: "/api/v1/config").1
+        expect(statusTxt.contains("local_token_required") && !statusTxt.contains(testToken) && !diagTxt.contains(testToken) && !cfgTxt.contains(testToken),
+               "Status, diagnostics and config responses never contain the per-install token")
 
         let (oCode, oTxt) = httpCall(method: "GET", path: "/openapi.json")
         expect(oCode == 200 && oTxt.contains("3.1.0"), "GET /openapi.json returns OpenAPI 3.1.0")
@@ -3047,6 +3103,7 @@ func runCLIOrDaemon() {
           --clear-unlock-password      Delete stored password from Keychain
           --request-accessibility      Prompt for macOS Accessibility permission
           --mcp-config [client]        Print MCP client JSON (http|stdio|claude|cursor|antigravity|codex|vscode)
+          --include-token              With --mcp-config: embed the per-install agent_token instead of a placeholder
         """)
         return
     }
@@ -3054,9 +3111,22 @@ func runCLIOrDaemon() {
         exit(runSelfTest())
     }
     if let idx = args.firstIndex(of: "--mcp-config") {
-        let client = (idx + 1 < args.count) ? args[idx + 1] : "http"
+        let client = (idx + 1 < args.count && !args[idx + 1].hasPrefix("--")) ? args[idx + 1] : "http"
         let port = ProcessInfo.processInfo.environment["DESK_PRESENCE_MCP_PORT"].flatMap { UInt16($0) } ?? DeskPresenceAgentServer.defaultPort
-        print(DeskPresenceAgentServer.formatMcpClientConfig(client: client, port: port))
+        let tokenDir = ProcessInfo.processInfo.environment["DESK_PRESENCE_CONFIG_DIR"] ?? (NSHomeDirectory() + "/.config/desk-presence")
+        let tokenPath = tokenDir + "/" + DeskPresenceAgentServer.agentTokenFileName
+        // The token is only printed on explicit request; by default the snippet carries a placeholder.
+        if args.contains("--include-token") {
+            let token = DeskPresenceAgentServer.loadOrCreateAgentToken(configDir: tokenDir)
+            if token.isEmpty {
+                FileHandle.standardError.write(Data("Could not read or create \(tokenPath)\n".utf8))
+                exit(1)
+            }
+            print(DeskPresenceAgentServer.formatMcpClientConfig(client: client, port: port, token: token))
+        } else {
+            print(DeskPresenceAgentServer.formatMcpClientConfig(client: client, port: port))
+            FileHandle.standardError.write(Data("HTTP clients must send the per-install token from \(tokenPath); re-run with --include-token to embed it. The stdio proxy reads it automatically.\n".utf8))
+        }
         return
     }
     if args.contains("--status") {

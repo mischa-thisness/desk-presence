@@ -8,6 +8,7 @@ import Darwin
 //   - POST /api/v1/{tool/<name>|sleep-mode|pause|thresholds|power|peers|verify-packet|config}
 //   - GET  /openapi.json (OpenAPI 3.1.0 schema)
 //   - GET  /.well-known/agent.json (machine-readable agent discovery manifest)
+// Every route requires "Authorization: Bearer <per-install token>" (agent_token file, 0600), loopback included.
 
 protocol DeskPresenceAgentBackend: AnyObject {
     func isAgentMcpEnabled() -> Bool
@@ -42,8 +43,14 @@ final class DeskPresenceAgentServer: @unchecked Sendable {
     private var listenFD: Int32 = -1
     private var running = false
     private(set) var boundPort: UInt16 = 0
+    // Per-install control-plane token (agent_token file). Never logged, never returned by any tool or route.
+    private let tokenLock = NSLock()
+    private var localToken: String = ""
+    private var tokenReloadDir: String? = nil
+    private var tokenReloadedAt: Date = .distantPast
 
     var isListening: Bool { running && listenFD >= 0 }
+    var hasLocalToken: Bool { !currentLocalToken(reload: false).isEmpty }
 
     init(backend: DeskPresenceAgentBackend) {
         self.backend = backend
@@ -62,17 +69,109 @@ final class DeskPresenceAgentServer: @unchecked Sendable {
         return diff == 0
     }
 
-    static func formatMcpClientConfig(client: String = "http", port: UInt16 = defaultPort) -> String {
+    static let agentTokenFileName = "agent_token"
+    static let agentTokenDisplayPath = "~/.config/desk-presence/agent_token"
+    static let agentTokenPlaceholder = "REPLACE_WITH_CONTENTS_OF_agent_token"
+
+    static func isWellFormedAgentToken(_ token: String) -> Bool {
+        let bytes = Array(token.utf8)
+        guard bytes.count >= 32, bytes.count <= 128 else { return false }
+        for b in bytes {
+            let isDigit = b >= 48 && b <= 57
+            let isUpper = b >= 65 && b <= 90
+            let isLower = b >= 97 && b <= 122
+            if !(isDigit || isUpper || isLower || b == 45 || b == 95) { return false }
+        }
+        return true
+    }
+
+    /// Reads the per-install token from `configDir`; returns "" when it is missing, malformed, a symlink,
+    /// or not owned by the current user. Group/other permission bits are removed if present.
+    static func readAgentToken(configDir: String) -> String {
+        let path = configDir + "/" + agentTokenFileName
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return "" }
+        guard (st.st_mode & S_IFMT) == S_IFREG, st.st_uid == getuid(), st.st_size <= 256 else { return "" }
+        if (st.st_mode & 0o077) != 0 {
+            chmod(path, 0o600)
+        }
+        guard let txt = try? String(contentsOfFile: path, encoding: .utf8) else { return "" }
+        let token = txt.trimmingCharacters(in: .whitespacesAndNewlines)
+        return isWellFormedAgentToken(token) ? token : ""
+    }
+
+    /// Returns the per-install control-plane token, creating `agent_token` (256 random bits, hex, mode 0600)
+    /// on first use. Returns "" when no token can be stored; the server then rejects every request (fails closed).
+    static func loadOrCreateAgentToken(configDir: String) -> String {
+        let path = configDir + "/" + agentTokenFileName
+        for attempt in 0..<3 {
+            let existing = readAgentToken(configDir: configDir)
+            if !existing.isEmpty { return existing }
+
+            try? FileManager.default.createDirectory(atPath: configDir, withIntermediateDirectories: true)
+            if (try? FileManager.default.attributesOfItem(atPath: path)) != nil {
+                // Another process may be writing it right now; give it a moment before replacing a bad file.
+                if attempt == 0 {
+                    usleep(150_000)
+                    continue
+                }
+                Darwin.unlink(path)
+            }
+            let fd = Darwin.open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+            if fd < 0 {
+                // Lost a creation race or the directory is not writable: loop and re-read.
+                usleep(50_000)
+                continue
+            }
+            Darwin.fchmod(fd, 0o600)
+            let token = (0..<32).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
+            let bytes = Array((token + "\n").utf8)
+            let written = Darwin.write(fd, bytes, bytes.count)
+            Darwin.close(fd)
+            if written == bytes.count { return token }
+            Darwin.unlink(path)
+        }
+        return readAgentToken(configDir: configDir)
+    }
+
+    /// Installs the token loopback clients must present. With `reloadDir` set, a failed comparison re-reads
+    /// `agent_token` from that directory (at most every 3 s) so a rotated token is picked up without a restart.
+    func setLocalToken(_ token: String, reloadDir: String?) {
+        tokenLock.lock()
+        localToken = token
+        tokenReloadDir = reloadDir
+        tokenLock.unlock()
+    }
+
+    private func currentLocalToken(reload: Bool) -> String {
+        tokenLock.lock()
+        defer { tokenLock.unlock() }
+        if reload, let dir = tokenReloadDir, Date().timeIntervalSince(tokenReloadedAt) >= 3.0 {
+            tokenReloadedAt = Date()
+            let fresh = Self.readAgentToken(configDir: dir)
+            if !fresh.isEmpty { localToken = fresh }
+        }
+        return localToken
+    }
+
+    /// MCP client snippet. HTTP clients must send the per-install token; it is only embedded when `token`
+    /// is supplied (--include-token), otherwise a placeholder is printed so the secret does not end up in
+    /// terminal scrollback or logs by default.
+    static func formatMcpClientConfig(client: String = "http", port: UInt16 = defaultPort, token: String? = nil) -> String {
         let c = client.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let url = "http://127.0.0.1:\(port)/mcp"
+        let bearerValue: String = (token?.isEmpty ?? true) ? agentTokenPlaceholder : (token ?? agentTokenPlaceholder)
+        let headers: [String: String] = ["Authorization": "Bearer " + bearerValue]
         let obj: [String: Any]
         switch c {
         case "vscode":
-            obj = ["servers": ["desk-presence": ["type": "http", "url": url]]]
+            let entry: [String: Any] = ["type": "http", "url": url, "headers": headers]
+            obj = ["servers": ["desk-presence": entry]]
         case "claude", "stdio", "python":
             obj = ["mcpServers": ["desk-presence": ["command": "python3", "args": ["mcp/desk_presence_mcp.py"]]]]
         default:
-            obj = ["mcpServers": ["desk-presence": ["url": url]]]
+            let entry: [String: Any] = ["url": url, "headers": headers]
+            obj = ["mcpServers": ["desk-presence": entry]]
         }
         return encodeJSONString(obj, pretty: true)
     }
@@ -208,16 +307,22 @@ final class DeskPresenceAgentServer: @unchecked Sendable {
         }
     }
 
-    private func authorize(remoteIP: String, bearer: String?) -> Bool {
-        let expected = backend?.getAgentRemoteToken() ?? ""
-        if remoteIP == "127.0.0.1" {
-            if !expected.isEmpty, let provided = bearer, !provided.isEmpty {
-                return Self.constantTimeEquals(provided, expected)
-            }
-            return true
-        }
-        guard !expected.isEmpty, let provided = bearer, !provided.isEmpty else { return false }
-        return Self.constantTimeEquals(provided, expected)
+    /// Every request must carry a Bearer token, loopback included: being able to connect to 127.0.0.1 does
+    /// not identify the caller (other accounts and sandboxed processes can too). Loopback peers may present
+    /// the per-install token or the configured agent_remote_token; other peers must present agent_remote_token.
+    func authorize(remoteIP: String, bearer: String?) -> Bool {
+        guard let provided = bearer, !provided.isEmpty else { return false }
+        let remote = backend?.getAgentRemoteToken() ?? ""
+        let remoteOk = !remote.isEmpty && Self.constantTimeEquals(provided, remote)
+        guard remoteIP == "127.0.0.1" else { return remoteOk }
+        if remoteOk { return true }
+
+        let local = currentLocalToken(reload: false)
+        if !local.isEmpty && Self.constantTimeEquals(provided, local) { return true }
+
+        // The token file may have been replaced since it was loaded (rotation).
+        let fresh = currentLocalToken(reload: true)
+        return !fresh.isEmpty && Self.constantTimeEquals(provided, fresh)
     }
 
     private func handleClient(fd: Int32, remoteIP: String) {
@@ -306,8 +411,11 @@ final class DeskPresenceAgentServer: @unchecked Sendable {
         if let auth = headers["authorization"], auth.lowercased().hasPrefix("bearer ") {
             bearer = String(auth.dropFirst(7)).trimmingCharacters(in: .whitespaces)
         }
+        // Authentication gates every route (discovery, OpenAPI, MCP, REST and SSE), loopback included.
         if !authorize(remoteIP: remoteIP, bearer: bearer) {
-            sendJson(fd: fd, status: 401, obj: ["ok": false, "error": "unauthorized"])
+            let hint = "Send 'Authorization: Bearer <token>' with the per-install token stored in \(Self.agentTokenDisplayPath) (the bundled stdio proxy mcp/desk_presence_mcp.py does this automatically)."
+            sendJson(fd: fd, status: 401, obj: ["ok": false, "error": "unauthorized", "hint": hint],
+                     extra: ["WWW-Authenticate": "Bearer realm=\"desk-presence\""])
             return
         }
 
@@ -806,6 +914,8 @@ final class DeskPresenceAgentServer: @unchecked Sendable {
             ],
             "security": [
                 "loopback_only_default": true,
+                "bearer_token_required": true,
+                "token_file": Self.agentTokenDisplayPath,
                 "rejects_browser_origin": true,
                 "cache_control": "no-store",
                 "unlock_requires_opt_in_and_confirm": true,
@@ -823,6 +933,16 @@ final class DeskPresenceAgentServer: @unchecked Sendable {
                 "description": "Loopback-only REST, SSE, and Streamable HTTP MCP control plane for DeskPresence."
             ],
             "servers": [["url": "http://127.0.0.1:\(boundPort)"]],
+            "components": [
+                "securitySchemes": [
+                    "bearerAuth": [
+                        "type": "http",
+                        "scheme": "bearer",
+                        "description": "Per-install token from \(Self.agentTokenDisplayPath) (required on every route, loopback included)."
+                    ]
+                ]
+            ],
+            "security": [["bearerAuth": [String]()]],
             "paths": [
                 "/mcp": ["post": ["summary": "Streamable HTTP MCP JSON-RPC 2.0 endpoint"]],
                 "/.well-known/agent.json": ["get": ["summary": "Agent discovery manifest"]],

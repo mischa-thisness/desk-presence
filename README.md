@@ -28,7 +28,7 @@ Licensed under the [MIT License](LICENSE).
   - **Universal Stdio & Standalone HTTP MCP (`mcp/desk_presence_mcp.py`):** Pure Python 3.9+ stdlib (zero pip packages) supporting fast-path proxy to `:18431/mcp`, full offline config/IPC/HMAC fallback, `--http` mode, `--print-config`, and isolated `--self-test`.
   - **10 Intent-Shaped Tools + 4 Live Resources + 3 Prompts:** Full read/write control over live proximity telemetry, transition logs, Bedtime Sleep Mode, timed pause/resume, RSSI hysteresis calibration, peer management, cryptographic BLE frame verification, sanitized config, diagnostics, and strictly gated power actions.
   - **Local REST API v1 + OpenAPI 3.1 + Live SSE Events:** `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` real-time SSE stream, plus repo-root [llms.txt](llms.txt), [AGENTS.md](AGENTS.md), and portable [skills/desk-presence/SKILL.md](skills/desk-presence/SKILL.md).
-  - **Built-In Security Guardrails:** Loopback-only (`127.0.0.1`) default, browser `Origin:` CSRF rejection (`403`), `Cache-Control: no-store`, optional constant-time Bearer token auth, `agent_mcp_enabled` kill switch, gated unlock (`agent_allow_unlock: false` by default, file-only opt-in + `confirm: true` + phone proximity), file-only security guardrails, and zero secret leakage.
+  - **Built-In Security Guardrails:** Loopback-only (`127.0.0.1`) default, browser `Origin:` CSRF rejection (`403`), `Cache-Control: no-store`, per-install Bearer token on every route, `agent_mcp_enabled` kill switch, gated unlock (`agent_allow_unlock: false` by default, file-only opt-in + `confirm: true` + phone proximity), file-only security guardrails, and zero secret leakage.
 
 - **Cryptographically Signed BLE Beacons (Zero Pairing · Zero Cloud):**
   - 15-byte canonical payload (`version || node_id || flags || 30s_time_bucket || HMAC-SHA256[:8]`) over Service UUID `0xFD43` / Company ID `0x4D47` (Manufacturer Data on Android/Windows; Base64URL `DP...` LocalName on macOS). See [protocol/PROTOCOL.md](protocol/PROTOCOL.md).
@@ -57,12 +57,15 @@ Works with Antigravity, Cursor, Claude Code, Codex, Windsurf, and OpenAI Agents:
 {
   "mcpServers": {
     "desk-presence": {
-      "url": "http://127.0.0.1:18431/mcp"
+      "url": "http://127.0.0.1:18431/mcp",
+      "headers": { "Authorization": "Bearer REPLACE_WITH_CONTENTS_OF_agent_token" }
     }
   }
 }
 ```
-For **VS Code** (`.vscode/mcp.json`), use `"servers": { "desk-presence": { "type": "http", "url": "http://127.0.0.1:18431/mcp" } }`.
+For **VS Code** (`.vscode/mcp.json`), use `"servers": { "desk-presence": { "type": "http", "url": "http://127.0.0.1:18431/mcp", "headers": { "Authorization": "Bearer ..." } } }`.
+
+Every request to the local control plane must carry the **per-install token** as `Authorization: Bearer <token>`, loopback included (`401` otherwise). The daemon creates the token on first start in `~/.config/desk-presence/agent_token` (readable by your user only). The stdio server in Option B reads that file by itself, so it needs no token in its client config.
 
 **Option B — Universal Stdio MCP (Claude Desktop / Offline Fallback / Linux):**
 ```json
@@ -75,7 +78,7 @@ For **VS Code** (`.vscode/mcp.json`), use `"servers": { "desk-presence": { "type
   }
 }
 ```
-Generate client snippets automatically with `python3 mcp/desk_presence_mcp.py --print-config [http|stdio|claude|cursor|antigravity|codex|vscode]`, `desk-presence --mcp-config http`, or `DeskPresenceService.exe --mcp-config http`.
+Generate client snippets automatically with `python3 mcp/desk_presence_mcp.py --print-config [http|stdio|claude|cursor|antigravity|codex|vscode]`, `desk-presence --mcp-config http`, or `DeskPresenceService.exe --mcp-config http`. HTTP snippets carry a placeholder for the token; add `--include-token` to embed the real one (it is then printed to your terminal).
 
 ### MCP Tools, Resources & Prompts
 
@@ -105,21 +108,25 @@ Generate client snippets automatically with `python3 mcp/desk_presence_mcp.py --
 
 ### Local REST API v1, OpenAPI 3.1 & Real-Time SSE
 
-All capabilities are also exposed as standard HTTP endpoints on `http://127.0.0.1:18431`:
+All capabilities are also exposed as standard HTTP endpoints on `http://127.0.0.1:18431`. Every route, including discovery and OpenAPI, requires `Authorization: Bearer <per-install token>`:
 - **Discovery & Live Stream (`GET`):** `/.well-known/agent.json`, `/openapi.json`, `/api/v1/status`, `/api/v1/events` (`text/event-stream` SSE), `/api/v1/history`, `/api/v1/peers`, `/api/v1/config`, `/api/v1/diagnostics`.
 - **Control (`POST`):** `/api/v1/sleep-mode`, `/api/v1/pause`, `/api/v1/thresholds`, `/api/v1/power`, `/api/v1/peers`, `/api/v1/verify-packet`, `/api/v1/config`, `/api/v1/tool/<name>`.
 
 ```bash
+# Per-install token (PowerShell: $TOKEN = Get-Content "$HOME\.config\desk-presence\agent_token")
+TOKEN="$(cat ~/.config/desk-presence/agent_token)"
+
 # Inspect live proximity & power status
-curl -s http://127.0.0.1:18431/api/v1/status
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:18431/api/v1/status
 
 # Pause proximity auto-lock for 45 minutes
 curl -s -X POST http://127.0.0.1:18431/api/v1/pause \
+  -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"action":"pause","duration_minutes":45}'
 
 # Subscribe to real-time SSE state updates
-curl -N http://127.0.0.1:18431/api/v1/events
+curl -N -H "Authorization: Bearer $TOKEN" http://127.0.0.1:18431/api/v1/events
 ```
 
 See [mcp/README.md](mcp/README.md) for complete schemas, remote Bearer token auth, and self-test instructions (`python3 mcp/desk_presence_mcp.py --self-test`).
@@ -258,6 +265,8 @@ Both macOS and Windows daemons and `mcp/desk_presence_mcp.py` share a unified co
 | `agent_unlock_requires_proximity` | `true` | Agent unlock additionally needs a fresh verified phone beacon at unlock range; set `false` only if you really want unlock without the phone nearby |
 | `agent_remote_token` | `""` | Leave blank for loopback-only; set a strong secret to authorize remote `Bearer` clients |
 
+The per-install token that local clients present is not a `config.json` key: it lives in `~/.config/desk-presence/agent_token` (created automatically, owner-only). To rotate it, delete the file and restart the daemon, then update your HTTP client configs.
+
 Security guardrails are **file-only**: `agent_allow_unlock`, `agent_allow_lock`, `agent_mcp_enabled`, `agent_mcp_port`, `agent_unlock_requires_proximity`, `walk_back_auto_unlock_enabled`, `sleep_mode_auto_unlock_on_wake` (and all tokens) can only be changed by editing `config.json`; `presence_config` and `POST /api/v1/config` reject them with `guardrail_file_only`.
 
 ---
@@ -266,7 +275,7 @@ Security guardrails are **file-only**: `agent_allow_unlock`, `agent_allow_lock`,
 
 - **Zero Cloud / Zero Pairing:** All proximity advertisements are stateless, non-connectable BLE frames authenticated with 256-bit `HMAC-SHA256` and 30-second rolling time buckets.
 - **OS-Native Credential Isolation:** Windows unlock credentials use `LocalMachine` DPAPI + `secret.hex` entropy under a `SYSTEM` + `Administrators`-only directory and single-use `SecureZeroMemory` wiping; macOS uses stock login Keychain silent reads (`LAContext.interactionNotAllowed = true`).
-- **Hardened Loopback MCP Plane:** Strict `127.0.0.1` bind by default, browser `Origin:` CSRF rejection (`403`), `Cache-Control: no-store`, constant-time Bearer auth, automatic secret redaction in `presence://config`, file-only guardrails, and proximity-gated `unlock` protection.
+- **Hardened Loopback MCP Plane:** Strict `127.0.0.1` bind by default, a per-install Bearer token required on every request (`401` otherwise, loopback included), browser `Origin:` CSRF rejection (`403`), `Cache-Control: no-store`, constant-time token comparison, automatic secret redaction in `presence://config`, file-only guardrails, and proximity-gated `unlock` protection.
 
 Read the full threat model in [SECURITY.md](SECURITY.md).
 
