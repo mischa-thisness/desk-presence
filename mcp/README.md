@@ -75,13 +75,13 @@ python3 mcp/desk_presence_mcp.py --http --port 18431
 |---|---:|---:|---|
 | `presence_status` | Yes | No | Unified live proximity state, smoothed BLE RSSI, beacon age, lock/sleep state, peers, thresholds, guardrails |
 | `presence_events` | Yes | No | Recent proximity transitions, walk-away locks, walk-back wakes/unlocks, sleep mode changes, anomaly logs |
-| `presence_sleep_mode` | No | No | `get` / `enable` / `disable` / `toggle` Bedtime Sleep Mode (mute all outputs + displays dark + BLE awake) |
-| `presence_pause` | No | No | `status` / `pause` (optional `duration_minutes` auto-resume) / `resume` proximity auto-lock |
-| `presence_thresholds` | No | No | Inspect or tune RSSI hysteresis (`lock_rssi_dbm`, `unlock_rssi_dbm`, `desk_present_rssi_dbm`) & timers |
+| `presence_sleep_mode` | No | Yes | `get` / `enable` / `disable` / `toggle` Bedtime Sleep Mode (mute all outputs + displays dark + BLE awake) |
+| `presence_pause` | No | Yes | `status` / `pause` (optional `duration_minutes` auto-resume) / `resume` proximity auto-lock |
+| `presence_thresholds` | No | Yes | Inspect or tune RSSI hysteresis (`lock_rssi_dbm`, `unlock_rssi_dbm`, `desk_present_rssi_dbm`) & timers |
 | `presence_power_action` | No | Yes | `lock`, `display_off`, `wake`, or `unlock` (**strictly gated** by the on-disk `agent_allow_unlock: true`, `confirm: true`, and phone proximity) |
-| `presence_peers` | No | No | `list` / `upsert` / `remove` configured workstation and mobile beacon nodes in `config.json` |
+| `presence_peers` | No | Yes | `list` / `upsert` / `remove` configured workstation and mobile beacon nodes in `config.json` |
 | `presence_verify_packet` | Yes | No | Cryptographically verify a 15B hex payload, 17B mfg frame, or macOS `DP...` LocalName via HMAC-SHA256 |
-| `presence_config` | No | No | `get` sanitized `config.json` (secrets redacted) or `set` allow-listed tunables (security guardrails are file-only) |
+| `presence_config` | No | Yes | `get` sanitized `config.json` (secrets redacted) or `set` allow-listed tunables (security guardrails are file-only) |
 | `presence_diagnostics` | Yes | No | Non-destructive BLE, Credential Provider / LaunchAgent, secret-presence, and config hygiene check |
 
 ### 4 Live Resources (`resources/read`)
@@ -133,6 +133,7 @@ curl -N http://127.0.0.1:18431/api/v1/events
 - **File-Only Guardrails:** `agent_allow_unlock`, `agent_allow_lock`, `agent_mcp_enabled`, `agent_mcp_port`, `agent_unlock_requires_proximity`, `walk_back_auto_unlock_enabled`, `sleep_mode_auto_unlock_on_wake` cannot be written through `presence_config` or `POST /api/v1/config` (`guardrail_file_only`). Only `node_name`, `enabled`, `walk_away_lock_enabled`, `walk_back_wake_enabled`, `sleep_mode_keep_ble_awake` and `sleep_mode_locks_screen` are writable there.
 - **Sleep Mode Never Unlocks For API Callers:** `presence_sleep_mode(action="disable"|"toggle")` un-mutes and wakes the displays only. An automatic unlock after Sleep Mode happens solely when the phone itself clears the flag while unlocked and at the desk.
 - **Strict Value Types:** Boolean settings and `confirm` must be real JSON booleans. Strings such as `"false"` are rejected with `invalid_value_type` (or treated as not confirmed) and never coerced.
+- **Destructive Annotations & Untrusted Text:** All six state-changing tools carry `destructiveHint: true`. Peer and node free text and log lines are sanitized (single line, no control/format characters, length-limited) and must be treated as data, not instructions.
 - **Zero Secret Leakage:** `secret.hex`, DPAPI credentials, Keychain passwords, and `agent_remote_token` are never exposed or remotely mutable over MCP.
 
 ## Self-Test (Isolated Temp Config — Zero Mutation)

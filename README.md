@@ -83,13 +83,13 @@ Generate client snippets automatically with `python3 mcp/desk_presence_mcp.py --
 |---|---:|---:|---|
 | `presence_status` | Yes | No | Unified proximity state, EMA RSSI, beacon age, lock/sleep mode, peers, thresholds, guardrails |
 | `presence_events` | Yes | No | Recent proximity transitions, lock/unlock/wake/sleep events, and anomaly logs |
-| `presence_sleep_mode` | No | No | `get` / `enable` / `disable` / `toggle` Bedtime Sleep Mode (mute audio + keep displays dark) |
-| `presence_pause` | No | No | `status` / `pause` (indefinite or `duration_minutes` auto-resume) / `resume` auto-lock |
-| `presence_thresholds` | No | No | Read or calibrate RSSI hysteresis (`lock_rssi_dbm`, `unlock_rssi_dbm`, `desk_present_rssi_dbm`) & timers |
+| `presence_sleep_mode` | No | Yes | `get` / `enable` / `disable` / `toggle` Bedtime Sleep Mode (mute audio + keep displays dark) |
+| `presence_pause` | No | Yes | `status` / `pause` (indefinite or `duration_minutes` auto-resume) / `resume` auto-lock |
+| `presence_thresholds` | No | Yes | Read or calibrate RSSI hysteresis (`lock_rssi_dbm`, `unlock_rssi_dbm`, `desk_present_rssi_dbm`) & timers |
 | `presence_power_action` | No | Yes | `lock`, `display_off`, `wake`, or `unlock` (`unlock` gated by the on-disk `agent_allow_unlock: true`, `confirm: true`, and phone proximity) |
-| `presence_peers` | No | No | `list` / `upsert` / `remove` configured workstation and mobile beacon peer nodes |
+| `presence_peers` | No | Yes | `list` / `upsert` / `remove` configured workstation and mobile beacon peer nodes |
 | `presence_verify_packet` | Yes | No | Cryptographically verify a 15B hex, 17B mfg hex, or macOS `DP...` LocalName frame via HMAC-SHA256 |
-| `presence_config` | No | No | `get` (secrets redacted) or `set` allow-listed tunables (security guardrails are file-only) |
+| `presence_config` | No | Yes | `get` (secrets redacted) or `set` allow-listed tunables (security guardrails are file-only) |
 | `presence_diagnostics` | Yes | No | Run BLE, Credential Provider / LaunchAgent, secret-hygiene, and config self-check |
 
 - **4 Live Resources (`resources/read`):** `presence://status`, `presence://events`, `presence://peers`, `presence://config` *(all keys & tokens strictly redacted)*.
