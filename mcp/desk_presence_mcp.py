@@ -413,53 +413,42 @@ def load_config() -> Dict[str, Any]:
     return load_config_with_style()[0]
 
 
-def save_config(cfg: Dict[str, Any], preserve_style: Optional[str] = None) -> None:
+def _norm_key(k: Any) -> str:
+    return str(k).replace("_", "").lower()
+
+
+def merge_config(existing: Dict[str, Any], canonical: Dict[str, Any]) -> Dict[str, Any]:
+    """Merges canonical snake_case settings into a parsed config.json (protocol/state-files.md): every existing
+    spelling of a setting is updated in place, a setting with no existing spelling is added in snake_case, and
+    unknown keys are kept unchanged."""
+    out = dict(existing)
+    for key, value in canonical.items():
+        nk = _norm_key(key)
+        matches = [k for k in out if _norm_key(k) == nk]
+        merged: Any = value
+        if nk == "peers" and isinstance(value, list):
+            # Keep the peer-object key spelling the file already uses (Id/NodeId, nodeId, node_id).
+            spelling: Dict[str, str] = {}
+            for m in matches:
+                for old in out[m] if isinstance(out[m], list) else []:
+                    if isinstance(old, dict):
+                        spelling.update({_norm_key(pk): pk for pk in old})
+            merged = [{spelling.get(_norm_key(pk), pk): pv for pk, pv in p.items()} for p in value if isinstance(p, dict)]
+        if matches:
+            for m in matches:
+                out[m] = merged
+        else:
+            out[key] = merged
+    return out
+
+
+def save_config(cfg: Dict[str, Any]) -> None:
     existing_raw, err = read_config_raw()
     if err is not None:
         # Never replace a file the user may be hand-editing with defaults plus one change.
         raise ConfigFileError(err)
-    existing_style = _detect_config_style(existing_raw)
-    style = preserve_style or (existing_style if existing_raw else "snake")
-
-    out: Dict[str, Any] = {}
-    # Preserve any unrecognized user keys verbatim
-    for rk, rv in existing_raw.items():
-        if str(rk).replace("_", "").lower() not in _NORM_TO_SNAKE:
-            out[rk] = rv
-
-    for sk, (camel_k, pascal_k, _) in CONFIG_KEY_MAP.items():
-        val = cfg.get(sk)
-        if style == "pascal":
-            out_key = pascal_k
-            if sk == "peers" and isinstance(val, list):
-                val = [
-                    {
-                        "Id": p.get("id", ""),
-                        "Name": p.get("name", ""),
-                        "Role": p.get("role", "beacon"),
-                        "NodeId": int(p.get("node_id", 1)),
-                        "Host": p.get("host", ""),
-                        "Notes": p.get("notes", ""),
-                    }
-                    for p in val
-                ]
-        elif style == "camel":
-            out_key = camel_k
-            if sk == "peers" and isinstance(val, list):
-                val = [
-                    {
-                        "id": p.get("id", ""),
-                        "name": p.get("name", ""),
-                        "role": p.get("role", "beacon"),
-                        "nodeId": int(p.get("node_id", 1)),
-                        "host": p.get("host", ""),
-                        "notes": p.get("notes", ""),
-                    }
-                    for p in val
-                ]
-        else:
-            out_key = sk
-        out[out_key] = val
+    canonical = {sk: cfg.get(sk, default) for sk, (_, _, default) in CONFIG_KEY_MAP.items()}
+    out = merge_config(existing_raw, canonical)
 
     p = config_path()
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -2225,6 +2214,9 @@ def run_self_test() -> int:
                    and after_bom.get("AgentAllowLock") is False and after_bom.get("UserNote") == "keep me"
                    and len(after_bom.get("Peers", [])) == 1 and not cfg_file.read_bytes().startswith(bom),
                    "config.json with a UTF-8 BOM loads, and a save keeps every user key and writes no BOM")
+            expect(after_bom.get("enabled") is False and "Enabled" not in after_bom and "NodeName" in after_bom and "node_name" not in after_bom
+                   and after_bom["Peers"][0].get("Id") == "p1" and "id" not in after_bom["Peers"][0] and b"\r" not in cfg_file.read_bytes(),
+                   "Config saves merge in place: existing keys keep their spelling, missing keys are added in snake_case")
             sleep_file.write_bytes(bom + json.dumps({"SleepModeActive": True, "PendingLocalCommand": ""}).encode("utf-8"))
             expect(_read_sleep_state().get("sleep_mode_active") is True, "sleep_mode.json with a UTF-8 BOM is read")
             status_file = status_path()

@@ -51,6 +51,77 @@ enum DPStateFiles {
         }
         return nil
     }
+
+    /// DESK_PRESENCE_CONFIG_DIR or ~/.config/desk-presence. The daemon, every CLI flag and the Python server
+    /// resolve it the same way, so a CLI command acts on the files the running daemon uses.
+    static var configDir: String {
+        let env = (ProcessInfo.processInfo.environment["DESK_PRESENCE_CONFIG_DIR"] ?? "").trimmingCharacters(in: .whitespaces)
+        return env.isEmpty ? NSHomeDirectory() + "/.config/desk-presence" : env
+    }
+
+    /// DESK_PRESENCE_STATE_DIR or ~/.local/state/desk-presence.
+    static var stateDir: String {
+        let env = (ProcessInfo.processInfo.environment["DESK_PRESENCE_STATE_DIR"] ?? "").trimmingCharacters(in: .whitespaces)
+        return env.isEmpty ? NSHomeDirectory() + "/.local/state/desk-presence" : env
+    }
+
+    static func normalizeKey(_ key: String) -> String {
+        key.replacingOccurrences(of: "_", with: "").lowercased()
+    }
+
+    /// Merges canonical snake_case settings into the parsed config.json: every existing spelling of a setting
+    /// is updated in place, a setting with no existing spelling is added in snake_case, unknown keys are kept.
+    static func mergeConfig(existing: [String: Any], canonical: [String: Any]) -> [String: Any] {
+        var out = existing
+        for (key, value) in canonical {
+            let nk = normalizeKey(key)
+            let matches: [String] = out.keys.filter { normalizeKey($0) == nk }
+            var merged: Any = value
+            if nk == "peers", let peers = value as? [[String: Any]] {
+                // Keep the peer-object key spelling the file already uses (Id/NodeId, nodeId, node_id).
+                var spelling: [String: String] = [:]
+                for m in matches {
+                    for p in (out[m] as? [[String: Any]]) ?? [] {
+                        for pk in p.keys { spelling[normalizeKey(pk)] = pk }
+                    }
+                }
+                merged = peers.map { p -> [String: Any] in
+                    var styled: [String: Any] = [:]
+                    for (pk, pv) in p { styled[spelling[normalizeKey(pk)] ?? pk] = pv }
+                    return styled
+                }
+            }
+            if matches.isEmpty {
+                out[key] = merged
+            } else {
+                for m in matches { out[m] = merged }
+            }
+        }
+        return out
+    }
+
+    /// Saves `config` by merging it into the existing file (protocol/state-files.md). Returns nil on success,
+    /// otherwise why nothing was written; an unparseable file is never overwritten.
+    static func saveConfigMerged(_ config: DeskConfig, atPath path: String) -> String? {
+        if let problem = configFileProblem(atPath: path) { return problem }
+        var existing: [String: Any] = [:]
+        if let data = FileManager.default.contents(atPath: path),
+           let obj = (try? JSONSerialization.jsonObject(with: stripBOM(data))) as? [String: Any] {
+            existing = obj
+        }
+        guard let canonData = try? encoder().encode(config),
+              let canonical = (try? JSONSerialization.jsonObject(with: canonData)) as? [String: Any],
+              let out = try? JSONSerialization.data(withJSONObject: mergeConfig(existing: existing, canonical: canonical),
+                                                    options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) else {
+            return "encode_failed"
+        }
+        do {
+            try writeAtomic(out, toPath: path)
+        } catch {
+            return "write_failed"
+        }
+        return nil
+    }
 }
 
 struct PeerNode: Codable {
@@ -991,8 +1062,8 @@ enum MacPowerControl {
 }
 
 final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheralManagerDelegate, DeskPresenceAgentBackend {
-    private let configDir = ProcessInfo.processInfo.environment["DESK_PRESENCE_CONFIG_DIR"] ?? (NSHomeDirectory() + "/.config/desk-presence")
-    private let stateDir = ProcessInfo.processInfo.environment["DESK_PRESENCE_STATE_DIR"] ?? (NSHomeDirectory() + "/.local/state/desk-presence")
+    private let configDir = DPStateFiles.configDir
+    private let stateDir = DPStateFiles.stateDir
     private var secret: Data = Data()
     private var config = DeskConfig()
     private var configLastMtime: Date? = nil
@@ -2040,15 +2111,15 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
     private func saveConfigLocked() -> Bool {
         if selfTestMode { return true }
         let p = configDir + "/config.json"
-        if let problem = DPStateFiles.configFileProblem(atPath: p) {
-            if problem != "config_unreadable" { configParseError = problem }
-            appendEventLog(problem == "config_unreadable" ? "config_save_refused:config_unreadable" : "config_save_refused:config_parse_error")
-            return false
-        }
-        guard let data = try? DPStateFiles.encoder().encode(config) else { return false }
-        do {
-            try DPStateFiles.writeAtomic(data, toPath: p)
-        } catch {
+        // Merges into the parsed file so comments-as-keys, unknown keys and the file's key style survive.
+        if let problem = DPStateFiles.saveConfigMerged(config, atPath: p) {
+            switch problem {
+            case "config_unreadable", "encode_failed", "write_failed":
+                appendEventLog("config_save_refused:" + problem)
+            default:
+                configParseError = problem
+                appendEventLog("config_save_refused:config_parse_error")
+            }
             return false
         }
         configLastMtime = (try? FileManager.default.attributesOfItem(atPath: p)[.modificationDate]) as? Date
@@ -2800,7 +2871,7 @@ func readMaskedPassword(prompt: String) -> String? {
 }
 
 func sendLocalSleepCommand(_ cmd: String) {
-    let stateDir = NSHomeDirectory() + "/.local/state/desk-presence"
+    let stateDir = DPStateFiles.stateDir
     try? FileManager.default.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
     let path = stateDir + "/sleep_mode.json"
     var st = (FileManager.default.contents(atPath: path).flatMap { try? JSONDecoder().decode(PersistedSleepState.self, from: DPStateFiles.stripBOM($0)) }) ?? PersistedSleepState()
@@ -2841,7 +2912,7 @@ func runDiagnose() {
     print("Any display awake now:       \(awake)")
     print("Default audio muted now:     \(muted)")
 
-    let statusPath = NSHomeDirectory() + "/.local/state/desk-presence/status.json"
+    let statusPath = DPStateFiles.stateDir + "/status.json"
     if let txt = try? String(contentsOfFile: statusPath, encoding: .utf8),
        let data = txt.data(using: .utf8),
        let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
@@ -2985,6 +3056,27 @@ func runSelfTest() -> Int32 {
     let cfgEncoded: String = (try? DPStateFiles.encoder().encode(DeskConfig())).flatMap { String(data: $0, encoding: .utf8) } ?? ""
     expect(cfgEncoded.contains("\"walk_back_phone_unlocked_within_sec\"") && cfgEncoded.contains("\"agent_mcp_port\"") && !cfgEncoded.contains("lockRssiDbm"),
            "config.json is written with canonical snake_case keys (protocol/config.schema.json)")
+    let mergeDir: String = NSTemporaryDirectory() + "desk-presence-selftest-merge-" + UUID().uuidString
+    try? FileManager.default.createDirectory(atPath: mergeDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(atPath: mergeDir) }
+    let mergePath: String = mergeDir + "/config.json"
+    let legacyPascal: String = #"{"Enabled":true,"LockRssiDbm":-86.5,"UserNote":"keep me","Peers":[{"Id":"p1","NodeId":2}]}"#
+    try? legacyPascal.write(toFile: mergePath, atomically: true, encoding: .utf8)
+    var mergeCfg = DeskConfig()
+    if let d = FileManager.default.contents(atPath: mergePath), let c = try? JSONDecoder().decode(DeskConfig.self, from: d) { mergeCfg = c }
+    mergeCfg.enabled = false
+    let mergeErr: String? = DPStateFiles.saveConfigMerged(mergeCfg, atPath: mergePath)
+    let merged: [String: Any] = FileManager.default.contents(atPath: mergePath).flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] } ?? [:]
+    let mergedPeers: [[String: Any]] = merged["Peers"] as? [[String: Any]] ?? []
+    expect(mergeErr == nil && (merged["Enabled"] as? Bool) == false && (merged["UserNote"] as? String) == "keep me"
+           && merged["enabled"] == nil && (merged["LockRssiDbm"] as? NSNumber)?.doubleValue == -86.5
+           && merged["agent_mcp_port"] != nil && (mergedPeers.first?["NodeId"] as? NSNumber)?.intValue == 2,
+           "Config saves merge into the file: existing key style and unknown keys survive, new keys are snake_case")
+    let brokenOnDisk: String = #"{"enabled": tru"#
+    try? brokenOnDisk.write(toFile: mergePath, atomically: true, encoding: .utf8)
+    let refusedSave: String? = DPStateFiles.saveConfigMerged(DeskConfig(), atPath: mergePath)
+    let brokenUntouched: Bool = (try? String(contentsOfFile: mergePath, encoding: .utf8)) == brokenOnDisk
+    expect(refusedSave != nil && brokenUntouched, "A config save never overwrites an unparseable config.json")
 
     // 2b) Guardrails: never walk-away lock already-off displays, never re-arm on brief jitter, never wake lit wake-only displays
     expect(DeskPresenceDaemon.shouldSkipWalkAway(skipWhenDisplaysOff: true, displaysAsleep: true),
@@ -3390,7 +3482,7 @@ func runCLIOrDaemon() {
     if let idx = args.firstIndex(of: "--mcp-config") {
         let client = (idx + 1 < args.count && !args[idx + 1].hasPrefix("--")) ? args[idx + 1] : "http"
         let port = ProcessInfo.processInfo.environment["DESK_PRESENCE_MCP_PORT"].flatMap { UInt16($0) } ?? DeskPresenceAgentServer.defaultPort
-        let tokenDir = ProcessInfo.processInfo.environment["DESK_PRESENCE_CONFIG_DIR"] ?? (NSHomeDirectory() + "/.config/desk-presence")
+        let tokenDir = DPStateFiles.configDir
         let tokenPath = tokenDir + "/" + DeskPresenceAgentServer.agentTokenFileName
         // The token is only printed on explicit request; by default the snippet carries a placeholder.
         if args.contains("--include-token") {
@@ -3407,7 +3499,7 @@ func runCLIOrDaemon() {
         return
     }
     if args.contains("--status") {
-        let p = NSHomeDirectory() + "/.local/state/desk-presence/status.json"
+        let p = DPStateFiles.stateDir + "/status.json"
         if let txt = try? String(contentsOfFile: p, encoding: .utf8) {
             print(txt)
         } else {
@@ -3549,14 +3641,25 @@ func runCLIOrDaemon() {
     }
     if args.contains("--pause") || args.contains("--resume") {
         let enable = args.contains("--resume")
-        let p = NSHomeDirectory() + "/.config/desk-presence/config.json"
-        var cfg = (FileManager.default.contents(atPath: p).flatMap { try? JSONDecoder().decode(DeskConfig.self, from: $0) }) ?? DeskConfig()
+        let p = DPStateFiles.configDir + "/config.json"
+        var cfg = DeskConfig()
+        if FileManager.default.fileExists(atPath: p) {
+            // Never fall back to defaults for an existing file: a typo must not wipe peers, thresholds and guardrails.
+            guard DPStateFiles.configFileProblem(atPath: p) == nil,
+                  let data = FileManager.default.contents(atPath: p),
+                  let decoded = try? JSONDecoder().decode(DeskConfig.self, from: DPStateFiles.stripBOM(data)) else {
+                fputs("\(p) is not valid JSON; it was left untouched. Fix the file and retry.\n", stderr)
+                exit(1)
+            }
+            cfg = decoded
+        } else {
+            try? FileManager.default.createDirectory(atPath: DPStateFiles.configDir, withIntermediateDirectories: true)
+        }
         cfg.enabled = enable
         if enable { cfg.pausedUntilMs = 0 }
-        let enc = JSONEncoder()
-        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let d = try? enc.encode(cfg) {
-            try? d.write(to: URL(fileURLWithPath: p), options: .atomic)
+        if let problem = DPStateFiles.saveConfigMerged(cfg, atPath: p) {
+            fputs("Could not update \(p) (\(problem)).\n", stderr)
+            exit(1)
         }
         DistributedNotificationCenter.default().postNotificationName(
             NSNotification.Name("us.thisness.deskpresence.reload"), object: nil, userInfo: nil, deliverImmediately: true)

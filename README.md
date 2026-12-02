@@ -260,7 +260,7 @@ Uninstall cleanly at any time with `powershell -ExecutionPolicy Bypass -File .\w
 
 ## Configuration (`~/.config/desk-presence/config.json`)
 
-Both macOS and Windows daemons and `mcp/desk_presence_mcp.py` share a unified config schema at `~/.config/desk-presence/config.json` (see [config/config.example.json](config/config.example.json) and [protocol/config.schema.json](protocol/config.schema.json)). Every component writes `snake_case` keys as UTF-8 without a BOM and still reads the `camelCase` and `PascalCase` keys older builds wrote; the exact rules for this and the other shared files are in [protocol/state-files.md](protocol/state-files.md).
+Both macOS and Windows daemons and `mcp/desk_presence_mcp.py` share a unified config schema at `~/.config/desk-presence/config.json` (see [config/config.example.json](config/config.example.json) and [protocol/config.schema.json](protocol/config.schema.json)). Every component writes UTF-8 without a BOM and still reads the `camelCase` and `PascalCase` keys older builds wrote. Saves (pause, thresholds, peers, `presence_config`, `--pause`) merge into the existing file: keys you wrote keep their spelling, keys the software does not know are kept, and missing settings are added in `snake_case`. The exact rules for this and the other shared files are in [protocol/state-files.md](protocol/state-files.md).
 
 | Key | Default | Purpose |
 |---|---:|---|

@@ -1371,6 +1371,16 @@ public static class Program
                        && canonCfg["peers"]![0]!["node_id"]!.GetValue<int>() == 2 && !canonCfg.ContainsKey("NodeName"),
                     "config.json is written with canonical snake_case keys (protocol/config.schema.json)");
 
+                var legacyFile = JsonNode.Parse("""{"Enabled":true,"LockRssiDbm":-86.5,"UserNote":"keep me","Peers":[{"Id":"p1","NodeId":2}]}""")!.AsObject();
+                var legacyCfg = DeserializeConfigFlexible(legacyFile.ToJsonString());
+                legacyCfg.Enabled = false;
+                var mergedFile = MergeConfigInto(legacyFile, ConfigToCanonicalJson(legacyCfg));
+                Expect(mergedFile["Enabled"]!.GetValue<bool>() == false && mergedFile["UserNote"]!.GetValue<string>() == "keep me"
+                       && !mergedFile.ContainsKey("enabled") && !mergedFile.ContainsKey("peers") && mergedFile["LockRssiDbm"]!.GetValue<double>() == -86.5
+                       && mergedFile.ContainsKey("agent_mcp_port") && mergedFile["Peers"]![0]!["NodeId"]!.GetValue<int>() == 2
+                       && DeserializeConfigFlexible(mergedFile.ToJsonString()).Peers.Count == 1,
+                    "Config saves merge into the file: existing key style and unknown keys survive, new keys are snake_case");
+
                 File.WriteAllText(bomProbe, " 0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789ABCDEF\r\n", Encoding.Unicode);
                 string? canonSecret = CredentialVault.CanonicalSecretHex(File.ReadAllText(bomProbe));
                 Expect(canonSecret == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -2036,9 +2046,56 @@ public static class Program
             AppendEventLog(problem == "config_unreadable" ? "config_save_refused:config_unreadable" : "config_save_refused:config_parse_error");
             return false;
         }
-        WriteAllTextAtomic(ConfigPath, ConfigToCanonicalJson(_config).ToJsonString(StateFileJson));
+        // Merge into the parsed file so unknown keys and the file's key style survive (protocol/state-files.md).
+        JsonObject existing;
+        try
+        {
+            existing = File.Exists(ConfigPath) ? JsonNode.Parse(File.ReadAllText(ConfigPath)) as JsonObject ?? new JsonObject() : new JsonObject();
+        }
+        catch
+        {
+            AppendEventLog("config_save_refused:config_unreadable");
+            return false;
+        }
+        WriteAllTextAtomic(ConfigPath, MergeConfigInto(existing, ConfigToCanonicalJson(_config)).ToJsonString(StateFileJson));
         _configLastWriteUtc = File.GetLastWriteTimeUtc(ConfigPath);
         return true;
+    }
+
+    /// <summary>Merges canonical snake_case settings into a parsed config.json: every existing spelling of a
+    /// setting is updated in place, a setting with no existing spelling is added in snake_case, and keys
+    /// this build does not know are kept unchanged.</summary>
+    internal static JsonObject MergeConfigInto(JsonObject existing, JsonObject canonical)
+    {
+        foreach (var (key, value) in canonical)
+        {
+            string nk = NormalizeConfigKey(key);
+            var matches = existing.Select(kv => kv.Key).Where(k => NormalizeConfigKey(k) == nk).ToList();
+            JsonNode? merged = value?.DeepClone();
+            if (nk == "peers" && merged is JsonArray peers)
+            {
+                // Keep the peer-object key spelling the file already uses (Id/NodeId, nodeId, node_id).
+                var spelling = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var m in matches)
+                    if (existing[m] is JsonArray oldPeers)
+                        foreach (var op in oldPeers.OfType<JsonObject>())
+                            foreach (var pk in op) spelling[NormalizeConfigKey(pk.Key)] = pk.Key;
+                var styled = new JsonArray();
+                foreach (var p in peers.OfType<JsonObject>())
+                {
+                    var sp = new JsonObject();
+                    foreach (var pk in p)
+                        sp[spelling.TryGetValue(NormalizeConfigKey(pk.Key), out var s) ? s : pk.Key] = pk.Value?.DeepClone();
+                    styled.Add(sp);
+                }
+                merged = styled;
+            }
+            if (matches.Count == 0)
+                existing[key] = merged;
+            else
+                foreach (var m in matches) existing[m] = merged?.DeepClone();
+        }
+        return existing;
     }
 
     // protocol/state-files.md: shared files use snake_case keys, UTF-8 without BOM, LF line endings.
