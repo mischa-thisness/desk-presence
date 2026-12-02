@@ -1435,10 +1435,12 @@ public static class Program
                 string? trailingComma = ConfigFileProblem(probe);
                 File.WriteAllText(probe, "[1,2]");
                 string? notObject = ConfigFileProblem(probe);
+                File.WriteAllText(probe, "{\"agent_mcp_enabled\":false,\"agent_mcp_enabled\":false}");
+                string? duplicateKey = ConfigFileProblem(probe);
                 File.WriteAllText(probe, "{\"NodeName\":\"ok\"}", Encoding.UTF8); // legacy file with a BOM
                 string? fine = ConfigFileProblem(probe);
                 bool recovered = ApplyLoadedConfigText("{\"node_name\":\"fixed\"}") && _config.NodeName == "fixed" && _configParseError == null;
-                Expect(keptLastGood && trailingComma != null && notObject != null && fine == null && recovered,
+                Expect(keptLastGood && trailingComma != null && notObject != null && duplicateKey != null && fine == null && recovered,
                     "Unparseable config.json keeps the last good config, is reported, and is detected before any save");
 
                 // Cold start on a broken file (no last good config yet): fail closed, never permissive defaults.
@@ -1970,7 +1972,14 @@ public static class Program
                 cfg.Peers = peers;
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            // A duplicate key (JsonObject throws ArgumentException) or a value that cannot be decoded must not
+            // silently become "parsed, all defaults": treat it like any other unparseable file.
+            cfg = new DeskConfig();
+            error = ex is ArgumentException ? "duplicate key in JSON object" : "config values could not be decoded";
+            return false;
+        }
         return true;
     }
 
