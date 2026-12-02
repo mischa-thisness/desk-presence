@@ -883,6 +883,8 @@ public static class Program
     private static byte[] _secret = Array.Empty<byte>();
     private static DeskConfig _config = new();
     private static DateTime _configLastWriteUtc = DateTime.MinValue;
+    // Set while config.json on disk cannot be parsed; the daemon keeps running on the last good config.
+    private static string? _configParseError;
     private static DateTime _sleepStateLastWriteUtc = DateTime.MinValue;
     private static AgentServer? _agentServer;
     private static string _lastSseFingerprint = "";
@@ -1039,7 +1041,11 @@ public static class Program
         {
             _config.Enabled = args.Contains("--resume");
             if (_config.Enabled) _config.PausedUntilMs = 0;
-            SaveConfig();
+            if (!SaveConfig())
+            {
+                Console.Error.WriteLine($"{ConfigPath} is not valid JSON ({_configParseError ?? "unreadable"}); it was left untouched. Fix the file and retry.");
+                return 1;
+            }
             Console.WriteLine($"DeskPresence {(_config.Enabled ? "resumed" : "paused")}.");
             return 0;
         }
@@ -1328,6 +1334,37 @@ public static class Program
                 Expect(head.Length > 0 && head[0] == (byte)'{', "State files are written as UTF-8 without a BOM (Python can parse them)");
             }
             finally { try { File.Delete(bomProbe); } catch { } }
+        }
+        {
+            // A typo in config.json keeps the last good config live and is never saved over.
+            var lastGood = DeserializeConfigFlexible("""{"node_name":"last-good","agent_mcp_enabled":false,"agent_allow_lock":false}""");
+            var prevCfg = _config;
+            var prevErr = _configParseError;
+            bool prevSelfTest = _selfTestMode;
+            string probe = Path.Combine(Path.GetTempPath(), "desk-presence-selftest-cfg-" + Guid.NewGuid().ToString("N") + ".json");
+            _selfTestMode = true;
+            try
+            {
+                _config = lastGood;
+                bool badApplied = ApplyLoadedConfigText("{\"node_name\":\"typo\",}");
+                bool keptLastGood = !badApplied && ReferenceEquals(_config, lastGood) && _configParseError != null;
+                File.WriteAllText(probe, "{\"node_name\":\"typo\",}");
+                string? trailingComma = ConfigFileProblem(probe);
+                File.WriteAllText(probe, "[1,2]");
+                string? notObject = ConfigFileProblem(probe);
+                File.WriteAllText(probe, "{\"NodeName\":\"ok\"}", Encoding.UTF8); // legacy file with a BOM
+                string? fine = ConfigFileProblem(probe);
+                bool recovered = ApplyLoadedConfigText("{\"node_name\":\"fixed\"}") && _config.NodeName == "fixed" && _configParseError == null;
+                Expect(keptLastGood && trailingComma != null && notObject != null && fine == null && recovered,
+                    "Unparseable config.json keeps the last good config, is reported, and is detected before any save");
+            }
+            finally
+            {
+                _config = prevCfg;
+                _configParseError = prevErr;
+                _selfTestMode = prevSelfTest;
+                try { File.Delete(probe); } catch { }
+            }
         }
 
         var savedConfig = _config;
@@ -1737,13 +1774,33 @@ public static class Program
     }
 
     private static DeskConfig DeserializeConfigFlexible(string json)
+        => TryDeserializeConfig(json, out var cfg, out _) ? cfg : new DeskConfig();
+
+    /// <summary>Decodes config.json in any key style. Returns false (and leaves the caller's last good
+    /// config alone) when the text is not a JSON object, so a typo never resets settings to defaults.</summary>
+    private static bool TryDeserializeConfig(string json, out DeskConfig cfg, out string? error)
     {
-        var cfg = new DeskConfig();
+        cfg = new DeskConfig();
+        error = null;
+        JsonObject? node;
         try
         {
-            var node = JsonNode.Parse(json) as JsonObject;
-            if (node == null) return cfg;
-
+            node = JsonNode.Parse(json) as JsonObject;
+        }
+        catch (JsonException ex)
+        {
+            error = ex.LineNumber.HasValue
+                ? string.Create(CultureInfo.InvariantCulture, $"invalid JSON near line {ex.LineNumber.Value + 1}")
+                : "invalid JSON";
+            return false;
+        }
+        if (node == null)
+        {
+            error = "top-level value is not a JSON object";
+            return false;
+        }
+        try
+        {
             static string Norm(string k) => k.Replace("_", "", StringComparison.Ordinal).ToLowerInvariant();
             var map = new Dictionary<string, JsonNode?>(StringComparer.Ordinal);
             foreach (var kv in node)
@@ -1815,32 +1872,96 @@ public static class Program
             }
         }
         catch { }
-        return cfg;
+        return true;
     }
 
     private static void LoadOrInitConfig(bool force)
     {
         if (File.Exists(ConfigPath))
         {
+            DateTime mtime;
+            string text;
             try
             {
-                DateTime mtime = File.GetLastWriteTimeUtc(ConfigPath);
+                mtime = File.GetLastWriteTimeUtc(ConfigPath);
                 if (!force && mtime == _configLastWriteUtc) return;
-                _config = DeserializeConfigFlexible(File.ReadAllText(ConfigPath));
-                _configLastWriteUtc = mtime;
+                text = File.ReadAllText(ConfigPath);
+            }
+            catch
+            {
+                // Transient (an editor holding the file, a sharing violation): keep the current config and
+                // retry on the next tick. Never fall through to SaveConfig, which would overwrite the file.
                 return;
             }
-            catch { }
+            _configLastWriteUtc = mtime;
+            ApplyLoadedConfigText(text);
+            return;
         }
         SaveConfig();
     }
 
-    private static void SaveConfig()
+    /// <summary>Adopts freshly read config.json text. On a parse failure the last good config stays live
+    /// (defaults only if none was ever loaded), the error is logged once and reported by diagnostics.</summary>
+    private static bool ApplyLoadedConfigText(string text)
     {
-        if (_selfTestMode) return;
+        if (TryDeserializeConfig(text, out var cfg, out var err))
+        {
+            _config = cfg;
+            if (_configParseError != null)
+            {
+                _configParseError = null;
+                AppendEventLog("config_parse_recovered");
+            }
+            return true;
+        }
+        _configParseError = err;
+        AppendEventLog($"config_parse_error:{err}");
+        return false;
+    }
+
+    /// <summary>null when the file is missing or parses as a config object; otherwise why it cannot be used.</summary>
+    internal static string? ConfigFileProblem(string path)
+    {
+        if (!File.Exists(path)) return null;
+        string text;
+        try { text = File.ReadAllText(path); }
+        catch { return "config_unreadable"; }
+        return TryDeserializeConfig(text, out _, out var err) ? null : err;
+    }
+
+    /// <summary>Mutating API calls are refused while config.json on disk cannot be parsed (same contract
+    /// as the Python fallback), so the live config never diverges from a file the user is fixing.</summary>
+    private static JsonObject? RefuseIfConfigUnparseable()
+    {
+        if (_selfTestMode) return null;
+        string? err = ConfigFileProblem(ConfigPath);
+        if (err == null) return null;
+        if (err != "config_unreadable") _configParseError = err;
+        return new JsonObject
+        {
+            ["ok"] = false,
+            ["error"] = "config_parse_error",
+            ["detail"] = err,
+            ["hint"] = "config.json is not valid JSON, so it was left untouched. Fix the file on disk and retry."
+        };
+    }
+
+    /// <summary>Writes config.json. Refuses (returns false) when the file on disk exists but cannot be
+    /// parsed, so a hand edit with a typo is never replaced by defaults plus one change.</summary>
+    private static bool SaveConfig()
+    {
+        if (_selfTestMode) return true;
+        string? problem = ConfigFileProblem(ConfigPath);
+        if (problem != null)
+        {
+            if (problem != "config_unreadable") _configParseError = problem;
+            AppendEventLog(problem == "config_unreadable" ? "config_save_refused:config_unreadable" : "config_save_refused:config_parse_error");
+            return false;
+        }
         var json = JsonSerializer.Serialize(_config, new JsonSerializerOptions { WriteIndented = true });
         WriteAllTextAtomic(ConfigPath, json);
         _configLastWriteUtc = File.GetLastWriteTimeUtc(ConfigPath);
+        return true;
     }
 
     private static void LoadPersistedSleepState()
@@ -3124,6 +3245,8 @@ public static class Program
             {
                 case "status":
                     break;
+                case "pause" or "resume" when RefuseIfConfigUnparseable() is { } refusal:
+                    return (false, refusal);
                 case "pause":
                     _config.Enabled = false;
                     if (durationMinutes.HasValue)
@@ -3186,6 +3309,7 @@ public static class Program
                 return (false, new JsonObject { ["ok"] = false, ["error"] = "rssi_out_of_range" });
             if (newLock >= newUnlock)
                 return (false, new JsonObject { ["ok"] = false, ["error"] = "invalid_hysteresis", ["detail"] = "lock_rssi_dbm must be strictly less than unlock_rssi_dbm" });
+            if (RefuseIfConfigUnparseable() is { } refusal) return (false, refusal);
 
             _config.LockRssiDbm = newLock;
             _config.UnlockRssiDbm = newUnlock;
@@ -3312,6 +3436,7 @@ public static class Program
                 string id = SanitizeFreeText(args["id"]?.GetValue<string>(), MaxNameLen);
                 if (string.IsNullOrEmpty(id))
                     return (false, new JsonObject { ["ok"] = false, ["error"] = "missing_peer_id" });
+                if (RefuseIfConfigUnparseable() is { } refusal) return (false, refusal);
                 var existing = _config.Peers.FirstOrDefault(p => string.Equals(SanitizeFreeText(p.Id, MaxNameLen), id, StringComparison.OrdinalIgnoreCase));
                 if (existing == null)
                 {
@@ -3336,6 +3461,7 @@ public static class Program
                 string id = SanitizeFreeText(args["id"]?.GetValue<string>(), MaxNameLen);
                 if (string.IsNullOrEmpty(id))
                     return (false, new JsonObject { ["ok"] = false, ["error"] = "missing_peer_id" });
+                if (RefuseIfConfigUnparseable() is { } refusal) return (false, refusal);
                 int removed = _config.Peers.RemoveAll(p => string.Equals(SanitizeFreeText(p.Id, MaxNameLen), id, StringComparison.OrdinalIgnoreCase));
                 if (removed > 0) SaveConfig();
                 return (true, new JsonObject { ["ok"] = true, ["action"] = "remove", ["removed"] = removed, ["peers"] = BuildPeersArrayLocked() });
@@ -3564,6 +3690,7 @@ public static class Program
                 if (!MutableConfigKeys.Any(k => NormalizeConfigKey(k) == nk))
                     return (false, new JsonObject { ["ok"] = false, ["error"] = "unsupported_config_field", ["field"] = kv.Key });
             }
+            if (RefuseIfConfigUnparseable() is { } refusal) return (false, refusal);
             foreach (var kv in updates)
             {
                 string nk = NormalizeConfigKey(kv.Key);
@@ -3603,6 +3730,7 @@ public static class Program
             if (!_advertisingActive && !_selfTestMode) issues.Add("ble_advertiser_inactive");
             if (!_scanningActive && !_selfTestMode) issues.Add("ble_scanner_inactive");
             if (_config.LockRssiDbm >= _config.UnlockRssiDbm) issues.Add("invalid_rssi_hysteresis");
+            if (_configParseError != null) issues.Add("config_parse_error");
 
             var obj = new JsonObject
             {
@@ -3624,6 +3752,7 @@ public static class Program
                     ["workstation_locked"] = Win32.IsWorkstationLocked(),
                     ["default_audio_muted"] = WinAudioControl.IsDefaultOutputMuted(),
                     ["config_exists"] = File.Exists(ConfigPath),
+                    ["config_parse_error"] = _configParseError ?? "",
                     ["agent_token_present"] = _agentLocalToken.Length > 0,
                     ["mcp_server_listening"] = _agentServer?.IsListening ?? false,
                     ["mcp_port"] = _agentServer?.Port ?? GetEffectiveMcpPort()

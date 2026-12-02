@@ -994,6 +994,7 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
     try:
         return _execute_standalone_tool(name, args)
     except ConfigFileError as e:
+        _append_event("config_save_refused:config_parse_error")
         return False, {
             "ok": False,
             "error": "config_parse_error",
@@ -1261,11 +1262,15 @@ def _execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dic
             issues.append("secret_hex_permissions_too_open")
         if float(cfg["lock_rssi_dbm"]) >= float(cfg["unlock_rssi_dbm"]):
             issues.append("invalid_rssi_hysteresis")
+        _, cfg_err = read_config_raw()
+        if cfg_err is not None:
+            issues.append("config_parse_error")
         daemon_live = bool(live) and 0.0 <= age <= 15.0
         checks: Dict[str, Any] = {
             "secret_loaded": sec_ok,
             "secret_permissions_strict": perm_ok,
             "config_exists": config_path().exists(),
+            "config_parse_error": sanitize_free_text(cfg_err or "", MAX_LOG_LINE_LEN),
             "agent_token_present": bool(read_agent_token()),
             "daemon_status_live": daemon_live,
             "status_age_sec": age,
@@ -2219,6 +2224,10 @@ def run_self_test() -> int:
                    and (not ok_broken2) and res_broken2.get("error") == "config_parse_error"
                    and cfg_file.read_text(encoding="utf-8") == broken_cfg,
                    "Mutating tools refuse to save over an unparseable config.json and leave it untouched")
+            ok_dg, dg_broken = execute_standalone_tool("presence_diagnostics", {"include_logs": True})
+            expect(ok_dg and "config_parse_error" in dg_broken.get("issues", []) and dg_broken.get("checks", {}).get("config_parse_error")
+                   and any("config_save_refused" in ev for ev in dg_broken.get("recent_events", [])),
+                   "presence_diagnostics reports config_parse_error and the refused save is logged")
             cfg_file.write_bytes(cfg_bytes_saved)
             if sleep_bytes_saved is None:
                 sleep_file.unlink()

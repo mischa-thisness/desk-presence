@@ -273,6 +273,8 @@ Both macOS and Windows daemons and `mcp/desk_presence_mcp.py` share a unified co
 
 The per-install token that local clients present is not a `config.json` key: it lives in `~/.config/desk-presence/agent_token` (created automatically, owner-only). To rotate it, delete the file and restart the daemon, then update your HTTP client configs.
 
+If `config.json` stops parsing (a trailing comma, a missing quote), the daemons keep running on the last good config, log `config_parse_error` to `events.log`, report it under `issues` in `presence_diagnostics`, and refuse every save, so the file is never replaced by defaults. Mutating tools (`presence_pause`, `presence_thresholds`, `presence_peers`, `presence_config`) return `config_parse_error` until the file is fixed.
+
 Security guardrails are **file-only**: `agent_allow_unlock`, `agent_allow_lock`, `agent_mcp_enabled`, `agent_mcp_port`, `agent_unlock_requires_proximity`, `walk_back_auto_unlock_enabled`, `walk_back_require_phone_unlocked`, `walk_back_phone_unlocked_within_sec`, `sleep_mode_auto_unlock_on_wake` (and all tokens) can only be changed by editing `config.json`; `presence_config` and `POST /api/v1/config` reject them with `guardrail_file_only`.
 
 ---

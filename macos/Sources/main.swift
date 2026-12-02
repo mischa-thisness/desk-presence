@@ -18,6 +18,26 @@ struct DynamicCodingKey: CodingKey {
     init?(intValue: Int) { self.stringValue = "\(intValue)"; self.intValue = intValue }
 }
 
+/// On-disk format helpers shared by the daemon and the CLI (see protocol/state-files.md).
+enum DPStateFiles {
+    /// Drops a leading UTF-8 BOM (older Windows builds wrote one); readers must accept it.
+    static func stripBOM(_ data: Data) -> Data {
+        if data.starts(with: [0xEF, 0xBB, 0xBF]) { return Data(data.dropFirst(3)) }
+        return data
+    }
+
+    /// nil when the file is missing or parses as a JSON object; otherwise why it cannot be used.
+    /// A config.json in that state is never overwritten.
+    static func configFileProblem(atPath path: String) -> String? {
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        guard let data = FileManager.default.contents(atPath: path) else { return "config_unreadable" }
+        guard let obj = try? JSONSerialization.jsonObject(with: stripBOM(data)), obj is [String: Any] else {
+            return "invalid JSON or not a JSON object"
+        }
+        return nil
+    }
+}
+
 struct PeerNode: Codable {
     var id: String = ""
     var name: String = ""
@@ -956,6 +976,8 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
     private var secret: Data = Data()
     private var config = DeskConfig()
     private var configLastMtime: Date? = nil
+    // Set while config.json on disk cannot be parsed; the daemon keeps running on the last good config.
+    fileprivate var configParseError: String? = nil
     private var activityToken: NSObjectProtocol? = nil
     private var agentServer: DeskPresenceAgentServer? = nil
     private var lastSseFingerprint: String = ""
@@ -1361,11 +1383,10 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         if fm.fileExists(atPath: p) {
             let mtime = (try? fm.attributesOfItem(atPath: p)[.modificationDate]) as? Date
             if !force, let m = mtime, m == configLastMtime { return }
-            if let data = fm.contents(atPath: p),
-               let cfg = try? JSONDecoder().decode(DeskConfig.self, from: data) {
-                config = cfg
-                configLastMtime = mtime
-            }
+            // Unreadable right now (editor mid-save): keep the current config and retry on the next tick.
+            guard let data = fm.contents(atPath: p) else { return }
+            configLastMtime = mtime
+            applyLoadedConfigData(data)
         } else {
             let enc = JSONEncoder()
             enc.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -1374,6 +1395,39 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
                 configLastMtime = (try? fm.attributesOfItem(atPath: p)[.modificationDate]) as? Date
             }
         }
+    }
+
+    /// Adopts freshly read config.json bytes. On a parse failure the last good config stays live, the
+    /// error is logged once per file change and reported by diagnostics, and the file is left alone.
+    @discardableResult
+    fileprivate func applyLoadedConfigData(_ data: Data) -> Bool {
+        let clean = DPStateFiles.stripBOM(data)
+        if let obj = try? JSONSerialization.jsonObject(with: clean), obj is [String: Any],
+           let cfg = try? JSONDecoder().decode(DeskConfig.self, from: clean) {
+            config = cfg
+            if configParseError != nil {
+                configParseError = nil
+                appendEventLog("config_parse_recovered")
+            }
+            return true
+        }
+        configParseError = "invalid JSON or not a JSON object"
+        appendEventLog("config_parse_error")
+        return false
+    }
+
+    /// Mutating API calls are refused while config.json on disk cannot be parsed (same contract on every
+    /// platform), so the live config never diverges from a file the user is fixing.
+    private func refuseIfConfigUnparseableLocked() -> [String: Any]? {
+        if selfTestMode { return nil }
+        guard let problem = DPStateFiles.configFileProblem(atPath: configDir + "/config.json") else { return nil }
+        if problem != "config_unreadable" { configParseError = problem }
+        return [
+            "ok": false,
+            "error": "config_parse_error",
+            "detail": problem,
+            "hint": "config.json is not valid JSON, so it was left untouched. Fix the file on disk and retry."
+        ]
     }
 
     private var sleepStatePath: String { stateDir + "/sleep_mode.json" }
@@ -1964,15 +2018,27 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         }
     }
 
-    private func saveConfigLocked() {
-        if selfTestMode { return }
+    /// Writes config.json. Refuses (returns false) when the file on disk exists but cannot be parsed,
+    /// so a hand edit with a typo is never replaced by the in-memory config.
+    @discardableResult
+    private func saveConfigLocked() -> Bool {
+        if selfTestMode { return true }
         let p = configDir + "/config.json"
+        if let problem = DPStateFiles.configFileProblem(atPath: p) {
+            if problem != "config_unreadable" { configParseError = problem }
+            appendEventLog(problem == "config_unreadable" ? "config_save_refused:config_unreadable" : "config_save_refused:config_parse_error")
+            return false
+        }
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? enc.encode(config) {
-            try? data.write(to: URL(fileURLWithPath: p), options: .atomic)
-            configLastMtime = (try? FileManager.default.attributesOfItem(atPath: p)[.modificationDate]) as? Date
+        guard let data = try? enc.encode(config) else { return false }
+        do {
+            try data.write(to: URL(fileURLWithPath: p), options: .atomic)
+        } catch {
+            return false
         }
+        configLastMtime = (try? FileManager.default.attributesOfItem(atPath: p)[.modificationDate]) as? Date
+        return true
     }
 
     private func resolvedNodeNameLocked() -> String {
@@ -2189,6 +2255,9 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         let act = action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return bleQueue.sync {
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+            if act == "pause" || act == "resume", let refusal = refuseIfConfigUnparseableLocked() {
+                return (false, refusal)
+            }
             switch act {
             case "status":
                 break
@@ -2251,6 +2320,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             guard newLock < newUnlock else {
                 return (false, ["ok": false, "error": "invalid_hysteresis", "detail": "lock_rssi_dbm must be strictly less than unlock_rssi_dbm"])
             }
+            if let refusal = refuseIfConfigUnparseableLocked() { return (false, refusal) }
 
             config.lockRssiDbm = newLock
             config.unlockRssiDbm = newUnlock
@@ -2347,6 +2417,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             if act == "upsert" {
                 let id = DeskPresenceDaemon.sanitizeFreeText(args["id"] as? String ?? "", maxLen: DeskPresenceDaemon.maxNameLen)
                 guard !id.isEmpty else { return (false, ["ok": false, "error": "missing_peer_id"]) }
+                if let refusal = refuseIfConfigUnparseableLocked() { return (false, refusal) }
                 let idx = config.peers.firstIndex { DeskPresenceDaemon.sanitizeFreeText($0.id, maxLen: DeskPresenceDaemon.maxNameLen).lowercased() == id.lowercased() }
                 var peer = idx.map { config.peers[$0] } ?? PeerNode(id: id, name: id)
                 if let v = args["name"] as? String { peer.name = DeskPresenceDaemon.sanitizeFreeText(v, maxLen: DeskPresenceDaemon.maxNameLen) }
@@ -2365,6 +2436,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             if act == "remove" {
                 let id = DeskPresenceDaemon.sanitizeFreeText(args["id"] as? String ?? "", maxLen: DeskPresenceDaemon.maxNameLen)
                 guard !id.isEmpty else { return (false, ["ok": false, "error": "missing_peer_id"]) }
+                if let refusal = refuseIfConfigUnparseableLocked() { return (false, refusal) }
                 let before = config.peers.count
                 config.peers.removeAll { DeskPresenceDaemon.sanitizeFreeText($0.id, maxLen: DeskPresenceDaemon.maxNameLen).lowercased() == id.lowercased() }
                 let removed = before - config.peers.count
@@ -2541,6 +2613,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
                     return (false, ["ok": false, "error": "unsupported_config_field", "field": k])
                 }
             }
+            if let refusal = refuseIfConfigUnparseableLocked() { return (false, refusal) }
             for (k, v) in upd {
                 let nk = DeskPresenceDaemon.normalizeConfigKey(k)
                 switch nk {
@@ -2576,6 +2649,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             if !advertisingActive && !selfTestMode { issues.append("ble_advertiser_inactive") }
             if !scanningActive && !selfTestMode { issues.append("ble_scanner_inactive") }
             if config.lockRssiDbm >= config.unlockRssiDbm { issues.append("invalid_rssi_hysteresis") }
+            if configParseError != nil { issues.append("config_parse_error") }
 
             var dict: [String: Any] = [
                 "ok": true,
@@ -2595,6 +2669,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
                     "secure_input_enabled": IsSecureEventInputEnabled(),
                     "launch_agent_installed": FileManager.default.fileExists(atPath: plistPath),
                     "config_exists": FileManager.default.fileExists(atPath: configDir + "/config.json"),
+                    "config_parse_error": configParseError ?? "",
                     "agent_token_present": agentServer?.hasLocalToken ?? false,
                     "mcp_server_listening": agentServer?.isListening ?? false,
                     "mcp_port": Int(agentServer?.boundPort ?? effectiveMcpPortLocked())
@@ -3180,6 +3255,24 @@ func runSelfTest() -> Int32 {
         let (rmOk, rmRes) = testDaemon.handlePeersAction(["action": "remove", "id": "peer 1"])
         let removedCount: Int = rmRes["removed"] as? Int ?? 0
         expect(rmOk && removedCount == 1, "presence_peers removes a peer by its sanitized id")
+
+        // A typo in config.json keeps the last good config live and the file is detected as unsavable.
+        testDaemon.configureForSelfTest(config: testCfg, secret: sec)
+        let brokenJson: String = #"{"node_name":"typo""#
+        let badApplied: Bool = testDaemon.applyLoadedConfigData(Data(brokenJson.utf8))
+        let keptLastGood: Bool = (testDaemon.getSanitizedConfigDict()["node_name"] as? String ?? "") == "mac-workstation"
+        let parseFlagged: Bool = testDaemon.configParseError != nil
+        let bomApplied: Bool = testDaemon.applyLoadedConfigData(Data([0xEF, 0xBB, 0xBF]) + Data(#"{"NodeName":"bom-node"}"#.utf8))
+        let bomNodeName: Bool = (testDaemon.getSanitizedConfigDict()["node_name"] as? String ?? "") == "bom-node"
+        let parseCleared: Bool = testDaemon.configParseError == nil
+        let probePath: String = tokenDir + "/config-probe.json"
+        try? brokenJson.write(toFile: probePath, atomically: true, encoding: .utf8)
+        let probeBad: Bool = DPStateFiles.configFileProblem(atPath: probePath) != nil
+        try? #"{"node_name":"ok"}"#.write(toFile: probePath, atomically: true, encoding: .utf8)
+        let probeOk: Bool = DPStateFiles.configFileProblem(atPath: probePath) == nil
+        expect(!badApplied && keptLastGood && parseFlagged && bomApplied && bomNodeName && parseCleared && probeBad && probeOk,
+               "Unparseable config.json keeps the last good config, is reported, and is detected before any save")
+        testDaemon.configureForSelfTest(config: testCfg, secret: sec)
     }
 
     print(failures == 0 ? "ALL MACOS SELF-TESTS PASSED." : "FAILED \(failures) CHECK(S).")
