@@ -2,7 +2,7 @@
 """
 desk_presence_mcp.py — Universal Zero-Dependency MCP, REST, OpenAPI 3.1 & SSE Server for DeskPresence (v1.2.0).
 
-Pure Python 3.9+ stdlib (zero pip packages required). Works on macOS, Windows 11, and Linux:
+Pure Python 3.10+ stdlib (zero pip packages required). Works on macOS, Windows 11, and Linux:
   1. Stdio MCP (default):
      - Fast Path: Proxies MCP JSON-RPC 2.0 to the embedded Streamable HTTP MCP server inside
        DeskPresence.app (macOS) or DeskPresenceService.exe (Windows) at http://127.0.0.1:18431/mcp

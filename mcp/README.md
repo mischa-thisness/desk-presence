@@ -3,7 +3,7 @@
 `desk-presence` ships as an **AI-agent-native proximity & workstation power platform** with zero cloud dependencies. Whenever `DeskPresence.app` (macOS) or `DeskPresenceService.exe` (Windows 11) is running — or when running the standalone Python server — it exposes:
 
 - **Embedded Streamable HTTP MCP:** `POST http://127.0.0.1:18431/mcp` (zero runtime dependencies)
-- **Universal Stdio & HTTP MCP:** `python3 mcp/desk_presence_mcp.py` (macOS / Windows / Linux, pure Python 3.9+ stdlib, zero pip packages; proxies live `:18431/mcp` with full standalone config/IPC/HMAC fallback)
+- **Universal Stdio & HTTP MCP:** `python3 mcp/desk_presence_mcp.py` (macOS / Windows / Linux, pure Python 3.10+ stdlib, zero pip packages; proxies live `:18431/mcp` with full standalone config/IPC/HMAC fallback)
 - **Local REST API v1 + OpenAPI 3.1:** `GET http://127.0.0.1:18431/openapi.json` & `/api/v1/*`
 - **Live Server-Sent Events (SSE):** `GET http://127.0.0.1:18431/api/v1/events`
 - **Agent Discovery Manifest:** `GET http://127.0.0.1:18431/.well-known/agent.json`
@@ -43,7 +43,7 @@ Works with **Antigravity, Cursor, Claude Code, Codex, Windsurf, OpenAI Agents SD
 The token is the content of `~/.config/desk-presence/agent_token` (Windows: `%USERPROFILE%\.config\desk-presence\agent_token`), created by the daemon on first start and readable by your user only. Requests without it get `401 unauthorized`, on loopback too.
 
 ### Option B — Universal Stdio MCP (Claude Desktop / Offline Fallback / Linux)
-Pure Python 3.9+ stdlib (zero pip installs). It reads `agent_token` itself when proxying to the local daemon, so this config needs no token:
+Pure Python 3.10+ stdlib (zero pip installs). It reads `agent_token` itself when proxying to the local daemon, so this config needs no token:
 ```json
 {
   "mcpServers": {

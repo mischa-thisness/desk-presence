@@ -9,13 +9,18 @@ on:
 
 jobs:
   mcp-and-hygiene:
-    name: Python MCP Self-Test & Zero-PII Hygiene
-    runs-on: ubuntu-latest
+    name: Python ${{ matrix.python-version }} MCP Self-Test & Zero-PII Hygiene
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # Stated floor (README: Python 3.10+) and the newest release.
+        python-version: ['3.10', '3.14']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: ${{ matrix.python-version }}
       - name: Compile & run isolated Python MCP server self-test
         run: |
           python3 -m py_compile mcp/desk_presence_mcp.py
@@ -59,9 +64,16 @@ jobs:
 
   macos:
     name: macOS (swiftc + embedded MCP + background-TIS self-test)
-    runs-on: macos-latest
+    runs-on: macos-15
+    env:
+      # Pinned Xcode so a runner-image update cannot change the compiler under -warnings-as-errors.
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
     steps:
       - uses: actions/checkout@v4
+      - name: Show pinned toolchain
+        run: |
+          xcodebuild -version
+          swiftc --version
       - name: Compile DeskPresence binary with Apple swiftc
         run: |
           mkdir -p macos/dist/DeskPresence.app/Contents/MacOS
@@ -92,7 +104,7 @@ jobs:
 
   windows:
     name: Windows (Service + embedded MCP + V2 CP DLL + COM/Pipe/DPAPI E2E)
-    runs-on: windows-latest
+    runs-on: windows-2025
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -143,7 +155,11 @@ jobs:
 
   android:
     name: Android (aapt2 + javac + d8 + apksigner + Sleep Widget APK)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    env:
+      # Pinned to targetSdkVersion 35; keep in sync with android/build.sh.
+      ANDROID_PLATFORM: android-35
+      ANDROID_BUILD_TOOLS: 35.0.0
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -154,8 +170,12 @@ jobs:
         run: |
           set -euo pipefail
           SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          PLATFORM=$(ls -1 "$SDK"/platforms/android-*/android.jar | sort -V | tail -n 1)
-          BUILD_TOOLS=$(ls -1d "$SDK"/build-tools/* | sort -V | tail -n 1)
+          PLATFORM="$SDK/platforms/$ANDROID_PLATFORM/android.jar"
+          BUILD_TOOLS="$SDK/build-tools/$ANDROID_BUILD_TOOLS"
+          if [ ! -f "$PLATFORM" ] || [ ! -d "$BUILD_TOOLS" ]; then
+            # yes exits on SIGPIPE once sdkmanager is done; keep that from tripping pipefail.
+            { yes || true; } | "$SDK/cmdline-tools/latest/bin/sdkmanager" --install "platforms;$ANDROID_PLATFORM" "build-tools;$ANDROID_BUILD_TOOLS" >/dev/null
+          fi
           echo "Using PLATFORM=$PLATFORM"
           echo "Using BUILD_TOOLS=$BUILD_TOOLS"
           export PATH="$BUILD_TOOLS:$PATH"

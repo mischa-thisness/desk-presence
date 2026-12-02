@@ -6,7 +6,7 @@
 
 - **Streamable HTTP MCP (embedded in macOS `DeskPresence.app` & Windows `DeskPresenceService.exe`):** `http://127.0.0.1:18431/mcp`
 - **Auth:** every HTTP route requires `Authorization: Bearer <token>`; the per-install token is the content of `~/.config/desk-presence/agent_token` (`401` without it, loopback included). The stdio server reads it automatically.
-- **Stdio MCP (cross-platform Python 3.9+ stdlib, zero deps):** `python3 mcp/desk_presence_mcp.py`
+- **Stdio MCP (cross-platform Python 3.10+ stdlib, zero deps):** `python3 mcp/desk_presence_mcp.py`
 - **Standalone HTTP MCP (Python, zero deps):** `python3 mcp/desk_presence_mcp.py --http --port 18431`
 - **OpenAPI 3.1 Schema:** `http://127.0.0.1:18431/openapi.json`
 - **Live SSE State Stream:** `http://127.0.0.1:18431/api/v1/events`

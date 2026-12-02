@@ -25,7 +25,7 @@ Licensed under the [MIT License](LICENSE).
 
 - **AI-Native / Full MCP Controllability (Zero Dependencies):**
   - **Embedded Streamable HTTP MCP (`http://127.0.0.1:18431/mcp`):** Built directly into both macOS `DeskPresence.app` (Swift POSIX sockets) and Windows `DeskPresenceService.exe` (C# `.NET 10`) — connect Claude Code, Cursor, Antigravity, Codex, VS Code, Windsurf, or OpenAI Agents with zero extra installs.
-  - **Universal Stdio & Standalone HTTP MCP (`mcp/desk_presence_mcp.py`):** Pure Python 3.9+ stdlib (zero pip packages) supporting fast-path proxy to `:18431/mcp`, full offline config/IPC/HMAC fallback, `--http` mode, `--print-config`, and isolated `--self-test`.
+  - **Universal Stdio & Standalone HTTP MCP (`mcp/desk_presence_mcp.py`):** Pure Python 3.10+ stdlib (zero pip packages) supporting fast-path proxy to `:18431/mcp`, full offline config/IPC/HMAC fallback, `--http` mode, `--print-config`, and isolated `--self-test`.
   - **10 Intent-Shaped Tools + 4 Live Resources + 3 Prompts:** Full read/write control over live proximity telemetry, transition logs, Bedtime Sleep Mode, timed pause/resume, RSSI hysteresis calibration, peer management, cryptographic BLE frame verification, sanitized config, diagnostics, and strictly gated power actions.
   - **Local REST API v1 + OpenAPI 3.1 + Live SSE Events:** `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` real-time SSE stream, plus repo-root [llms.txt](llms.txt), [AGENTS.md](AGENTS.md), and portable [skills/desk-presence/SKILL.md](skills/desk-presence/SKILL.md).
   - **Built-In Security Guardrails:** Loopback-only (`127.0.0.1`) default, browser `Origin:` CSRF rejection (`403`), `Cache-Control: no-store`, per-install Bearer token on every route, `agent_mcp_enabled` kill switch, gated unlock (`agent_allow_unlock: false` by default, file-only opt-in + `confirm: true` + phone proximity), file-only security guardrails, and zero secret leakage.
@@ -171,7 +171,7 @@ desk-presence/
 │   ├── register-cp.ps1                # Registers CP V2 & installs elevated \DeskPresence task
 │   └── unregister-cp.ps1              # Cleanly removes CP V2, task & DPAPI credential
 ├── mcp/
-│   ├── desk_presence_mcp.py           # Universal zero-dependency Python 3.9+ stdio & HTTP MCP server
+│   ├── desk_presence_mcp.py           # Universal zero-dependency Python 3.10+ stdio & HTTP MCP server
 │   └── README.md                      # MCP client setup, tool schemas & guardrails
 ├── skills/
 │   └── desk-presence/SKILL.md         # Portable cross-agent skill definition

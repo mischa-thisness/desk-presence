@@ -3,11 +3,15 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
-PLATFORM="$(ls -1 "$SDK"/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -n 1)"
-BUILD_TOOLS="$(ls -1d "$SDK"/build-tools/* 2>/dev/null | sort -V | tail -n 1)"
+# Pinned toolchain (matches targetSdkVersion in AndroidManifest.xml and CI); override via env.
+ANDROID_PLATFORM="${ANDROID_PLATFORM:-android-35}"
+ANDROID_BUILD_TOOLS="${ANDROID_BUILD_TOOLS:-35.0.0}"
+PLATFORM="$SDK/platforms/$ANDROID_PLATFORM/android.jar"
+BUILD_TOOLS="$SDK/build-tools/$ANDROID_BUILD_TOOLS"
 
-if [ -z "$PLATFORM" ] || [ -z "$BUILD_TOOLS" ]; then
-  echo "Error: Set ANDROID_HOME / ANDROID_SDK_ROOT with an Android platform and build-tools installed." >&2
+if [ ! -f "$PLATFORM" ] || [ ! -d "$BUILD_TOOLS" ]; then
+  echo "Error: $ANDROID_PLATFORM and build-tools $ANDROID_BUILD_TOOLS are required under ANDROID_HOME / ANDROID_SDK_ROOT ($SDK)." >&2
+  echo "Install them with: sdkmanager \"platforms;$ANDROID_PLATFORM\" \"build-tools;$ANDROID_BUILD_TOOLS\"" >&2
   exit 1
 fi
 
