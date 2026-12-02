@@ -1,10 +1,12 @@
 package us.thisness.deskbeacon;
 
+import android.Manifest;
 import android.app.Activity;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.PackageManager;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
@@ -17,8 +19,18 @@ import android.widget.TextView;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.List;
 
 public class MainActivity extends Activity {
+    private static final int REQ_PERMISSIONS = 1;
+    private static final String[] RUNTIME_PERMISSIONS = {
+            Manifest.permission.BLUETOOTH_ADVERTISE,
+            Manifest.permission.BLUETOOTH_SCAN,
+            Manifest.permission.BLUETOOTH_CONNECT,
+            Manifest.permission.POST_NOTIFICATIONS,
+    };
+
     private TextView statusView;
     private Button sleepToggleBtn;
 
@@ -95,13 +107,29 @@ public class MainActivity extends Activity {
         scroll.addView(root);
         setContentView(scroll);
 
-        DeskBeaconService.start(this);
+        // The connectedDevice foreground service needs the Nearby-devices permissions on Android 14+;
+        // ask for them first. onResume starts the beacon once they are granted (here, after the
+        // dialog, or after the user grants them in Settings and returns).
+        requestMissingPermissions();
         refreshStatusText();
+    }
+
+    private void requestMissingPermissions() {
+        List<String> missing = new ArrayList<>();
+        for (String p : RUNTIME_PERMISSIONS) {
+            if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) missing.add(p);
+        }
+        if (!missing.isEmpty()) {
+            requestPermissions(missing.toArray(new String[0]), REQ_PERMISSIONS);
+        }
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        if (DeskBeaconService.hasBluetoothPermissions(this)) {
+            DeskBeaconService.start(this);
+        }
         registerReceiver(updateReceiver,
                 new IntentFilter(DeskBeaconService.ACTION_STATUS_UPDATED),
                 Context.RECEIVER_NOT_EXPORTED);
@@ -135,6 +163,11 @@ public class MainActivity extends Activity {
 
     private void refreshStatusText() {
         updateSleepButtonUi();
+        if (!DeskBeaconService.hasBluetoothPermissions(this)) {
+            statusView.setText("DeskBeacon needs the Nearby devices permission to advertise.\n"
+                    + "Allow it when asked, or in Settings > Apps > DeskBeacon > Permissions.");
+            return;
+        }
         File extDir = getExternalFilesDir(null);
         if (extDir == null) return;
         File f = new File(extDir, "status.json");

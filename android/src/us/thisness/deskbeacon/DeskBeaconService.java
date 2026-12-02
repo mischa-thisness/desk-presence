@@ -54,6 +54,8 @@ public class DeskBeaconService extends Service {
     private static final String TAG = "DeskBeacon";
     private static final String CHANNEL_ID = "deskbeacon_status";
     private static final int NOTIF_ID = 4301;
+    private static final String SETUP_CHANNEL_ID = "deskbeacon_setup";
+    private static final int SETUP_NOTIF_ID = 4302;
 
     private static final String PREFS_NAME = "deskbeacon_prefs";
     private static final String KEY_SLEEP_MODE = "sleep_mode";
@@ -74,6 +76,13 @@ public class DeskBeaconService extends Service {
         } catch (Exception e) {
             Log.e(TAG, "Failed to start foreground service", e);
         }
+    }
+
+    /** The Nearby-devices permissions the connectedDevice foreground service and BLE calls need. */
+    public static boolean hasBluetoothPermissions(Context ctx) {
+        return ctx.checkSelfPermission(android.Manifest.permission.BLUETOOTH_ADVERTISE) == PackageManager.PERMISSION_GRANTED
+                && ctx.checkSelfPermission(android.Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED
+                && ctx.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED;
     }
 
     public static void toggleSleepMode(Context ctx) {
@@ -141,6 +150,7 @@ public class DeskBeaconService extends Service {
     }
 
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private boolean startupFailed = false;   // startForeground was refused; the service stops without running
     private byte[] secretKey;
 
     // Config (overridable via external config.json)
@@ -327,8 +337,19 @@ public class DeskBeaconService extends Service {
         sleepModeChangedMs = prefs.getLong(KEY_SLEEP_MODE_CHANGED_MS, 0L);
 
         createNotificationChannel();
-        startForeground(NOTIF_ID, buildNotification("Starting DeskBeacon..."),
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+        try {
+            startForeground(NOTIF_ID, buildNotification("Starting DeskBeacon..."),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+        } catch (SecurityException | IllegalStateException e) {
+            // Android 14+ refuses a connectedDevice foreground service until Nearby devices is granted
+            // (SecurityException); a start from the background can also be refused (IllegalStateException).
+            // Stop cleanly instead of crash-looping through START_STICKY and BootReceiver.
+            Log.e(TAG, "startForeground refused; Nearby devices permission missing?", e);
+            startupFailed = true;
+            postPermissionNeededNotification();
+            stopSelf();
+            return;
+        }
 
         ingestSeedSecretIfPresent();
         migrateSecretFromDeviceProtectedStorage();
@@ -350,6 +371,10 @@ public class DeskBeaconService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        if (startupFailed) {
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
         if (intent != null && intent.getAction() != null) {
             String action = intent.getAction();
             if (ACTION_TOGGLE_PAUSE.equals(action)) {
@@ -420,6 +445,10 @@ public class DeskBeaconService extends Service {
     @Override
     public void onDestroy() {
         handler.removeCallbacks(periodicTick);
+        if (startupFailed) {
+            super.onDestroy();
+            return;
+        }
         try { unregisterReceiver(systemReceiver); } catch (Exception ignored) {}
         stopAdvertising();
         stopScanning();
@@ -914,6 +943,30 @@ public class DeskBeaconService extends Service {
         ch.setShowBadge(false);
         ch.setSound(null, null);
         nm.createNotificationChannel(ch);
+    }
+
+    /** Shown when the service could not enter the foreground; tapping it opens the app to ask again. */
+    private void postPermissionNeededNotification() {
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm == null) return;
+        NotificationChannel ch = new NotificationChannel(
+                SETUP_CHANNEL_ID, "DeskBeacon Setup", NotificationManager.IMPORTANCE_DEFAULT);
+        nm.createNotificationChannel(ch);
+        Intent open = new Intent(this, MainActivity.class);
+        PendingIntent pi = PendingIntent.getActivity(
+                this, 2, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        Notification n = new Notification.Builder(this, SETUP_CHANNEL_ID)
+                .setContentTitle("DeskBeacon is not running")
+                .setContentText("Grant the Nearby devices permission, then open DeskBeacon again.")
+                .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+                .setContentIntent(pi)
+                .setAutoCancel(true)
+                .build();
+        try {
+            nm.notify(SETUP_NOTIF_ID, n);
+        } catch (SecurityException ignored) {
+            // POST_NOTIFICATIONS not granted either; the app explains it on next launch.
+        }
     }
 
     private Notification buildNotification(String text) {

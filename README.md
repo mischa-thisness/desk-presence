@@ -211,9 +211,13 @@ Place the identical `secret.hex` on each participating node:
 Requires Android SDK (API 33+ platform & `build-tools`) + JDK 17/21 + `adb`:
 ```zsh
 ./android/build.sh
-adb install -r android/dist/DeskBeacon.apk
+adb install -r -g android/dist/DeskBeacon.apk
+# -g grants the runtime permissions (Nearby devices + notifications). Without it, open the app
+# once and allow the prompts; on Android 14+ the beacon service cannot start until Nearby devices is granted.
 # Optional: grant WRITE_SECURE_SETTINGS for wireless-dock extended lock timeout
 adb shell pm grant us.thisness.deskbeacon android.permission.WRITE_SECURE_SETTINGS
+# Optional: activate device admin, needed only for "forceLockOnUndock": true
+adb shell dpm set-active-admin us.thisness.deskbeacon/.DeskAdminReceiver
 ```
 Long-press the home screen → **Widgets** → **DeskBeacon** → drag **Desk Sleep** onto the home screen (or add the **Desk Sleep** Quick Settings tile).
 
