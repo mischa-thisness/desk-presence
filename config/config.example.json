@@ -4,6 +4,8 @@
   "walk_away_lock_enabled": true,
   "walk_back_wake_enabled": true,
   "walk_back_auto_unlock_enabled": true,
+  "walk_back_require_phone_unlocked": true,
+  "walk_back_phone_unlocked_within_sec": 300.0,
   "lock_rssi_dbm": -84.0,
   "lock_weak_hold_sec": 4.0,
   "absent_lock_sec": 15.0,

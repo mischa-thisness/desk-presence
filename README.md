@@ -257,6 +257,8 @@ Both macOS and Windows daemons and `mcp/desk_presence_mcp.py` share a unified co
 | `absent_lock_sec` / `docked_absent_lock_sec` | `15` / `60` | Absence timers before walk-away lock (longer when phone is wirelessly docked) |
 | `local_input_grace_sec` / `weak_rssi_input_grace_sec` | `45` / `10` | Active keyboard/mouse input grace timers to prevent false locks |
 | `skip_walk_away_when_displays_off` | `true` | Never trigger walk-away lock if monitors are already powered off |
+| `walk_back_require_phone_unlocked` | `true` | Walk-back only enters the stored password if the phone's verified beacon reports `device_unlocked` now or within `walk_back_phone_unlocked_within_sec`; otherwise the displays wake and the desk waits until you unlock the phone. Set `false` to restore RSSI-only walk-back unlock |
+| `walk_back_phone_unlocked_within_sec` | `300` | How long after the last beacon with `device_unlocked` set the phone still counts as unlocked (`0` = must be unlocked right now, max `86400`) |
 | `peers` | `[]` | Configured workstation & mobile beacon nodes (`id`, `name`, `role`, `node_id`, `host`, `notes`) |
 | `agent_mcp_enabled` | `true` | Master kill switch for embedded `/mcp` and `/api/v1/*` endpoints (`503` when `false`) |
 | `agent_mcp_port` | `18431` | Local HTTP port (overridable via `DESK_PRESENCE_MCP_PORT`) |
@@ -267,7 +269,7 @@ Both macOS and Windows daemons and `mcp/desk_presence_mcp.py` share a unified co
 
 The per-install token that local clients present is not a `config.json` key: it lives in `~/.config/desk-presence/agent_token` (created automatically, owner-only). To rotate it, delete the file and restart the daemon, then update your HTTP client configs.
 
-Security guardrails are **file-only**: `agent_allow_unlock`, `agent_allow_lock`, `agent_mcp_enabled`, `agent_mcp_port`, `agent_unlock_requires_proximity`, `walk_back_auto_unlock_enabled`, `sleep_mode_auto_unlock_on_wake` (and all tokens) can only be changed by editing `config.json`; `presence_config` and `POST /api/v1/config` reject them with `guardrail_file_only`.
+Security guardrails are **file-only**: `agent_allow_unlock`, `agent_allow_lock`, `agent_mcp_enabled`, `agent_mcp_port`, `agent_unlock_requires_proximity`, `walk_back_auto_unlock_enabled`, `walk_back_require_phone_unlocked`, `walk_back_phone_unlocked_within_sec`, `sleep_mode_auto_unlock_on_wake` (and all tokens) can only be changed by editing `config.json`; `presence_config` and `POST /api/v1/config` reject them with `guardrail_file_only`.
 
 ---
 

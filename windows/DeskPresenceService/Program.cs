@@ -32,6 +32,8 @@ public sealed class DeskConfig
     public bool WalkAwayLockEnabled { get; set; } = true;
     public bool WalkBackWakeEnabled { get; set; } = true;
     public bool WalkBackAutoUnlockEnabled { get; set; } = true;
+    public bool WalkBackRequirePhoneUnlocked { get; set; } = true;
+    public double WalkBackPhoneUnlockedWithinSec { get; set; } = 300.0;
     public double LockRssiDbm { get; set; } = -84.0;
     public double LockWeakHoldSec { get; set; } = 4.0;
     public double AbsentLockSec { get; set; } = 15.0;
@@ -901,6 +903,11 @@ public static class Program
     private static byte _pixelFlags;
     private static long _pixelPackets;
     private static bool _prevPixelDocked;
+    // Receive time of the last verified phone frame with device_unlocked (0x02) set; never persisted.
+    private static DateTime? _pixelUnlockedSeenAt;
+    // Walk-back fired while the phone-unlock requirement was unmet: displays were woken once and the
+    // daemon now waits for the phone to report unlocked before it enters the password.
+    private static bool _walkBackAwaitingPhoneUnlock;
 
     private static bool _isSystemSuspended;
     private static bool _screenLocked;
@@ -1239,6 +1246,27 @@ public static class Program
                && UnlockDenialReason(UnlockTrigger.Agent, phoneInUnlockRange: true, automationActive: true, agentAllowUnlock: true, agentUnlockRequiresProximity: true) == null
                && UnlockDenialReason(UnlockTrigger.Agent, phoneInUnlockRange: false, automationActive: true, agentAllowUnlock: true, agentUnlockRequiresProximity: false) == null,
             "Agent unlock needs the on-disk opt-in and, by default, proximity");
+        // walk_back_require_phone_unlocked / walk_back_phone_unlocked_within_sec (FEAT-18 / SEC-2)
+        Expect(IsPhoneUnlockRequirementMet(requirePhoneUnlocked: true, phoneReportsUnlocked: true, sinceUnlockedSec: double.PositiveInfinity, unlockedWithinSec: 0.0)
+               && IsPhoneUnlockRequirementMet(requirePhoneUnlocked: true, phoneReportsUnlocked: false, sinceUnlockedSec: 120.0, unlockedWithinSec: 300.0)
+               && !IsPhoneUnlockRequirementMet(requirePhoneUnlocked: true, phoneReportsUnlocked: false, sinceUnlockedSec: 301.0, unlockedWithinSec: 300.0)
+               && !IsPhoneUnlockRequirementMet(requirePhoneUnlocked: true, phoneReportsUnlocked: false, sinceUnlockedSec: double.PositiveInfinity, unlockedWithinSec: 300.0)
+               && !IsPhoneUnlockRequirementMet(requirePhoneUnlocked: true, phoneReportsUnlocked: false, sinceUnlockedSec: 5.0, unlockedWithinSec: 0.0)
+               && !IsPhoneUnlockRequirementMet(requirePhoneUnlocked: true, phoneReportsUnlocked: false, sinceUnlockedSec: 90000.0, unlockedWithinSec: 1e9)
+               && IsPhoneUnlockRequirementMet(requirePhoneUnlocked: false, phoneReportsUnlocked: false, sinceUnlockedSec: double.PositiveInfinity, unlockedWithinSec: 300.0),
+            "Phone-unlock requirement: unlocked now or within the window; never-unlocked (rebooted) phone fails; window capped at 24 h");
+        Expect(UnlockDenialReason(UnlockTrigger.WalkBack, phoneInUnlockRange: true, automationActive: true, agentAllowUnlock: false, agentUnlockRequiresProximity: true, phoneUnlockRequirementMet: false) == "phone_locked"
+               && UnlockDenialReason(UnlockTrigger.SleepExit, phoneInUnlockRange: true, automationActive: true, agentAllowUnlock: false, agentUnlockRequiresProximity: true, phoneUnlockRequirementMet: false) == "phone_locked"
+               && UnlockDenialReason(UnlockTrigger.WalkBack, phoneInUnlockRange: false, automationActive: true, agentAllowUnlock: false, agentUnlockRequiresProximity: true, phoneUnlockRequirementMet: false) == "phone_not_in_proximity",
+            "Automatic unlocks are denied while the phone reports locked");
+        {
+            var defCfg = new DeskConfig();
+            var optOut = DeserializeConfigFlexible("""{"walk_back_require_phone_unlocked":false,"WalkBackPhoneUnlockedWithinSec":60}""");
+            Expect(defCfg.WalkBackRequirePhoneUnlocked && defCfg.WalkBackPhoneUnlockedWithinSec == 300.0
+                   && !optOut.WalkBackRequirePhoneUnlocked && optOut.WalkBackPhoneUnlockedWithinSec == 60.0
+                   && IsFileOnlyConfigKey("walk_back_require_phone_unlocked") && IsFileOnlyConfigKey("WalkBackPhoneUnlockedWithinSec"),
+                "Phone-unlock requirement defaults on (300 s), decodes in every key style and is file-only");
+        }
         Expect(SleepExitUnlockSkipReason("pixel_ble", autoUnlockOnWake: true, automationActive: false, walkBackWakeEnabled: true, phoneInUnlockRange: true, phoneUnlocked: true) == "automation_paused"
                && SleepExitUnlockSkipReason("pixel_ble", autoUnlockOnWake: true, automationActive: true, walkBackWakeEnabled: false, phoneInUnlockRange: true, phoneUnlocked: true) == "walk_back_wake_disabled"
                && UnlockDenialReason(UnlockTrigger.SleepExit, phoneInUnlockRange: true, automationActive: false, agentAllowUnlock: true, agentUnlockRequiresProximity: false) == "automation_paused"
@@ -1721,6 +1749,8 @@ public static class Program
             cfg.WalkAwayLockEnabled = GetBool(map, "walkawaylockenabled", cfg.WalkAwayLockEnabled);
             cfg.WalkBackWakeEnabled = GetBool(map, "walkbackwakeenabled", cfg.WalkBackWakeEnabled);
             cfg.WalkBackAutoUnlockEnabled = GetBool(map, "walkbackautounlockenabled", cfg.WalkBackAutoUnlockEnabled);
+            cfg.WalkBackRequirePhoneUnlocked = GetBool(map, "walkbackrequirephoneunlocked", cfg.WalkBackRequirePhoneUnlocked);
+            cfg.WalkBackPhoneUnlockedWithinSec = GetDouble(map, "walkbackphoneunlockedwithinsec", cfg.WalkBackPhoneUnlockedWithinSec);
             cfg.LockRssiDbm = GetDouble(map, "lockrssidbm", cfg.LockRssiDbm);
             cfg.LockWeakHoldSec = GetDouble(map, "lockweakholdsec", cfg.LockWeakHoldSec);
             cfg.AbsentLockSec = GetDouble(map, "absentlocksec", cfg.AbsentLockSec);
@@ -2056,8 +2086,33 @@ public static class Program
         return null;
     }
 
+    /// <summary>Upper bound for walk_back_phone_unlocked_within_sec (24 h).</summary>
+    internal const double MaxPhoneUnlockedWithinSec = 86400.0;
+
+    /// <summary>
+    /// walk_back_require_phone_unlocked: true when the phone's verified beacon reports device_unlocked (0x02)
+    /// right now, or reported it no more than <paramref name="unlockedWithinSec"/> seconds ago. A phone that
+    /// has not been unlocked since it rebooted, or since it was picked up locked, never satisfies it.
+    /// </summary>
+    internal static bool IsPhoneUnlockRequirementMet(bool requirePhoneUnlocked, bool phoneReportsUnlocked, double sinceUnlockedSec, double unlockedWithinSec)
+    {
+        if (!requirePhoneUnlocked || phoneReportsUnlocked) return true;
+        double window = double.IsFinite(unlockedWithinSec) ? Math.Clamp(unlockedWithinSec, 0.0, MaxPhoneUnlockedWithinSec) : 0.0;
+        return sinceUnlockedSec >= 0.0 && sinceUnlockedSec <= window;
+    }
+
+    private static bool PhoneUnlockRequirementMetLocked(DateTime now)
+    {
+        double since = _pixelUnlockedSeenAt.HasValue ? (now - _pixelUnlockedSeenAt.Value).TotalSeconds : double.PositiveInfinity;
+        return IsPhoneUnlockRequirementMet(
+            _config.WalkBackRequirePhoneUnlocked,
+            (_pixelFlags & DPProtocol.FlagDeviceUnlocked) != 0,
+            since,
+            _config.WalkBackPhoneUnlockedWithinSec);
+    }
+
     /// <summary>Single policy for every UNLOCK: returns null when allowed, otherwise the denial reason.</summary>
-    internal static string? UnlockDenialReason(UnlockTrigger trigger, bool phoneInUnlockRange, bool automationActive, bool agentAllowUnlock, bool agentUnlockRequiresProximity)
+    internal static string? UnlockDenialReason(UnlockTrigger trigger, bool phoneInUnlockRange, bool automationActive, bool agentAllowUnlock, bool agentUnlockRequiresProximity, bool phoneUnlockRequirementMet = true)
     {
         if (trigger == UnlockTrigger.Agent)
         {
@@ -2066,7 +2121,8 @@ public static class Program
         }
         // Automatic unlocks never run while the user has paused proximity automation.
         if (!automationActive) return "automation_paused";
-        return phoneInUnlockRange ? null : "phone_not_in_proximity";
+        if (!phoneInUnlockRange) return "phone_not_in_proximity";
+        return phoneUnlockRequirementMet ? null : "phone_locked";
     }
 
     /// <summary>True unless proximity automation is disabled or paused (enabled=false or paused_until_ms in the future).</summary>
@@ -2085,6 +2141,7 @@ public static class Program
         _strongSince = null;
         _strongPackets = 0;
         _lastCountedUnlockPacket = -1;
+        _walkBackAwaitingPhoneUnlock = false;
     }
 
     internal static bool ShouldSkipWalkAway(bool skipWhenDisplaysOff, bool displaysAsleep)
@@ -2355,6 +2412,8 @@ public static class Program
                 _prevPixelDocked = docked;
                 _pixelFlags = pkt.Value.Flags;
                 _pixelPackets++;
+                if ((pkt.Value.Flags & DPProtocol.FlagDeviceUnlocked) != 0)
+                    _pixelUnlockedSeenAt = now;
 
                 // 1) Sleep Toggle Mode is honored at ANY valid RSSI (works from across the room / bed)
                 bool remoteSleep = (pkt.Value.Flags & DPProtocol.FlagSleepMode) != 0;
@@ -2465,12 +2524,13 @@ public static class Program
                         _lockedWeakSince = null;
 
                     double lockedWeakElapsed = _lockedWeakSince.HasValue ? (now - _lockedWeakSince.Value).TotalSeconds : 0.0;
-                    if (_unlockAttemptsThisLock > 0 && !_unlockInFlight &&
+                    if ((_unlockAttemptsThisLock > 0 || _walkBackAwaitingPhoneUnlock) && !_unlockInFlight &&
                         ShouldRearmLockedWake(
                             age, docked, _pixelHasRssi, _pixelEmaRssi, _config.LockRssiDbm,
                             _config.RearmAbsentSec, _config.DockedAbsentLockSec, _config.RearmWeakHoldSec, lockedWeakElapsed))
                     {
                         _unlockAttemptsThisLock = 0;
+                        _walkBackAwaitingPhoneUnlock = false;
                         _nextUnlockRetryAt = DateTime.MinValue;
                         _lockedWeakSince = null;
                         AppendEventLog($"walk_back_rearmed age={age:F0}s ema={_pixelEmaRssi:F1} weak_hold={lockedWeakElapsed:F0}s");
@@ -2565,10 +2625,11 @@ public static class Program
         double age = _pixelLastSeen.HasValue ? (now - _pixelLastSeen.Value).TotalSeconds : 9999.0;
         bool docked = (_pixelFlags & DPProtocol.FlagWirelessDocked) != 0;
 
-        // Instant desk-arrival shortcut: placing Pixel on the desk wireless dock wakes & unlocks immediately
-        if (justDocked && docked && age <= 2.5 && _pixelHasRssi && _pixelEmaRssi >= _config.DeskPresentRssiDbm)
+        // Instant desk-arrival shortcut: placing Pixel on the desk wireless dock wakes & unlocks immediately.
+        // While a walk-back waits for the phone to report unlocked, a docked phone keeps qualifying.
+        if ((justDocked || _walkBackAwaitingPhoneUnlock) && docked && age <= 2.5 && _pixelHasRssi && _pixelEmaRssi >= _config.DeskPresentRssiDbm)
         {
-            StartUnlockAttemptLocked($"walk_back_dock_rssi_{_pixelEmaRssi:F1}", UnlockTrigger.WalkBack);
+            WalkBackTriggerLocked($"walk_back_dock_rssi_{_pixelEmaRssi:F1}", canAutoUnlock, now);
             return;
         }
 
@@ -2588,7 +2649,7 @@ public static class Program
 
             if ((now - _strongSince.Value).TotalSeconds >= _config.UnlockHoldSec && _strongPackets >= 2)
             {
-                StartUnlockAttemptLocked($"walk_back_wake_rssi_{_pixelEmaRssi:F1}", UnlockTrigger.WalkBack);
+                WalkBackTriggerLocked($"walk_back_wake_rssi_{_pixelEmaRssi:F1}", canAutoUnlock, now);
             }
         }
         else if (age > 3.0 || (_pixelHasRssi && _pixelEmaRssi < _config.UnlockRssiDbm - 3.0))
@@ -2598,10 +2659,37 @@ public static class Program
         }
     }
 
+    /// <summary>
+    /// Walk-back reached unlock range. If the password would be entered but the phone has not reported
+    /// device_unlocked recently (walk_back_require_phone_unlocked), only wake the displays once and wait:
+    /// no unlock attempt is counted, and unlocking the phone at the desk lets the next beacon proceed.
+    /// </summary>
+    private static void WalkBackTriggerLocked(string reason, bool canAutoUnlock, DateTime now)
+    {
+        if (canAutoUnlock && !PhoneUnlockRequirementMetLocked(now))
+        {
+            _strongSince = null;
+            _strongPackets = 0;
+            if (_walkBackAwaitingPhoneUnlock) return;
+            _walkBackAwaitingPhoneUnlock = true;
+            _lastEvent = $"walk_back_wake_only:{reason}:phone_locked";
+            AppendEventLog(_lastEvent);
+            WriteStatus();
+            Win32.WakeDisplays(_powerMonitor?.Hwnd ?? IntPtr.Zero);
+            return;
+        }
+        StartUnlockAttemptLocked(reason, UnlockTrigger.WalkBack);
+    }
+
     private static bool StartUnlockAttemptLocked(string reason, UnlockTrigger trigger)
     {
         if (_unlockInFlight) return false;
-        string? denied = UnlockDenialReason(trigger, PhoneInUnlockRangeLocked(DateTime.UtcNow), AutomationActiveLocked(), _config.AgentAllowUnlock, _config.AgentUnlockRequiresProximity);
+        var nowUtc = DateTime.UtcNow;
+        // The phone-unlock requirement guards password entry; a wake-only attempt (no stored credential or
+        // auto-unlock off) does not need it.
+        bool willEnterPassword = _config.WalkBackAutoUnlockEnabled && CredentialVault.HasCredential() && _secret.Length == 32;
+        bool phoneUnlockOk = !willEnterPassword || PhoneUnlockRequirementMetLocked(nowUtc);
+        string? denied = UnlockDenialReason(trigger, PhoneInUnlockRangeLocked(nowUtc), AutomationActiveLocked(), _config.AgentAllowUnlock, _config.AgentUnlockRequiresProximity, phoneUnlockOk);
         if (denied != null)
         {
             _lastEvent = $"unlock_denied:{reason}:{denied}";
@@ -2610,6 +2698,7 @@ public static class Program
             return false;
         }
         _unlockInFlight = true;
+        _walkBackAwaitingPhoneUnlock = false;
         _unlockAttemptsThisLock++;
         int attemptNum = _unlockAttemptsThisLock;
         _strongSince = null;
@@ -2846,6 +2935,8 @@ public static class Program
                 ["walk_away_lock_enabled"] = _config.WalkAwayLockEnabled,
                 ["walk_back_wake_enabled"] = _config.WalkBackWakeEnabled,
                 ["walk_back_auto_unlock_enabled"] = _config.WalkBackAutoUnlockEnabled,
+                ["walk_back_require_phone_unlocked"] = _config.WalkBackRequirePhoneUnlocked,
+                ["walk_back_awaiting_phone_unlock"] = _walkBackAwaitingPhoneUnlock,
                 ["unlock_attempts"] = _unlockAttemptsThisLock,
                 ["last_unlock_outcome"] = _lastUnlockOutcome,
                 ["last_unlock_detail"] = _lastUnlockDetail,
@@ -2860,6 +2951,7 @@ public static class Program
                     ["wireless_docked"] = (_pixelFlags & DPProtocol.FlagWirelessDocked) != 0,
                     ["raw_wireless_now"] = (_pixelFlags & DPProtocol.FlagRawWireless) != 0,
                     ["device_unlocked"] = (_pixelFlags & DPProtocol.FlagDeviceUnlocked) != 0,
+                    ["unlocked_seen_age_ms"] = _pixelUnlockedSeenAt.HasValue ? (long)(DateTime.UtcNow - _pixelUnlockedSeenAt.Value).TotalMilliseconds : -1L,
                     ["screen_on"] = (_pixelFlags & DPProtocol.FlagScreenOn) != 0,
                     ["sleep_mode_flag"] = (_pixelFlags & DPProtocol.FlagSleepMode) != 0,
                     ["packets"] = _pixelPackets
@@ -3359,6 +3451,8 @@ public static class Program
                 ["walk_away_lock_enabled"] = _config.WalkAwayLockEnabled,
                 ["walk_back_wake_enabled"] = _config.WalkBackWakeEnabled,
                 ["walk_back_auto_unlock_enabled"] = _config.WalkBackAutoUnlockEnabled,
+                ["walk_back_require_phone_unlocked"] = _config.WalkBackRequirePhoneUnlocked,
+                ["walk_back_phone_unlocked_within_sec"] = _config.WalkBackPhoneUnlockedWithinSec,
                 ["sleep_mode_keep_ble_awake"] = _config.SleepModeKeepBleAwake,
                 ["sleep_mode_locks_screen"] = _config.SleepModeLocksScreen,
                 ["sleep_mode_auto_unlock_on_wake"] = _config.SleepModeAutoUnlockOnWake,
@@ -3389,6 +3483,8 @@ public static class Program
         "agent_mcp_port",
         "agent_unlock_requires_proximity",
         "walk_back_auto_unlock_enabled",
+        "walk_back_require_phone_unlocked",
+        "walk_back_phone_unlocked_within_sec",
         "sleep_mode_auto_unlock_on_wake"
     };
 
@@ -3556,6 +3652,9 @@ public static class Program
             walk_away_lock_enabled = _config.WalkAwayLockEnabled,
             walk_back_wake_enabled = _config.WalkBackWakeEnabled,
             walk_back_auto_unlock_enabled = _config.WalkBackAutoUnlockEnabled,
+            walk_back_require_phone_unlocked = _config.WalkBackRequirePhoneUnlocked,
+            walk_back_phone_unlocked_within_sec = _config.WalkBackPhoneUnlockedWithinSec,
+            walk_back_awaiting_phone_unlock = _walkBackAwaitingPhoneUnlock,
             unlock_attempts = _unlockAttemptsThisLock,
             last_unlock_outcome = _lastUnlockOutcome,
             last_unlock_detail = _lastUnlockDetail,
@@ -3571,6 +3670,7 @@ public static class Program
                 wireless_docked = (_pixelFlags & DPProtocol.FlagWirelessDocked) != 0,
                 raw_wireless_now = (_pixelFlags & DPProtocol.FlagRawWireless) != 0,
                 device_unlocked = (_pixelFlags & DPProtocol.FlagDeviceUnlocked) != 0,
+                unlocked_seen_age_ms = _pixelUnlockedSeenAt.HasValue ? (long)(now - _pixelUnlockedSeenAt.Value).TotalMilliseconds : -1L,
                 screen_on = (_pixelFlags & DPProtocol.FlagScreenOn) != 0,
                 sleep_mode_flag = (_pixelFlags & DPProtocol.FlagSleepMode) != 0,
                 packets = _pixelPackets

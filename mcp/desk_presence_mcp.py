@@ -76,6 +76,8 @@ CONFIG_KEY_MAP: Dict[str, Tuple[str, str, Any]] = {
     "walk_away_lock_enabled": ("walkAwayLockEnabled", "WalkAwayLockEnabled", True),
     "walk_back_wake_enabled": ("walkBackWakeEnabled", "WalkBackWakeEnabled", True),
     "walk_back_auto_unlock_enabled": ("walkBackAutoUnlockEnabled", "WalkBackAutoUnlockEnabled", True),
+    "walk_back_require_phone_unlocked": ("walkBackRequirePhoneUnlocked", "WalkBackRequirePhoneUnlocked", True),
+    "walk_back_phone_unlocked_within_sec": ("walkBackPhoneUnlockedWithinSec", "WalkBackPhoneUnlockedWithinSec", 300.0),
     "lock_rssi_dbm": ("lockRssiDbm", "LockRssiDbm", -84.0),
     "lock_weak_hold_sec": ("lockWeakHoldSec", "LockWeakHoldSec", 4.0),
     "absent_lock_sec": ("absentLockSec", "AbsentLockSec", 15.0),
@@ -142,6 +144,8 @@ FILE_ONLY_CONFIG_KEYS = (
     "agent_mcp_port",
     "agent_unlock_requires_proximity",
     "walk_back_auto_unlock_enabled",
+    "walk_back_require_phone_unlocked",
+    "walk_back_phone_unlocked_within_sec",
     "sleep_mode_auto_unlock_on_wake",
 )
 
@@ -2029,14 +2033,16 @@ def run_self_test() -> int:
             all_file_only_rejected = True
             for gk, gv in (("agent_allow_unlock", True), ("agentAllowUnlock", True), ("AgentAllowLock", True),
                            ("agent_mcp_enabled", False), ("agent_mcp_port", 20000), ("agent_unlock_requires_proximity", False),
-                           ("walk_back_auto_unlock_enabled", False), ("sleep_mode_auto_unlock_on_wake", False)):
+                           ("walk_back_auto_unlock_enabled", False), ("sleep_mode_auto_unlock_on_wake", False),
+                           ("walk_back_require_phone_unlocked", False), ("WalkBackPhoneUnlockedWithinSec", 86400)):
                 ok_g, res_g = execute_standalone_tool("presence_config", {"action": "set", "updates": {"node_name": "changed-by-api", gk: gv}})
                 if ok_g or res_g.get("error") != "guardrail_file_only":
                     all_file_only_rejected = False
             cfg_after = load_config()
             expect(all_file_only_rejected and cfg_after["agent_allow_unlock"] is False and cfg_after["agent_mcp_enabled"] is True
                    and cfg_after["agent_unlock_requires_proximity"] is True and cfg_after["walk_back_auto_unlock_enabled"] is True
-                   and cfg_after["sleep_mode_auto_unlock_on_wake"] is True and cfg_after["node_name"] == "test-workstation",
+                   and cfg_after["sleep_mode_auto_unlock_on_wake"] is True and cfg_after["node_name"] == "test-workstation"
+                   and cfg_after["walk_back_require_phone_unlocked"] is True and cfg_after["walk_back_phone_unlocked_within_sec"] == 300.0,
                    "presence_config(set) rejects every file-only guardrail key and applies nothing from the request")
             expect(not (MUTABLE_CONFIG_KEYS & set(FILE_ONLY_CONFIG_KEYS)) and "agent_allow_unlock" not in MUTABLE_CONFIG_KEYS,
                    "guardrail keys are absent from the mutable allow-list")

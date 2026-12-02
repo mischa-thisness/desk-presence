@@ -60,6 +60,8 @@ struct DeskConfig: Codable {
     var walkAwayLockEnabled: Bool = true
     var walkBackWakeEnabled: Bool = true
     var walkBackAutoUnlockEnabled: Bool = true
+    var walkBackRequirePhoneUnlocked: Bool = true
+    var walkBackPhoneUnlockedWithinSec: Double = 300.0
     var lockRssiDbm: Double = -84.0
     var lockWeakHoldSec: Double = 4.0
     var absentLockSec: Double = 15.0
@@ -89,6 +91,7 @@ struct DeskConfig: Codable {
 
     enum CodingKeys: String, CodingKey {
         case nodeName, enabled, walkAwayLockEnabled, walkBackWakeEnabled, walkBackAutoUnlockEnabled
+        case walkBackRequirePhoneUnlocked, walkBackPhoneUnlockedWithinSec
         case lockRssiDbm, lockWeakHoldSec, absentLockSec, dockedAbsentLockSec
         case localInputGraceSec, weakRssiInputGraceSec, unlockRssiDbm, unlockHoldSec
         case cooldownSec, deskPresentRssiDbm, unlockMaxRetries, unlockRetryDelaySec
@@ -131,6 +134,8 @@ struct DeskConfig: Codable {
         walkAwayLockEnabled = b("walkawaylockenabled", d.walkAwayLockEnabled)
         walkBackWakeEnabled = b("walkbackwakeenabled", d.walkBackWakeEnabled)
         walkBackAutoUnlockEnabled = b("walkbackautounlockenabled", d.walkBackAutoUnlockEnabled)
+        walkBackRequirePhoneUnlocked = b("walkbackrequirephoneunlocked", d.walkBackRequirePhoneUnlocked)
+        walkBackPhoneUnlockedWithinSec = dbl("walkbackphoneunlockedwithinsec", d.walkBackPhoneUnlockedWithinSec)
         lockRssiDbm = dbl("lockrssidbm", d.lockRssiDbm)
         lockWeakHoldSec = dbl("lockweakholdsec", d.lockWeakHoldSec)
         absentLockSec = dbl("absentlocksec", d.absentLockSec)
@@ -971,6 +976,11 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
     private var pixelFlags: UInt8 = 0
     private var pixelPackets: Int64 = 0
     private var prevPixelDocked: Bool = false
+    // Receive time of the last verified phone frame with device_unlocked (0x02) set; never persisted.
+    private var pixelUnlockedSeenAt: Date? = nil
+    // Walk-back fired while the phone-unlock requirement was unmet: displays were woken once and the
+    // daemon now waits for the phone to report unlocked before it types the password.
+    private var walkBackAwaitingPhoneUnlock: Bool = false
 
     // Proximity state machine
     private var isSleeping: Bool = false
@@ -1151,6 +1161,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         strongSince = nil
         strongPacketCount = 0
         lastCountedUnlockPacket = -1
+        walkBackAwaitingPhoneUnlock = false
     }
 
     static func shouldSkipWalkAway(skipWhenDisplaysOff: Bool, displaysAsleep: Bool) -> Bool {
@@ -1205,15 +1216,38 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         return nil
     }
 
+    /// Upper bound for walk_back_phone_unlocked_within_sec (24 h).
+    static let maxPhoneUnlockedWithinSec: Double = 86400.0
+
+    /// walk_back_require_phone_unlocked: true when the phone's verified beacon reports device_unlocked (0x02)
+    /// right now, or reported it no more than `unlockedWithinSec` seconds ago. A phone that has not been
+    /// unlocked since it rebooted, or since it was picked up locked, never satisfies it.
+    static func isPhoneUnlockRequirementMet(requirePhoneUnlocked: Bool, phoneReportsUnlocked: Bool, sinceUnlockedSec: Double, unlockedWithinSec: Double) -> Bool {
+        if !requirePhoneUnlocked || phoneReportsUnlocked { return true }
+        let window = unlockedWithinSec.isFinite ? min(max(unlockedWithinSec, 0.0), maxPhoneUnlockedWithinSec) : 0.0
+        return sinceUnlockedSec >= 0.0 && sinceUnlockedSec <= window
+    }
+
+    private func phoneUnlockRequirementMetNow(_ now: Date) -> Bool {
+        let since = pixelUnlockedSeenAt.map { now.timeIntervalSince($0) } ?? Double.infinity
+        return Self.isPhoneUnlockRequirementMet(
+            requirePhoneUnlocked: config.walkBackRequirePhoneUnlocked,
+            phoneReportsUnlocked: (pixelFlags & DPProtocol.flagDeviceUnlocked) != 0,
+            sinceUnlockedSec: since,
+            unlockedWithinSec: config.walkBackPhoneUnlockedWithinSec
+        )
+    }
+
     /// Single policy for every unlock: returns nil when allowed, otherwise the denial reason.
-    static func unlockDenialReason(trigger: UnlockTrigger, phoneInUnlockRange: Bool, automationActive: Bool, agentAllowUnlock: Bool, agentUnlockRequiresProximity: Bool) -> String? {
+    static func unlockDenialReason(trigger: UnlockTrigger, phoneInUnlockRange: Bool, automationActive: Bool, agentAllowUnlock: Bool, agentUnlockRequiresProximity: Bool, phoneUnlockRequirementMet: Bool = true) -> String? {
         if trigger == .agent {
             if !agentAllowUnlock { return "unlock_disabled_by_guardrail" }
             return (agentUnlockRequiresProximity && !phoneInUnlockRange) ? "phone_not_in_proximity" : nil
         }
         // Automatic unlocks never run while the user has paused proximity automation.
         if !automationActive { return "automation_paused" }
-        return phoneInUnlockRange ? nil : "phone_not_in_proximity"
+        if !phoneInUnlockRange { return "phone_not_in_proximity" }
+        return phoneUnlockRequirementMet ? nil : "phone_locked"
     }
 
     /// True unless proximity automation is disabled or paused (enabled=false or paused_until_ms in the future).
@@ -1276,6 +1310,8 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         "agent_mcp_port",
         "agent_unlock_requires_proximity",
         "walk_back_auto_unlock_enabled",
+        "walk_back_require_phone_unlocked",
+        "walk_back_phone_unlocked_within_sec",
         "sleep_mode_auto_unlock_on_wake"
     ]
 
@@ -1599,6 +1635,9 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         prevPixelDocked = docked
         pixelFlags = pkt.flags
         pixelPackets += 1
+        if (pkt.flags & DPProtocol.flagDeviceUnlocked) != 0 {
+            pixelUnlockedSeenAt = now
+        }
 
         // 1) Sleep Toggle Mode is honored at ANY valid RSSI (works from across the room / bed)
         let remoteSleep = (pkt.flags & DPProtocol.flagSleepMode) != 0
@@ -1695,7 +1734,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
                     lockedWeakSince = nil
                 }
                 let lockedWeakElapsed = lockedWeakSince.map { now.timeIntervalSince($0) } ?? 0.0
-                if unlockAttemptsThisLock > 0 && !unlockInFlight &&
+                if (unlockAttemptsThisLock > 0 || walkBackAwaitingPhoneUnlock) && !unlockInFlight &&
                     Self.shouldRearmLockedWake(
                         ageSec: age,
                         docked: docked,
@@ -1708,6 +1747,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
                         weakHoldElapsedSec: lockedWeakElapsed
                     ) {
                     unlockAttemptsThisLock = 0
+                    walkBackAwaitingPhoneUnlock = false
                     nextUnlockRetryAt = .distantPast
                     lockedWeakSince = nil
                     appendEventLog(String(format: "walk_back_rearmed age=%.0fs ema=%.1f weak_hold=%.0fs", age, pixelEmaRssi, lockedWeakElapsed))
@@ -1791,9 +1831,10 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         let age = pixelLastSeen.map { now.timeIntervalSince($0) } ?? 9999.0
         let docked = (pixelFlags & DPProtocol.flagWirelessDocked) != 0
 
-        // Instant desk-arrival shortcut: placing Pixel on the desk wireless dock wakes & unlocks immediately
-        if justDocked && docked && age <= 2.5 && pixelHasRssi && pixelEmaRssi >= config.deskPresentRssiDbm {
-            startUnlockAttempt(reason: String(format: "walk_back_dock_rssi_%.1f", pixelEmaRssi), trigger: .walkBack)
+        // Instant desk-arrival shortcut: placing Pixel on the desk wireless dock wakes & unlocks immediately.
+        // While a walk-back waits for the phone to report unlocked, a docked phone keeps qualifying.
+        if (justDocked || walkBackAwaitingPhoneUnlock) && docked && age <= 2.5 && pixelHasRssi && pixelEmaRssi >= config.deskPresentRssiDbm {
+            walkBackTrigger(reason: String(format: "walk_back_dock_rssi_%.1f", pixelEmaRssi), canAutoUnlock: canAutoUnlock, now: now)
             return
         }
 
@@ -1807,7 +1848,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
                 lastCountedUnlockPacket = pixelPackets
             }
             if now.timeIntervalSince(strongSince!) >= config.unlockHoldSec && strongPacketCount >= 2 {
-                startUnlockAttempt(reason: String(format: "walk_back_wake_rssi_%.1f", pixelEmaRssi), trigger: .walkBack)
+                walkBackTrigger(reason: String(format: "walk_back_wake_rssi_%.1f", pixelEmaRssi), canAutoUnlock: canAutoUnlock, now: now)
             }
         } else if age > 3.0 || (pixelHasRssi && pixelEmaRssi < config.unlockRssiDbm - 3.0) {
             strongSince = nil
@@ -1815,15 +1856,38 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         }
     }
 
+    /// Walk-back reached unlock range. If the password would be typed but the phone has not reported
+    /// device_unlocked recently (walk_back_require_phone_unlocked), only wake the displays once and wait:
+    /// no unlock attempt is counted, and unlocking the phone at the desk lets the next beacon proceed.
+    private func walkBackTrigger(reason: String, canAutoUnlock: Bool, now: Date) {
+        if canAutoUnlock && !phoneUnlockRequirementMetNow(now) {
+            strongSince = nil
+            strongPacketCount = 0
+            if walkBackAwaitingPhoneUnlock { return }
+            walkBackAwaitingPhoneUnlock = true
+            lastEvent = "walk_back_wake_only:\(reason):phone_locked"
+            appendEventLog(lastEvent)
+            writeStatus()
+            MacPowerControl.wakeDisplays()
+            return
+        }
+        startUnlockAttempt(reason: reason, trigger: .walkBack)
+    }
+
     @discardableResult
     private func startUnlockAttempt(reason: String, trigger: UnlockTrigger) -> Bool {
         guard !unlockInFlight else { return false }
+        // The phone-unlock requirement guards password entry; a wake-only attempt (no Keychain password,
+        // no Accessibility trust or auto-unlock off) does not need it.
+        let willEnterPassword = config.walkBackAutoUnlockEnabled && AXIsProcessTrusted() && KeychainStore.hasPassword()
+        let phoneUnlockOk = !willEnterPassword || phoneUnlockRequirementMetNow(Date())
         if let denied = Self.unlockDenialReason(
             trigger: trigger,
             phoneInUnlockRange: phoneInUnlockRangeNow(),
             automationActive: automationActiveNow(),
             agentAllowUnlock: config.agentAllowUnlock,
-            agentUnlockRequiresProximity: config.agentUnlockRequiresProximity
+            agentUnlockRequiresProximity: config.agentUnlockRequiresProximity,
+            phoneUnlockRequirementMet: phoneUnlockOk
         ) {
             lastEvent = "unlock_denied:\(reason):\(denied)"
             appendEventLog(lastEvent)
@@ -1831,6 +1895,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             return false
         }
         unlockInFlight = true
+        walkBackAwaitingPhoneUnlock = false
         unlockAttemptsThisLock += 1
         let attemptNum = unlockAttemptsThisLock
         strongSince = nil
@@ -2027,6 +2092,8 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
                 "walk_away_lock_enabled": config.walkAwayLockEnabled,
                 "walk_back_wake_enabled": config.walkBackWakeEnabled,
                 "walk_back_auto_unlock_enabled": config.walkBackAutoUnlockEnabled,
+                "walk_back_require_phone_unlocked": config.walkBackRequirePhoneUnlocked,
+                "walk_back_awaiting_phone_unlock": walkBackAwaitingPhoneUnlock,
                 "unlock_attempts": unlockAttemptsThisLock,
                 "last_unlock_outcome": lastUnlockOutcome,
                 "last_unlock_detail": lastUnlockDetail,
@@ -2039,6 +2106,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
                     "wireless_docked": docked,
                     "raw_wireless_now": (pixelFlags & DPProtocol.flagRawWireless) != 0,
                     "device_unlocked": (pixelFlags & DPProtocol.flagDeviceUnlocked) != 0,
+                    "unlocked_seen_age_ms": pixelUnlockedSeenAt.map { Int(Date().timeIntervalSince($0) * 1000.0) } ?? -1,
                     "screen_on": (pixelFlags & DPProtocol.flagScreenOn) != 0,
                     "sleep_mode_flag": (pixelFlags & DPProtocol.flagSleepMode) != 0,
                     "packets": pixelPackets
@@ -2419,6 +2487,8 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             "walk_away_lock_enabled": config.walkAwayLockEnabled,
             "walk_back_wake_enabled": config.walkBackWakeEnabled,
             "walk_back_auto_unlock_enabled": config.walkBackAutoUnlockEnabled,
+            "walk_back_require_phone_unlocked": config.walkBackRequirePhoneUnlocked,
+            "walk_back_phone_unlocked_within_sec": config.walkBackPhoneUnlockedWithinSec,
             "sleep_mode_keep_ble_awake": config.sleepModeKeepBleAwake,
             "sleep_mode_locks_screen": config.sleepModeLocksScreen,
             "sleep_mode_auto_unlock_on_wake": config.sleepModeAutoUnlockOnWake,
@@ -2582,6 +2652,9 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             "walk_away_lock_enabled": config.walkAwayLockEnabled,
             "walk_back_wake_enabled": config.walkBackWakeEnabled,
             "walk_back_auto_unlock_enabled": config.walkBackAutoUnlockEnabled,
+            "walk_back_require_phone_unlocked": config.walkBackRequirePhoneUnlocked,
+            "walk_back_phone_unlocked_within_sec": config.walkBackPhoneUnlockedWithinSec,
+            "walk_back_awaiting_phone_unlock": walkBackAwaitingPhoneUnlock,
             "unlock_attempts": unlockAttemptsThisLock,
             "last_unlock_outcome": lastUnlockOutcome,
             "last_unlock_detail": lastUnlockDetail,
@@ -2595,6 +2668,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
                 "wireless_docked": docked,
                 "raw_wireless_now": rawWireless,
                 "device_unlocked": pixelUnlocked,
+                "unlocked_seen_age_ms": pixelUnlockedSeenAt.map { Int(now.timeIntervalSince($0) * 1000.0) } ?? -1,
                 "screen_on": pixelScreenOn,
                 "sleep_mode_flag": pixelSleepFlag,
                 "packets": pixelPackets
@@ -2811,6 +2885,28 @@ func runSelfTest() -> Int32 {
     let denyAgentOptOut: String? = D.unlockDenialReason(trigger: .agent, phoneInUnlockRange: false, automationActive: true, agentAllowUnlock: true, agentUnlockRequiresProximity: false)
     expect(denyAgentOff == "unlock_disabled_by_guardrail" && denyAgentFar == "phone_not_in_proximity" && denyAgentNear == nil && denyAgentOptOut == nil,
            "Agent unlock needs the on-disk opt-in and, by default, proximity")
+    // walk_back_require_phone_unlocked / walk_back_phone_unlocked_within_sec (FEAT-18 / SEC-2)
+    let reqNow: Bool = D.isPhoneUnlockRequirementMet(requirePhoneUnlocked: true, phoneReportsUnlocked: true, sinceUnlockedSec: Double.infinity, unlockedWithinSec: 0.0)
+    let reqRecent: Bool = D.isPhoneUnlockRequirementMet(requirePhoneUnlocked: true, phoneReportsUnlocked: false, sinceUnlockedSec: 120.0, unlockedWithinSec: 300.0)
+    let reqExpired: Bool = D.isPhoneUnlockRequirementMet(requirePhoneUnlocked: true, phoneReportsUnlocked: false, sinceUnlockedSec: 301.0, unlockedWithinSec: 300.0)
+    let reqNever: Bool = D.isPhoneUnlockRequirementMet(requirePhoneUnlocked: true, phoneReportsUnlocked: false, sinceUnlockedSec: Double.infinity, unlockedWithinSec: 300.0)
+    let reqZero: Bool = D.isPhoneUnlockRequirementMet(requirePhoneUnlocked: true, phoneReportsUnlocked: false, sinceUnlockedSec: 5.0, unlockedWithinSec: 0.0)
+    let reqCapped: Bool = D.isPhoneUnlockRequirementMet(requirePhoneUnlocked: true, phoneReportsUnlocked: false, sinceUnlockedSec: 90000.0, unlockedWithinSec: 1e9)
+    let reqOff: Bool = D.isPhoneUnlockRequirementMet(requirePhoneUnlocked: false, phoneReportsUnlocked: false, sinceUnlockedSec: Double.infinity, unlockedWithinSec: 300.0)
+    expect(reqNow && reqRecent && !reqExpired && !reqNever && !reqZero && !reqCapped && reqOff,
+           "Phone-unlock requirement: unlocked now or within the window; never-unlocked (rebooted) phone fails; window capped at 24 h")
+    let denyWalkLocked: String? = D.unlockDenialReason(trigger: .walkBack, phoneInUnlockRange: true, automationActive: true, agentAllowUnlock: false, agentUnlockRequiresProximity: true, phoneUnlockRequirementMet: false)
+    let denySleepLocked: String? = D.unlockDenialReason(trigger: .sleepExit, phoneInUnlockRange: true, automationActive: true, agentAllowUnlock: false, agentUnlockRequiresProximity: true, phoneUnlockRequirementMet: false)
+    let denyWalkLockedFar: String? = D.unlockDenialReason(trigger: .walkBack, phoneInUnlockRange: false, automationActive: true, agentAllowUnlock: false, agentUnlockRequiresProximity: true, phoneUnlockRequirementMet: false)
+    expect(denyWalkLocked == "phone_locked" && denySleepLocked == "phone_locked" && denyWalkLockedFar == "phone_not_in_proximity",
+           "Automatic unlocks are denied while the phone reports locked")
+    let reqDefaults = DeskConfig()
+    let reqOptOutJson = #"{"walk_back_require_phone_unlocked":false,"WalkBackPhoneUnlockedWithinSec":60}"#
+    let reqOptOut = try? JSONDecoder().decode(DeskConfig.self, from: Data(reqOptOutJson.utf8))
+    let reqDecoded: Bool = reqOptOut.map { !$0.walkBackRequirePhoneUnlocked && $0.walkBackPhoneUnlockedWithinSec == 60.0 } ?? false
+    let reqFileOnly: Bool = D.isFileOnlyConfigKey("walk_back_require_phone_unlocked") && D.isFileOnlyConfigKey("WalkBackPhoneUnlockedWithinSec")
+    expect(reqDefaults.walkBackRequirePhoneUnlocked && reqDefaults.walkBackPhoneUnlockedWithinSec == 300.0 && reqDecoded && reqFileOnly,
+           "Phone-unlock requirement defaults on (300 s), decodes in every key style and is file-only")
     let skipPaused: String? = D.sleepExitUnlockSkipReason(source: "pixel_ble", autoUnlockOnWake: true, automationActive: false, walkBackWakeEnabled: true, phoneInUnlockRange: true, phoneUnlocked: true)
     let skipNoWake: String? = D.sleepExitUnlockSkipReason(source: "pixel_ble", autoUnlockOnWake: true, automationActive: true, walkBackWakeEnabled: false, phoneInUnlockRange: true, phoneUnlocked: true)
     let denySleepPaused: String? = D.unlockDenialReason(trigger: .sleepExit, phoneInUnlockRange: true, automationActive: false, agentAllowUnlock: true, agentUnlockRequiresProximity: false)
