@@ -1,0 +1,264 @@
+{
+  "description": "Shared table for the walk-away / walk-back / Sleep Mode state machine (PresenceStateMachine.cs and PresenceStateMachine.swift). Both --self-test modes replay every scenario and must produce exactly the listed intents. Times are seconds after the scenario start. Steps: packet (verified phone beacon: rssi, flags), tick (the 1 s timer), lock_state (OS lock change: locked), sleep_on / sleep_off (source), unlock_request (trigger: walk_back|sleep_exit|agent, reason), unlock_result (result: unlocked|failed|give_up). Probe fields (idle_sec, displays_asleep, has_unlock_credential) set the fake OS probes and persist until changed. expect lists intent labels in order; omit it to skip the check. Flags: 0x01 docked, 0x02 device_unlocked, 0x04 screen_on, 0x10 sleep_mode.",
+  "defaults": {
+    "enabled": true,
+    "walk_away_lock_enabled": true,
+    "walk_back_wake_enabled": true,
+    "walk_back_auto_unlock_enabled": true,
+    "walk_back_require_phone_unlocked": true,
+    "walk_back_phone_unlocked_within_sec": 300.0,
+    "lock_rssi_dbm": -84.0,
+    "lock_weak_hold_sec": 4.0,
+    "absent_lock_sec": 15.0,
+    "docked_absent_lock_sec": 60.0,
+    "local_input_grace_sec": 45.0,
+    "weak_rssi_input_grace_sec": 10.0,
+    "unlock_rssi_dbm": -70.0,
+    "unlock_hold_sec": 1.5,
+    "cooldown_sec": 10.0,
+    "desk_present_rssi_dbm": -78.0,
+    "unlock_max_retries": 3,
+    "unlock_retry_delay_sec": 3.0,
+    "skip_walk_away_when_displays_off": true,
+    "rearm_absent_sec": 20.0,
+    "rearm_weak_hold_sec": 10.0,
+    "sleep_mode_auto_unlock_on_wake": true,
+    "paused_until_ms": 0,
+    "agent_allow_unlock": false,
+    "agent_unlock_requires_proximity": true
+  },
+  "default_probes": { "idle_sec": 999.0, "displays_asleep": false, "has_unlock_credential": true },
+  "scenarios": [
+    {
+      "name": "Walk-away: phone absent 16 s with input idle 46 s locks",
+      "steps": [
+        { "t": 0, "packet": { "rssi": -60, "flags": 6 }, "expect": [] },
+        { "t": 10, "tick": true, "idle_sec": 46, "expect": [] },
+        { "t": 16, "tick": true, "expect": ["lock"], "expect_state": { "was_present_at_desk": false } },
+        { "t": 17, "tick": true, "expect": [] }
+      ]
+    },
+    {
+      "name": "Walk-away: an absent phone never locks while the user is typing",
+      "steps": [
+        { "t": 0, "packet": { "rssi": -60, "flags": 6 } },
+        { "t": 16, "tick": true, "idle_sec": 10, "expect": [] },
+        { "t": 40, "tick": true, "idle_sec": 44, "expect": [], "expect_state": { "was_present_at_desk": true } },
+        { "t": 41, "tick": true, "idle_sec": 46, "expect": ["lock"] }
+      ]
+    },
+    {
+      "name": "Walk-away: a docked phone missing for 25 s does not lock (docked threshold 60 s)",
+      "steps": [
+        { "t": 0, "packet": { "rssi": -75, "flags": 7 } },
+        { "t": 25, "tick": true, "expect": [] },
+        { "t": 59, "tick": true, "expect": [] },
+        { "t": 61, "tick": true, "expect": ["lock"] }
+      ]
+    },
+    {
+      "name": "Walk-away: weak RSSI needs idle >= 10 s and a 4 s hold",
+      "steps": [
+        { "t": 0, "packet": { "rssi": -60, "flags": 6 } },
+        { "t": 9, "packet": { "rssi": -95, "flags": 6 } },
+        { "t": 9.5, "tick": true, "idle_sec": 9, "expect": [] },
+        { "t": 13, "tick": true, "expect": [] },
+        { "t": 13.5, "packet": { "rssi": -95, "flags": 6 } },
+        { "t": 14, "tick": true, "idle_sec": 11, "expect": [] },
+        { "t": 17, "tick": true, "idle_sec": 14, "expect": [] },
+        { "t": 18.5, "tick": true, "idle_sec": 15, "expect": ["lock"] }
+      ]
+    },
+    {
+      "name": "Walk-away: displays already off skip the lock",
+      "steps": [
+        { "t": 0, "packet": { "rssi": -60, "flags": 6 } },
+        { "t": 20, "tick": true, "displays_asleep": true, "expect": [] },
+        { "t": 21, "tick": true, "displays_asleep": false, "expect": ["lock"] }
+      ]
+    },
+    {
+      "name": "Walk-away: no lock before the phone was ever seen at the desk",
+      "steps": [
+        { "t": 0, "packet": { "rssi": -90, "flags": 6 } },
+        { "t": 30, "tick": true, "expect": [], "expect_state": { "was_present_at_desk": false } }
+      ]
+    },
+    {
+      "name": "Walk-back: two strong packets over 1.5 s unlock",
+      "initial": { "screen_locked": true },
+      "steps": [
+        { "t": 0, "lock_state": { "locked": true } },
+        { "t": 11, "packet": { "rssi": -60, "flags": 6 }, "expect": [] },
+        { "t": 12.5, "packet": { "rssi": -60, "flags": 6 }, "expect": ["unlock:walk_back"], "expect_state": { "unlock_attempts": 1, "unlock_in_flight": true } },
+        { "t": 13, "packet": { "rssi": -60, "flags": 6 }, "expect": [] }
+      ]
+    },
+    {
+      "name": "Walk-back: no unlock inside the 10 s cooldown after a lock",
+      "initial": { "screen_locked": true },
+      "steps": [
+        { "t": 0, "lock_state": { "locked": true } },
+        { "t": 2, "packet": { "rssi": -60, "flags": 6 }, "expect": [] },
+        { "t": 3.5, "packet": { "rssi": -60, "flags": 6 }, "expect": [] },
+        { "t": 9.5, "packet": { "rssi": -60, "flags": 6 }, "expect": [], "expect_state": { "unlock_attempts": 0 } },
+        { "t": 10.5, "packet": { "rssi": -60, "flags": 6 }, "expect": [] },
+        { "t": 12, "packet": { "rssi": -60, "flags": 6 }, "expect": ["unlock:walk_back"] }
+      ]
+    },
+    {
+      "name": "Walk-back: a single strong packet never unlocks",
+      "initial": { "screen_locked": true },
+      "steps": [
+        { "t": 0, "lock_state": { "locked": true } },
+        { "t": 11, "packet": { "rssi": -60, "flags": 6 }, "expect": [] },
+        { "t": 12, "tick": true, "expect": [] },
+        { "t": 13, "tick": true, "expect": [] }
+      ]
+    },
+    {
+      "name": "Walk-back: a locked phone only wakes the displays until it reports unlocked",
+      "initial": { "screen_locked": true },
+      "steps": [
+        { "t": 0, "lock_state": { "locked": true } },
+        { "t": 11, "packet": { "rssi": -60, "flags": 4 } },
+        { "t": 12.5, "packet": { "rssi": -60, "flags": 4 }, "expect": ["wake_only"], "expect_state": { "awaiting_phone_unlock": true, "unlock_attempts": 0 } },
+        { "t": 13, "packet": { "rssi": -60, "flags": 4 }, "expect": [] },
+        { "t": 14.5, "packet": { "rssi": -60, "flags": 4 }, "expect": [] },
+        { "t": 15, "packet": { "rssi": -60, "flags": 6 }, "expect": [] },
+        { "t": 16.5, "packet": { "rssi": -60, "flags": 6 }, "expect": ["unlock:walk_back"], "expect_state": { "awaiting_phone_unlock": false } }
+      ]
+    },
+    {
+      "name": "Walk-back: wake-only mode leaves lit displays alone and wakes dark ones",
+      "initial": { "screen_locked": true },
+      "steps": [
+        { "t": 0, "lock_state": { "locked": true }, "has_unlock_credential": false },
+        { "t": 11, "packet": { "rssi": -60, "flags": 4 } },
+        { "t": 12.5, "packet": { "rssi": -60, "flags": 4 }, "expect": [] },
+        { "t": 13, "packet": { "rssi": -60, "flags": 4 }, "displays_asleep": true, "expect": [] },
+        { "t": 14.5, "packet": { "rssi": -60, "flags": 4 }, "expect": ["unlock:walk_back"] }
+      ]
+    },
+    {
+      "name": "Walk-back: docking the phone at the desk unlocks at once",
+      "initial": { "screen_locked": true },
+      "steps": [
+        { "t": 0, "lock_state": { "locked": true } },
+        { "t": 11, "packet": { "rssi": -75, "flags": 7 }, "expect": ["unlock:walk_back"] }
+      ]
+    },
+    {
+      "name": "Walk-back: paused automation denies the unlock",
+      "config": { "paused_until_ms": 4102444800000 },
+      "initial": { "screen_locked": true },
+      "steps": [
+        { "t": 0, "lock_state": { "locked": true } },
+        { "t": 11, "packet": { "rssi": -60, "flags": 6 } },
+        { "t": 12.5, "packet": { "rssi": -60, "flags": 6 }, "expect": ["unlock_denied:automation_paused"], "expect_state": { "unlock_attempts": 0 } }
+      ]
+    },
+    {
+      "name": "Walk-back: a failed attempt retries after unlock_retry_delay_sec",
+      "initial": { "screen_locked": true },
+      "steps": [
+        { "t": 0, "lock_state": { "locked": true } },
+        { "t": 11, "packet": { "rssi": -60, "flags": 6 } },
+        { "t": 12.5, "packet": { "rssi": -60, "flags": 6 }, "expect": ["unlock:walk_back"] },
+        { "t": 13, "unlock_result": "failed", "expect_state": { "unlock_in_flight": false, "unlock_attempts": 1 } },
+        { "t": 14, "packet": { "rssi": -60, "flags": 6 }, "expect": [] },
+        { "t": 15.5, "packet": { "rssi": -60, "flags": 6 }, "expect": [] },
+        { "t": 16.5, "packet": { "rssi": -60, "flags": 6 }, "expect": [] },
+        { "t": 18, "packet": { "rssi": -60, "flags": 6 }, "expect": ["unlock:walk_back"], "expect_state": { "unlock_attempts": 2 } }
+      ]
+    },
+    {
+      "name": "Walk-back: re-arms only after a sustained departure",
+      "initial": { "screen_locked": true },
+      "steps": [
+        { "t": 0, "lock_state": { "locked": true } },
+        { "t": 11, "packet": { "rssi": -60, "flags": 6 } },
+        { "t": 12.5, "packet": { "rssi": -60, "flags": 6 }, "expect": ["unlock:walk_back"] },
+        { "t": 13, "unlock_result": "give_up", "expect_state": { "unlock_attempts": 3 } },
+        { "t": 14, "packet": { "rssi": -60, "flags": 6 }, "expect": [] },
+        { "t": 15.5, "packet": { "rssi": -60, "flags": 6 }, "expect": [] },
+        { "t": 24, "tick": true, "expect": [] },
+        { "t": 36, "tick": true, "expect": ["rearm"], "expect_state": { "unlock_attempts": 0 } },
+        { "t": 40, "packet": { "rssi": -60, "flags": 6 }, "expect": [] },
+        { "t": 41.5, "packet": { "rssi": -60, "flags": 6 }, "expect": ["unlock:walk_back"] }
+      ]
+    },
+    {
+      "name": "Walk-back: an OS unlock resets the attempt counter",
+      "initial": { "screen_locked": true },
+      "steps": [
+        { "t": 0, "lock_state": { "locked": true } },
+        { "t": 11, "packet": { "rssi": -60, "flags": 6 } },
+        { "t": 12.5, "packet": { "rssi": -60, "flags": 6 }, "expect": ["unlock:walk_back"] },
+        { "t": 13, "unlock_result": "unlocked", "expect_state": { "unlock_attempts": 0, "unlock_in_flight": false } },
+        { "t": 14, "tick": true, "expect": [] }
+      ]
+    },
+    {
+      "name": "Sleep Mode: the phone's sleep flag is honored at -95 dBm and enforced",
+      "steps": [
+        { "t": 0, "packet": { "rssi": -95, "flags": 16 }, "expect": ["enter_sleep"], "expect_state": { "sleep_mode_active": true } },
+        { "t": 1, "tick": true, "expect": ["enforce_sleep"] },
+        { "t": 2, "tick": true, "displays_asleep": true, "expect": [] },
+        { "t": 3, "packet": { "rssi": -95, "flags": 16 }, "expect": [] },
+        { "t": 4, "packet": { "rssi": -95, "flags": 4 }, "expect": ["exit_sleep:wake_only:phone_not_in_proximity"], "expect_state": { "sleep_mode_active": false } }
+      ]
+    },
+    {
+      "name": "Sleep Mode: leaving it from the unlocked phone at the desk may unlock",
+      "initial": { "screen_locked": true },
+      "steps": [
+        { "t": 0, "packet": { "rssi": -60, "flags": 18 }, "expect": ["enter_sleep"] },
+        { "t": 1, "lock_state": { "locked": true } },
+        { "t": 20, "packet": { "rssi": -60, "flags": 6 }, "expect": ["exit_sleep:unlock"] },
+        { "t": 20.2, "unlock_request": { "trigger": "sleep_exit", "reason": "sleep_mode_wake" }, "expect": ["unlock:sleep_exit"] }
+      ]
+    },
+    {
+      "name": "Sleep Mode: leaving it from a locked phone is wake-only",
+      "initial": { "screen_locked": true },
+      "steps": [
+        { "t": 0, "packet": { "rssi": -60, "flags": 16 }, "expect": ["enter_sleep"] },
+        { "t": 20, "packet": { "rssi": -60, "flags": 4 }, "expect": ["exit_sleep:wake_only:phone_locked"] }
+      ]
+    },
+    {
+      "name": "Sleep Mode: API and CLI exits are wake-only; clearing it twice is a no-op",
+      "steps": [
+        { "t": 0, "sleep_on": { "source": "agent_mcp" }, "expect": ["enter_sleep"] },
+        { "t": 5, "sleep_off": { "source": "agent_mcp" }, "expect": ["exit_sleep:wake_only:source_not_phone"] },
+        { "t": 6, "sleep_off": { "source": "local_cli" }, "expect": ["exit_sleep:noop"] }
+      ]
+    },
+    {
+      "name": "Sleep Mode: a local sleep-on survives sleep=false until the phone toggles its flag",
+      "steps": [
+        { "t": 0, "sleep_on": { "source": "local_cli" }, "expect": ["enter_sleep"] },
+        { "t": 1, "packet": { "rssi": -60, "flags": 6 }, "expect": [], "expect_state": { "sleep_mode_active": true } },
+        { "t": 2, "packet": { "rssi": -60, "flags": 22 }, "expect": [] },
+        { "t": 3, "packet": { "rssi": -60, "flags": 6 }, "expect": ["exit_sleep:unlock"], "expect_state": { "sleep_mode_active": false } }
+      ]
+    },
+    {
+      "name": "Agent unlock: off by default, then gated on proximity",
+      "steps": [
+        { "t": 0, "unlock_request": { "trigger": "agent", "reason": "agent_power_unlock" }, "expect": ["unlock_denied:unlock_disabled_by_guardrail"] }
+      ]
+    },
+    {
+      "name": "Agent unlock: opted in on disk, still needs the phone in range",
+      "config": { "agent_allow_unlock": true },
+      "steps": [
+        { "t": 0, "unlock_request": { "trigger": "agent", "reason": "agent_power_unlock" }, "expect": ["unlock_denied:phone_not_in_proximity"] },
+        { "t": 1, "packet": { "rssi": -60, "flags": 6 } },
+        { "t": 1.5, "unlock_request": { "trigger": "agent", "reason": "agent_power_unlock" }, "expect": ["unlock:agent"] },
+        { "t": 1.6, "unlock_request": { "trigger": "agent", "reason": "agent_power_unlock" }, "expect": [] }
+      ]
+    }
+  ]
+}

@@ -156,6 +156,7 @@ desk-presence/
 │   ├── Sources/
 │   │   ├── Protocol.swift             # 15B HMAC-SHA256 BLE wire codec & LocalName encoder
 │   │   ├── DeskPresenceAgentServer.swift  # Embedded Streamable HTTP MCP/REST/OpenAPI/SSE (:18431)
+│   │   ├── PresenceStateMachine.swift # Walk-away / walk-back / Sleep Mode decisions (no OS calls)
 │   │   └── main.swift                 # CoreBluetooth daemon, CoreAudio mute, Keychain unlock & CLI
 │   ├── Info.plist                     # App bundle metadata & Bluetooth usage string
 │   └── build.sh                       # Compiles, ad-hoc signs & installs LaunchAgent
@@ -163,6 +164,7 @@ desk-presence/
 │   ├── DeskPresenceService/
 │   │   ├── Protocol.cs                # 15B BLE + named-pipe HMAC-SHA256 protocol
 │   │   ├── AgentServer.cs             # Embedded Streamable HTTP MCP/REST/OpenAPI/SSE (:18431)
+│   │   ├── PresenceStateMachine.cs    # Walk-away / walk-back / Sleep Mode decisions (no OS calls)
 │   │   └── Program.cs                 # .NET 8 WinRT BLE daemon, CoreAudio, Win32 power monitor & CLI
 │   ├── DeskPresenceCP/                # C++20 COM Credential Provider V2 (CPUS_UNLOCK_WORKSTATION + CPUS_LOGON)
 │   ├── build.ps1                      # Builds .NET 8 service + MSVC C++20 Credential Provider DLL

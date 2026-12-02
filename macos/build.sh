@@ -28,6 +28,7 @@ swiftc -O -target "$TARGET" \
   -o "$APP/Contents/MacOS/DeskPresence" \
   "$ROOT/Sources/Protocol.swift" \
   "$ROOT/Sources/DeskPresenceAgentServer.swift" \
+  "$ROOT/Sources/PresenceStateMachine.swift" \
   "$ROOT/Sources/main.swift"
 
 cp "$ROOT/Info.plist" "$APP/Contents/Info.plist"

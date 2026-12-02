@@ -11,6 +11,7 @@ Thank you for contributing to **DeskPresence**!
    - `mcp/desk_presence_mcp.py`
 3. **Zero PII & Zero Secrets in Git:** Never commit personal hostnames, LAN/Tailscale IPs, serial numbers, passwords, `.keystore` files, `secret.hex`, `cred.dpapi`, or live `config.json` files. Use RFC 5737 / RFC 6598 documentation IPs (`192.168.1.x`, `100.64.0.x`) and generic node names (`phone-beacon`, `mac-workstation`, `win-workstation`) in docs and examples.
 4. **AI-Native Parity:** Keep all 10 MCP tools, 4 resources, 3 prompts, OpenAPI 3.1 paths, and security guardrails synchronized across Windows (`AgentServer.cs`), macOS (`DeskPresenceAgentServer.swift`), and Python (`mcp/desk_presence_mcp.py`).
+5. **Presence State Machine Parity:** Walk-away, walk-back and Sleep Mode decisions live only in `windows/DeskPresenceService/PresenceStateMachine.cs` and its line-for-line twin `macos/Sources/PresenceStateMachine.swift` (no OS calls: time is passed in, OS state comes through probes, side effects go out as intents). Change both together and add a row to `tests/fixtures/presence/scenarios.json`; both `--self-test` modes replay that table and fail on any difference.
 
 ## Running Local Checks Before Opening a PR
 

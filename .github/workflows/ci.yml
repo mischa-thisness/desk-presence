@@ -79,6 +79,7 @@ jobs:
             -o macos/dist/DeskPresence.app/Contents/MacOS/DeskPresence \
             macos/Sources/Protocol.swift \
             macos/Sources/DeskPresenceAgentServer.swift \
+            macos/Sources/PresenceStateMachine.swift \
             macos/Sources/main.swift
           cp macos/Info.plist macos/dist/DeskPresence.app/Contents/Info.plist
           codesign --force --deep --sign - --identifier us.thisness.deskpresence macos/dist/DeskPresence.app

@@ -1061,6 +1061,20 @@ enum MacPowerControl {
     }
 }
 
+/// Production probes for `PresenceStateMachine`; --self-test swaps in `SelfTestPresenceProbes`.
+struct MacPresenceProbes: PresenceProbes {
+    func idleSeconds() -> Double { return MacPowerControl.getIdleSeconds() }
+    func displaysAsleep() -> Bool { return !MacPowerControl.isAnyDisplayAwake() }
+    func hasUnlockCredential() -> Bool { return AXIsProcessTrusted() && KeychainStore.hasPassword() }
+}
+
+/// Fixed probes for the --self-test agent checks: input idle, displays on, no stored unlock password.
+struct SelfTestPresenceProbes: PresenceProbes {
+    func idleSeconds() -> Double { return 999.0 }
+    func displaysAsleep() -> Bool { return false }
+    func hasUnlockCredential() -> Bool { return false }
+}
+
 final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheralManagerDelegate, DeskPresenceAgentBackend {
     private let configDir = DPStateFiles.configDir
     private let stateDir = DPStateFiles.stateDir
@@ -1081,33 +1095,12 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
 
     private let serviceUUID = CBUUID(string: DPProtocol.serviceUUIDString)
 
-    // Live Pixel tracking
-    private var pixelLastSeen: Date? = nil
-    private var pixelLastRssi: Int = -127
-    private var pixelEmaRssi: Double = -127.0
-    private var pixelHasRssi: Bool = false
-    private var pixelFlags: UInt8 = 0
-    private var pixelPackets: Int64 = 0
-    private var prevPixelDocked: Bool = false
-    // Receive time of the last verified phone frame with device_unlocked (0x02) set; never persisted.
-    private var pixelUnlockedSeenAt: Date? = nil
-    // Walk-back fired while the phone-unlock requirement was unmet: displays were woken once and the
-    // daemon now waits for the phone to report unlocked before it types the password.
-    private var walkBackAwaitingPhoneUnlock: Bool = false
+    // Phone tracking, walk-away / walk-back and Sleep Mode state; decisions live in PresenceStateMachine.
+    private let sm = PresenceStateMachine()
+    private var probes: PresenceProbes = MacPresenceProbes()
 
-    // Proximity state machine
     private var isSleeping: Bool = false
     private var screenLocked: Bool = false
-    private var wasPresentAtDesk: Bool = false
-    private var weakSince: Date? = nil
-    private var lockedWeakSince: Date? = nil
-    private var strongSince: Date? = nil
-    private var strongPacketCount: Int = 0
-    private var lastCountedUnlockPacket: Int64 = -1
-    private var lastLockActionAt: Date = .distantPast
-    private var unlockAttemptsThisLock: Int = 0
-    private var unlockInFlight: Bool = false
-    private var nextUnlockRetryAt: Date = .distantPast
     private var lastUnlockOutcome: String = "none"
     private var lastUnlockDetail: String = ""
     private var lastEvent: String = "started"
@@ -1117,11 +1110,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
     private var scanningActive: Bool = false
     private var lastScanRestartAt: Date = Date()
 
-    // Sleep Toggle Mode (Bedtime: full mute + displays off & stay off)
-    private var sleepModeActive: Bool = false
-    private var sleepModeFromRemote: Bool = false
-    private var localOverrideUntilRemoteClear: Bool = false
-    private var lastRemoteSleepFlag: Bool? = nil
+    // Sleep Toggle Mode (Bedtime: full mute + displays off & stay off); the on/off state lives in sm.
     private var lastSleepEnforceAt: Date = .distantPast
     private var sleepModeSystemAssertion: IOPMAssertionID = 0
 
@@ -1151,13 +1140,8 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         dnc.addObserver(forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: nil) { [weak self] _ in
             self?.bleQueue.async {
                 guard let self = self else { return }
-                let now = Date()
                 self.screenLocked = true
-                if now.timeIntervalSince(self.lastLockActionAt) > 2.0 {
-                    // Honor cooldown after manual Cmd+Ctrl+Q / sleep lock as well as walk-away lock
-                    self.lastLockActionAt = now
-                }
-                self.resetUnlockState()
+                self.sm.onScreenLockChanged(locked: true, now: Date())
                 self.lastEvent = "screen_locked"
                 self.appendEventLog("screen_locked")
                 self.refreshAdvertising(force: true)
@@ -1168,8 +1152,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             self?.bleQueue.async {
                 guard let self = self else { return }
                 self.screenLocked = false
-                self.resetUnlockState()
-                self.weakSince = nil
+                self.sm.onScreenLockChanged(locked: false, now: Date())
                 self.lastEvent = "screen_unlocked"
                 self.appendEventLog("screen_unlocked")
                 self.refreshAdvertising(force: true)
@@ -1207,7 +1190,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
                 self.lastEvent = "system_wake"
                 self.refreshAdvertising(force: true)
                 self.startScanningIfReady()
-                if self.sleepModeActive {
+                if self.sm.sleepModeActive {
                     self.enforceSleepMode(reason: "system_wake_re_enforce")
                 }
                 self.writeStatus()
@@ -1216,7 +1199,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: nil) { [weak self] _ in
             self?.bleQueue.async {
                 guard let self = self else { return }
-                if self.sleepModeActive {
+                if self.sm.sleepModeActive {
                     self.enforceSleepMode(reason: "display_wake_blocked")
                     self.writeStatus()
                 }
@@ -1241,7 +1224,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             appendEventLog("agent_mcp_start_failed port=\(mcpPort)")
         }
 
-        if sleepModeActive {
+        if sm.sleepModeActive {
             acquireSleepModeSystemAssertion()
             enforceSleepMode(reason: "startup_persisted_sleep_mode")
         }
@@ -1264,17 +1247,6 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
                               config.rearmAbsentSec,
                               config.rearmWeakHoldSec))
         writeStatus()
-    }
-
-    private func resetUnlockState() {
-        unlockAttemptsThisLock = 0
-        unlockInFlight = false
-        nextUnlockRetryAt = .distantPast
-        lockedWeakSince = nil
-        strongSince = nil
-        strongPacketCount = 0
-        lastCountedUnlockPacket = -1
-        walkBackAwaitingPhoneUnlock = false
     }
 
     static func shouldSkipWalkAway(skipWhenDisplaysOff: Bool, displaysAsleep: Bool) -> Bool {
@@ -1341,16 +1313,6 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         return sinceUnlockedSec >= 0.0 && sinceUnlockedSec <= window
     }
 
-    private func phoneUnlockRequirementMetNow(_ now: Date) -> Bool {
-        let since = pixelUnlockedSeenAt.map { now.timeIntervalSince($0) } ?? Double.infinity
-        return Self.isPhoneUnlockRequirementMet(
-            requirePhoneUnlocked: config.walkBackRequirePhoneUnlocked,
-            phoneReportsUnlocked: (pixelFlags & DPProtocol.flagDeviceUnlocked) != 0,
-            sinceUnlockedSec: since,
-            unlockedWithinSec: config.walkBackPhoneUnlockedWithinSec
-        )
-    }
-
     /// Single policy for every unlock: returns nil when allowed, otherwise the denial reason.
     static func unlockDenialReason(trigger: UnlockTrigger, phoneInUnlockRange: Bool, automationActive: Bool, agentAllowUnlock: Bool, agentUnlockRequiresProximity: Bool, phoneUnlockRequirementMet: Bool = true) -> String? {
         if trigger == .agent {
@@ -1369,11 +1331,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
     }
 
     private func automationActiveNow() -> Bool {
-        return Self.isAutomationActive(
-            enabled: config.enabled,
-            pausedUntilMs: config.pausedUntilMs,
-            nowMs: Int64(Date().timeIntervalSince1970 * 1000.0)
-        )
+        return PresenceStateMachine.automationActive(config: config, now: Date())
     }
 
     static let maxNameLen = 64
@@ -1448,16 +1406,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
     }
 
     private func phoneInUnlockRangeNow() -> Bool {
-        let age = pixelLastSeen.map { Date().timeIntervalSince($0) } ?? 9999.0
-        let docked = (pixelFlags & DPProtocol.flagWirelessDocked) != 0
-        return Self.isPhoneInUnlockRange(
-            ageSec: age,
-            hasRssi: pixelHasRssi,
-            emaRssi: pixelEmaRssi,
-            docked: docked,
-            unlockRssiDbm: config.unlockRssiDbm,
-            deskPresentRssiDbm: config.deskPresentRssiDbm
-        )
+        return sm.phoneInUnlockRange(now: Date(), config: config)
     }
 
     private func loadSecret() {
@@ -1524,16 +1473,16 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
     private func loadPersistedSleepState() {
         guard let data = FileManager.default.contents(atPath: sleepStatePath),
               let st = try? JSONDecoder().decode(PersistedSleepState.self, from: DPStateFiles.stripBOM(data)) else { return }
-        sleepModeActive = st.sleepModeActive
-        sleepModeFromRemote = st.sleepModeFromRemote
-        localOverrideUntilRemoteClear = st.localOverrideUntilRemoteClear
+        sm.sleepModeActive = st.sleepModeActive
+        sm.sleepModeFromRemote = st.sleepModeFromRemote
+        sm.localOverrideUntilRemoteClear = st.localOverrideUntilRemoteClear
     }
 
     private func persistSleepState(pendingCmd: String = "") {
         let st = PersistedSleepState(
-            sleepModeActive: sleepModeActive,
-            sleepModeFromRemote: sleepModeFromRemote,
-            localOverrideUntilRemoteClear: localOverrideUntilRemoteClear,
+            sleepModeActive: sm.sleepModeActive,
+            sleepModeFromRemote: sm.sleepModeFromRemote,
+            localOverrideUntilRemoteClear: sm.localOverrideUntilRemoteClear,
             pendingLocalCommand: pendingCmd,
             updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000.0)
         )
@@ -1552,14 +1501,14 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         case "on":
             enterSleepMode(source: "local_cli")
         case "off":
-            if lastRemoteSleepFlag == true {
-                localOverrideUntilRemoteClear = true
+            if sm.lastRemoteSleepFlag == true {
+                sm.localOverrideUntilRemoteClear = true
             }
             exitSleepMode(source: "local_cli")
         case "toggle":
-            if sleepModeActive {
-                if lastRemoteSleepFlag == true {
-                    localOverrideUntilRemoteClear = true
+            if sm.sleepModeActive {
+                if sm.lastRemoteSleepFlag == true {
+                    sm.localOverrideUntilRemoteClear = true
                 }
                 exitSleepMode(source: "local_cli")
             } else {
@@ -1593,14 +1542,49 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
     }
 
     private func enterSleepMode(source: String) {
-        let alreadyOn = sleepModeActive
-        sleepModeActive = true
-        sleepModeFromRemote = (source == "pixel_ble")
-        localOverrideUntilRemoteClear = false
-        weakSince = nil
-        resetUnlockState()
+        applyIntent(sm.enterSleep(source: source))
+    }
+
+    private func exitSleepMode(source: String) {
+        applyIntent(sm.exitSleep(source: source, now: Date(), config: config))
+    }
+
+    /// Carries out what the presence state machine decided. The state change itself already happened in `sm`;
+    /// this only logs and touches the OS. In --self-test the decisions run for real but no file, BLE, audio,
+    /// display or keyboard effect is performed.
+    private func applyIntents(_ intents: [PresenceIntent]) {
+        for intent in intents { applyIntent(intent) }
+    }
+
+    private func applyIntent(_ intent: PresenceIntent) {
+        switch intent.kind {
+        case .lock:
+            lastEvent = "walk_away_lock:\(intent.reason)"
+            appendEventLog(lastEvent)
+            writeStatus()
+            if !selfTestMode { MacPowerControl.lockAndSleepDisplays() }
+        case .wakeOnly:
+            lastEvent = "walk_back_wake_only:\(intent.reason):phone_locked"
+            appendEventLog(lastEvent)
+            writeStatus()
+            if !selfTestMode { MacPowerControl.wakeDisplays() }
+        case .unlock, .unlockDenied:
+            applyUnlockIntent(intent)
+        case .enterSleep:
+            applyEnterSleep(source: intent.reason, alreadyOn: intent.flag)
+        case .exitSleep:
+            applyExitSleep(source: intent.reason, wasOn: intent.flag, unlockSkip: intent.detail)
+        case .enforceSleep:
+            enforceSleepMode(reason: intent.reason)
+        case .rearm:
+            appendEventLog(intent.reason)
+        }
+    }
+
+    private func applyEnterSleep(source: String, alreadyOn: Bool) {
         lastEvent = "sleep_mode_on:\(source)"
         appendEventLog(lastEvent)
+        if selfTestMode { return }
         persistSleepState()
         acquireSleepModeSystemAssertion()
         refreshAdvertising(force: true)
@@ -1623,6 +1607,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         guard now.timeIntervalSince(lastSleepEnforceAt) >= 2.5 else { return }
         lastSleepEnforceAt = now
         lastEvent = "sleep_mode_enforce:\(reason)"
+        if selfTestMode { return }
         acquireSleepModeSystemAssertion()
         DispatchQueue.global(qos: .userInitiated).async {
             if !MacAudioControl.isDefaultOutputMuted() {
@@ -1632,31 +1617,20 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         }
     }
 
-    private func exitSleepMode(source: String) {
-        let wasOn = sleepModeActive
-        sleepModeActive = false
-        sleepModeFromRemote = false
+    private func applyExitSleep(source: String, wasOn: Bool, unlockSkip: String?) {
         lastEvent = "sleep_mode_off:\(source)"
         appendEventLog(lastEvent)
+        if selfTestMode { return }
         persistSleepState()
         releaseSleepModeSystemAssertion()
-        resetUnlockState()
         refreshAdvertising(force: true)
         writeStatus()
 
         // Clearing Sleep Mode that was never on (e.g. a queued "off" in sleep_mode.json) must not wake or unlock anything.
         guard wasOn else { return }
 
-        // Only the phone's own verified beacon may turn "Sleep Mode off" into an unlock, and only while it is
-        // at the desk and unlocked. API and CLI callers get a display wake; normal walk-back handles the rest.
-        let unlockSkip = Self.sleepExitUnlockSkipReason(
-            source: source,
-            autoUnlockOnWake: config.sleepModeAutoUnlockOnWake,
-            automationActive: automationActiveNow(),
-            walkBackWakeEnabled: config.walkBackWakeEnabled,
-            phoneInUnlockRange: phoneInUnlockRangeNow(),
-            phoneUnlocked: (pixelFlags & DPProtocol.flagDeviceUnlocked) != 0
-        )
+        // unlockSkip (PresenceStateMachine.exitSleep): only the phone's own verified beacon at the desk, unlocked,
+        // may turn "Sleep Mode off" into an unlock. API and CLI callers get a display wake; walk-back handles the rest.
         if let why = unlockSkip, screenLocked {
             appendEventLog("sleep_mode_wake_only:\(source):\(why)")
         }
@@ -1716,8 +1690,8 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
     private func currentMacFlags() -> UInt8 {
         var f: UInt8 = 0
         if !screenLocked { f |= DPProtocol.flagDeviceUnlocked }
-        if !isSleeping && !sleepModeActive { f |= DPProtocol.flagScreenOn }
-        if sleepModeActive { f |= DPProtocol.flagSleepMode }
+        if !isSleeping && !sm.sleepModeActive { f |= DPProtocol.flagScreenOn }
+        if sm.sleepModeActive { f |= DPProtocol.flagSleepMode }
         return f
     }
 
@@ -1759,64 +1733,10 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
 
         guard pkt.nodeId == DPProtocol.nodePixel else { return }
 
-        let now = Date()
-        let prevAge = pixelLastSeen.map { now.timeIntervalSince($0) } ?? 9999.0
-        pixelLastSeen = now
-        pixelLastRssi = rssiVal
-        // Reset stale EMA immediately when Pixel returns after absence (>= 8s)
-        if !pixelHasRssi || prevAge >= 8.0 {
-            pixelEmaRssi = Double(rssiVal)
-            pixelHasRssi = true
-        } else {
-            pixelEmaRssi = 0.40 * Double(rssiVal) + 0.60 * pixelEmaRssi
-        }
-
-        let docked = (pkt.flags & DPProtocol.flagWirelessDocked) != 0
-        let justDocked = docked && !prevPixelDocked
-        prevPixelDocked = docked
-        pixelFlags = pkt.flags
-        pixelPackets += 1
-        if (pkt.flags & DPProtocol.flagDeviceUnlocked) != 0 {
-            pixelUnlockedSeenAt = now
-        }
-
-        // 1) Sleep Toggle Mode is honored at ANY valid RSSI (works from across the room / bed)
-        let remoteSleep = (pkt.flags & DPProtocol.flagSleepMode) != 0
-        handleRemoteSleepFlag(remoteSleep)
-
-        if sleepModeActive {
-            return
-        }
-
-        if docked || pixelEmaRssi >= config.deskPresentRssiDbm {
-            wasPresentAtDesk = true
-        }
-
-        // 2) Immediate walk-back proximity evaluation when locked
-        if screenLocked && config.enabled && !isSleeping {
-            evaluateWalkBack(now: now, isFreshPacket: true, justDocked: justDocked)
-        }
-    }
-
-    private func handleRemoteSleepFlag(_ remoteSleep: Bool) {
-        let prevRemote = lastRemoteSleepFlag
-        lastRemoteSleepFlag = remoteSleep
-
-        if !remoteSleep {
-            localOverrideUntilRemoteClear = false
-            if Self.shouldExitSleepModeOnRemoteClear(sleepModeActive: sleepModeActive, sleepModeFromRemote: sleepModeFromRemote, prevRemote: prevRemote) {
-                exitSleepMode(source: "pixel_ble")
-            }
-        } else {
-            if !sleepModeActive {
-                if !localOverrideUntilRemoteClear || prevRemote == false {
-                    localOverrideUntilRemoteClear = false
-                    enterSleepMode(source: "pixel_ble")
-                }
-            } else {
-                sleepModeFromRemote = true
-            }
-        }
+        var intents: [PresenceIntent] = []
+        sm.onVerifiedPacket(now: Date(), rssi: rssiVal, flags: pkt.flags, screenLocked: screenLocked, systemSuspended: isSleeping,
+                            config: config, probes: probes, intents: &intents)
+        applyIntents(intents)
     }
 
     private func tick() {
@@ -1836,244 +1756,80 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         let nowLocked = MacPowerControl.isScreenLocked()
         if nowLocked != screenLocked {
             screenLocked = nowLocked
-            if nowLocked {
-                if now.timeIntervalSince(lastLockActionAt) > 2.0 {
-                    lastLockActionAt = now
-                }
-                resetUnlockState()
-            } else {
-                resetUnlockState()
-                weakSince = nil
-            }
+            sm.onScreenLockChanged(locked: nowLocked, now: now)
         }
 
         refreshAdvertising(force: false)
 
-        if !isSleeping, scanningActive, let lastSeen = pixelLastSeen {
+        if !isSleeping, scanningActive, let lastSeen = sm.lastSeen {
             let scanAge = now.timeIntervalSince(lastSeen)
             if scanAge >= 12.0 && now.timeIntervalSince(lastScanRestartAt) >= 15.0 {
-                appendEventLog(String(format: "scanner_recycle age=%.1fs ema=%.1f", scanAge, pixelEmaRssi))
+                appendEventLog(String(format: "scanner_recycle age=%.1fs ema=%.1f", scanAge, sm.emaRssi))
                 startScanningIfReady()
             }
         }
 
-        if sleepModeActive {
-            if !isSleeping && MacPowerControl.isAnyDisplayAwake() {
-                enforceSleepMode(reason: "display_awake_watchdog")
-            }
-        } else if config.enabled && !isSleeping {
-            if !screenLocked {
-                evaluateWalkAway(now: now)
-            } else {
-                // Re-arm walk-back wake/unlock only after sustained departure while locked
-                let age = pixelLastSeen.map { now.timeIntervalSince($0) } ?? 9999.0
-                let docked = (pixelFlags & DPProtocol.flagWirelessDocked) != 0
-                let weakNow = !docked && pixelHasRssi && pixelEmaRssi < config.lockRssiDbm
-                if weakNow {
-                    if lockedWeakSince == nil { lockedWeakSince = now }
-                } else {
-                    lockedWeakSince = nil
-                }
-                let lockedWeakElapsed = lockedWeakSince.map { now.timeIntervalSince($0) } ?? 0.0
-                if (unlockAttemptsThisLock > 0 || walkBackAwaitingPhoneUnlock) && !unlockInFlight &&
-                    Self.shouldRearmLockedWake(
-                        ageSec: age,
-                        docked: docked,
-                        hasRssi: pixelHasRssi,
-                        emaRssi: pixelEmaRssi,
-                        lockRssiDbm: config.lockRssiDbm,
-                        rearmAbsentSec: config.rearmAbsentSec,
-                        dockedAbsentSec: config.dockedAbsentLockSec,
-                        rearmWeakHoldSec: config.rearmWeakHoldSec,
-                        weakHoldElapsedSec: lockedWeakElapsed
-                    ) {
-                    unlockAttemptsThisLock = 0
-                    walkBackAwaitingPhoneUnlock = false
-                    nextUnlockRetryAt = .distantPast
-                    lockedWeakSince = nil
-                    appendEventLog(String(format: "walk_back_rearmed age=%.0fs ema=%.1f weak_hold=%.0fs", age, pixelEmaRssi, lockedWeakElapsed))
-                }
-                evaluateWalkBack(now: now, isFreshPacket: false, justDocked: false)
-            }
-        }
+        var intents: [PresenceIntent] = []
+        sm.tick(now: now, screenLocked: screenLocked, systemSuspended: isSleeping, config: config, probes: probes, intents: &intents)
+        applyIntents(intents)
         writeStatus()
     }
 
-    private func evaluateWalkAway(now: Date) {
-        guard config.walkAwayLockEnabled, wasPresentAtDesk else { return }
-        let displaysAsleep = !MacPowerControl.isAnyDisplayAwake()
-        if Self.shouldSkipWalkAway(skipWhenDisplaysOff: config.skipWalkAwayWhenDisplaysOff, displaysAsleep: displaysAsleep) {
-            weakSince = nil
-            return
-        }
-        let docked = (pixelFlags & DPProtocol.flagWirelessDocked) != 0
-        let age = pixelLastSeen.map { now.timeIntervalSince($0) } ?? 9999.0
-        let idleSec = MacPowerControl.getIdleSeconds()
-
-        let absenceThreshold = docked
-            ? max(config.dockedAbsentLockSec, config.absentLockSec * 3.0)
-            : config.absentLockSec
-
-        if age >= absenceThreshold {
-            // Never walk-away lock on a BLE packet gap while the user is actively typing/mousing
-            if idleSec < config.localInputGraceSec {
-                weakSince = nil
-                return
-            }
-            triggerWalkAwayLock(reason: String(format: "pixel_absent_%.0fs_docked=%@_idle=%.0fs", age, docked ? "true" : "false", idleSec))
-            return
-        }
-
-        if docked {
-            weakSince = nil
-            return
-        }
-
-        if pixelHasRssi && pixelEmaRssi < config.lockRssiDbm {
-            if idleSec < config.weakRssiInputGraceSec {
-                weakSince = nil
-                return
-            }
-            if weakSince == nil { weakSince = now }
-            if now.timeIntervalSince(weakSince!) >= config.lockWeakHoldSec {
-                triggerWalkAwayLock(reason: String(format: "pixel_rssi_%.1f_idle=%.0fs", pixelEmaRssi, idleSec))
-            }
-        } else {
-            weakSince = nil
-        }
-    }
-
-    private func triggerWalkAwayLock(reason: String) {
-        lastLockActionAt = Date()
-        wasPresentAtDesk = false
-        weakSince = nil
-        resetUnlockState()
-        lastEvent = "walk_away_lock:\(reason)"
-        appendEventLog(lastEvent)
-        writeStatus()
-        MacPowerControl.lockAndSleepDisplays()
-    }
-
-    private func evaluateWalkBack(now: Date, isFreshPacket: Bool, justDocked: Bool) {
-        guard config.walkBackWakeEnabled else { return }
-        guard !unlockInFlight else { return }
-        guard unlockAttemptsThisLock < max(1, config.unlockMaxRetries) else { return }
-        guard now >= nextUnlockRetryAt else { return }
-        guard now.timeIntervalSince(lastLockActionAt) >= config.cooldownSec else { return }
-
-        let canAutoUnlock = config.walkBackAutoUnlockEnabled && AXIsProcessTrusted() && KeychainStore.hasPassword()
-        let displaysAsleep = !MacPowerControl.isAnyDisplayAwake()
-        if Self.shouldSkipWalkBackWake(canAutoUnlock: canAutoUnlock, displaysAsleep: displaysAsleep) {
-            strongSince = nil
-            strongPacketCount = 0
-            return
-        }
-
-        let age = pixelLastSeen.map { now.timeIntervalSince($0) } ?? 9999.0
-        let docked = (pixelFlags & DPProtocol.flagWirelessDocked) != 0
-
-        // Instant desk-arrival shortcut: placing Pixel on the desk wireless dock wakes & unlocks immediately.
-        // While a walk-back waits for the phone to report unlocked, a docked phone keeps qualifying.
-        if (justDocked || walkBackAwaitingPhoneUnlock) && docked && age <= 2.5 && pixelHasRssi && pixelEmaRssi >= config.deskPresentRssiDbm {
-            walkBackTrigger(reason: String(format: "walk_back_dock_rssi_%.1f", pixelEmaRssi), canAutoUnlock: canAutoUnlock, now: now)
-            return
-        }
-
-        if age <= 2.5 && pixelHasRssi && pixelEmaRssi >= config.unlockRssiDbm {
-            if strongSince == nil {
-                strongSince = now
-                strongPacketCount = isFreshPacket ? 1 : 0
-                if isFreshPacket { lastCountedUnlockPacket = pixelPackets }
-            } else if isFreshPacket && pixelPackets != lastCountedUnlockPacket {
-                strongPacketCount += 1
-                lastCountedUnlockPacket = pixelPackets
-            }
-            if now.timeIntervalSince(strongSince!) >= config.unlockHoldSec && strongPacketCount >= 2 {
-                walkBackTrigger(reason: String(format: "walk_back_wake_rssi_%.1f", pixelEmaRssi), canAutoUnlock: canAutoUnlock, now: now)
-            }
-        } else if age > 3.0 || (pixelHasRssi && pixelEmaRssi < config.unlockRssiDbm - 3.0) {
-            strongSince = nil
-            strongPacketCount = 0
-        }
-    }
-
-    /// Walk-back reached unlock range. If the password would be typed but the phone has not reported
-    /// device_unlocked recently (walk_back_require_phone_unlocked), only wake the displays once and wait:
-    /// no unlock attempt is counted, and unlocking the phone at the desk lets the next beacon proceed.
-    private func walkBackTrigger(reason: String, canAutoUnlock: Bool, now: Date) {
-        if canAutoUnlock && !phoneUnlockRequirementMetNow(now) {
-            strongSince = nil
-            strongPacketCount = 0
-            if walkBackAwaitingPhoneUnlock { return }
-            walkBackAwaitingPhoneUnlock = true
-            lastEvent = "walk_back_wake_only:\(reason):phone_locked"
-            appendEventLog(lastEvent)
-            writeStatus()
-            MacPowerControl.wakeDisplays()
-            return
-        }
-        startUnlockAttempt(reason: reason, trigger: .walkBack)
+    /// Starts an unlock through the state machine's single policy gate (walk-back, Sleep Mode exit, agent).
+    @discardableResult
+    private func startUnlockAttempt(reason: String, trigger: UnlockTrigger) -> Bool {
+        guard let intent = sm.tryBeginUnlock(now: Date(), reason: reason, trigger: trigger, config: config, probes: probes) else { return false }
+        return applyUnlockIntent(intent)
     }
 
     @discardableResult
-    private func startUnlockAttempt(reason: String, trigger: UnlockTrigger) -> Bool {
-        guard !unlockInFlight else { return false }
-        // The phone-unlock requirement guards password entry; a wake-only attempt (no Keychain password,
-        // no Accessibility trust or auto-unlock off) does not need it.
-        let willEnterPassword = config.walkBackAutoUnlockEnabled && AXIsProcessTrusted() && KeychainStore.hasPassword()
-        let phoneUnlockOk = !willEnterPassword || phoneUnlockRequirementMetNow(Date())
-        if let denied = Self.unlockDenialReason(
-            trigger: trigger,
-            phoneInUnlockRange: phoneInUnlockRangeNow(),
-            automationActive: automationActiveNow(),
-            agentAllowUnlock: config.agentAllowUnlock,
-            agentUnlockRequiresProximity: config.agentUnlockRequiresProximity,
-            phoneUnlockRequirementMet: phoneUnlockOk
-        ) {
-            lastEvent = "unlock_denied:\(reason):\(denied)"
+    private func applyUnlockIntent(_ intent: PresenceIntent) -> Bool {
+        let reason = intent.reason
+        if intent.kind == .unlockDenied {
+            lastEvent = "unlock_denied:\(reason):\(intent.detail ?? "")"
             appendEventLog(lastEvent)
             writeStatus()
             return false
         }
-        unlockInFlight = true
-        walkBackAwaitingPhoneUnlock = false
-        unlockAttemptsThisLock += 1
-        let attemptNum = unlockAttemptsThisLock
-        strongSince = nil
-        strongPacketCount = 0
+        let attemptNum = intent.attempt
         lastEvent = "\(reason)_try\(attemptNum)"
         appendEventLog(lastEvent)
+        if selfTestMode {
+            // Self-test: the attempt went through the real gate; nothing is woken or typed, nothing stays in flight.
+            sm.finishUnlockAttempt(now: Date(), unlocked: true, config: config)
+            return true
+        }
         writeStatus()
 
         MacPowerControl.wakeDisplays()
+
+        if intent.flag {        MacPowerControl.wakeDisplays()
 
         if config.walkBackAutoUnlockEnabled && AXIsProcessTrusted() && KeychainStore.hasPassword() {
             DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.65) { [weak self] in
                 let res = MacPowerControl.attemptAccessibilityUnlock(waitForFieldSec: 4.0)
                 self?.bleQueue.async {
                     guard let self = self else { return }
-                    self.unlockInFlight = false
                     self.lastUnlockDetail = "\(res.detail) (field=\(res.fieldFound), focused=\(res.fieldFocused), secInput=\(res.secureInput), keyMap=\(res.keyMapCount), try=\(attemptNum))"
                     if res.unlocked {
+                        self.sm.finishUnlockAttempt(now: Date(), unlocked: true, config: self.config)
                         self.lastUnlockOutcome = "unlocked_ok"
                         self.screenLocked = false
-                        self.unlockAttemptsThisLock = 0
                     } else if res.detail.hasPrefix("keychain_err_") {
                         self.lastUnlockOutcome = res.detail
                         // Don't burn retries on a Keychain ACL error
-                        self.unlockAttemptsThisLock = self.config.unlockMaxRetries
+                        self.sm.giveUpUnlock(config: self.config)
                     } else {
                         self.lastUnlockOutcome = attemptNum >= self.config.unlockMaxRetries
                             ? "failed_after_\(attemptNum)_tries_touchid_fallback"
                             : "retry_pending_try\(attemptNum)"
-                        self.nextUnlockRetryAt = Date().addingTimeInterval(self.config.unlockRetryDelaySec)
+                        self.sm.finishUnlockAttempt(now: Date(), unlocked: false, config: self.config)
                     }
                     self.writeStatus()
                 }
             }
         } else {
-            unlockInFlight = false
-            unlockAttemptsThisLock = config.unlockMaxRetries
+            sm.giveUpUnlock(config: config)
             lastUnlockOutcome = KeychainStore.hasPassword()
                 ? (AXIsProcessTrusted() ? "auto_unlock_disabled" : "wake_only_needs_accessibility")
                 : "wake_only_no_keychain_pw"
@@ -2189,6 +1945,8 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
     func configureForSelfTest(config testCfg: DeskConfig, secret testSecret: Data) {
         bleQueue.sync {
             self.selfTestMode = true
+            // The agent handlers run the real state machine; its OS probes are scripted, never the live system.
+            self.probes = SelfTestPresenceProbes()
             self.config = testCfg
             self.secret = testSecret
         }
@@ -2206,11 +1964,11 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         bleQueue.sync {
             let now = Date()
             let nowMs = Int64(now.timeIntervalSince1970 * 1000.0)
-            let ageMs: Int = pixelLastSeen.map { Int(now.timeIntervalSince($0) * 1000.0) } ?? -1
+            let ageMs: Int = sm.lastSeen.map { Int(now.timeIntervalSince($0) * 1000.0) } ?? -1
             let idleSec = MacPowerControl.getIdleSeconds()
-            let docked = (pixelFlags & DPProtocol.flagWirelessDocked) != 0
+            let docked = (sm.flags & DPProtocol.flagWirelessDocked) != 0
             let paused = !config.enabled || (config.pausedUntilMs > nowMs)
-            let proximityState = sleepModeActive ? "sleep_mode" : (paused ? "paused" : (wasPresentAtDesk ? "present_at_desk" : "away"))
+            let proximityState = sm.sleepModeActive ? "sleep_mode" : (paused ? "paused" : (sm.wasPresentAtDesk ? "present_at_desk" : "away"))
 
             var dict: [String: Any] = [
                 "ok": true,
@@ -2231,10 +1989,10 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
                 "screen_locked": screenLocked,
                 "displays_asleep": !MacPowerControl.isAnyDisplayAwake(),
                 "audio_muted": MacAudioControl.isDefaultOutputMuted(),
-                "sleep_mode": sleepModeActive,
-                "sleep_mode_from_remote": sleepModeFromRemote,
+                "sleep_mode": sm.sleepModeActive,
+                "sleep_mode_from_remote": sm.sleepModeFromRemote,
                 "sleep_mode_system_assertion": sleepModeSystemAssertion != 0,
-                "was_present_at_desk": wasPresentAtDesk,
+                "was_present_at_desk": sm.wasPresentAtDesk,
                 "idle_sec": idleSec.isFinite ? (idleSec * 10.0).rounded() / 10.0 : -1,
                 "accessibility_trusted": AXIsProcessTrusted(),
                 "keychain_password_saved": KeychainStore.hasPassword(),
@@ -2244,23 +2002,23 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
                 "walk_back_wake_enabled": config.walkBackWakeEnabled,
                 "walk_back_auto_unlock_enabled": config.walkBackAutoUnlockEnabled,
                 "walk_back_require_phone_unlocked": config.walkBackRequirePhoneUnlocked,
-                "walk_back_awaiting_phone_unlock": walkBackAwaitingPhoneUnlock,
-                "unlock_attempts": unlockAttemptsThisLock,
+                "walk_back_awaiting_phone_unlock": sm.awaitingPhoneUnlock,
+                "unlock_attempts": sm.unlockAttemptsThisLock,
                 "last_unlock_outcome": lastUnlockOutcome,
                 "last_unlock_detail": lastUnlockDetail,
                 "last_event": lastEvent,
                 "pixel": [
-                    "seen": pixelLastSeen != nil,
+                    "seen": sm.lastSeen != nil,
                     "age_ms": ageMs,
-                    "last_rssi": pixelLastRssi,
-                    "ema_rssi": (pixelEmaRssi * 10.0).rounded() / 10.0,
+                    "last_rssi": sm.lastRssi,
+                    "ema_rssi": (sm.emaRssi * 10.0).rounded() / 10.0,
                     "wireless_docked": docked,
-                    "raw_wireless_now": (pixelFlags & DPProtocol.flagRawWireless) != 0,
-                    "device_unlocked": (pixelFlags & DPProtocol.flagDeviceUnlocked) != 0,
-                    "unlocked_seen_age_ms": pixelUnlockedSeenAt.map { Int(Date().timeIntervalSince($0) * 1000.0) } ?? -1,
-                    "screen_on": (pixelFlags & DPProtocol.flagScreenOn) != 0,
-                    "sleep_mode_flag": (pixelFlags & DPProtocol.flagSleepMode) != 0,
-                    "packets": pixelPackets
+                    "raw_wireless_now": (sm.flags & DPProtocol.flagRawWireless) != 0,
+                    "device_unlocked": (sm.flags & DPProtocol.flagDeviceUnlocked) != 0,
+                    "unlocked_seen_age_ms": sm.unlockedSeenAt.map { Int(Date().timeIntervalSince($0) * 1000.0) } ?? -1,
+                    "screen_on": (sm.flags & DPProtocol.flagScreenOn) != 0,
+                    "sleep_mode_flag": (sm.flags & DPProtocol.flagSleepMode) != 0,
+                    "packets": sm.packets
                 ],
                 "thresholds": thresholdsDictLocked(),
                 "agent_guardrails": [
@@ -2310,16 +2068,16 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             case "get":
                 break
             case "enable":
-                if !selfTestMode { enterSleepMode(source: "agent_mcp") } else { sleepModeActive = true }
+                enterSleepMode(source: "agent_mcp")
             case "disable":
-                if lastRemoteSleepFlag == true { localOverrideUntilRemoteClear = true }
-                if !selfTestMode { exitSleepMode(source: "agent_mcp") } else { sleepModeActive = false }
+                if sm.lastRemoteSleepFlag == true { sm.localOverrideUntilRemoteClear = true }
+                exitSleepMode(source: "agent_mcp")
             case "toggle":
-                if sleepModeActive {
-                    if lastRemoteSleepFlag == true { localOverrideUntilRemoteClear = true }
-                    if !selfTestMode { exitSleepMode(source: "agent_mcp") } else { sleepModeActive = false }
+                if sm.sleepModeActive {
+                    if sm.lastRemoteSleepFlag == true { sm.localOverrideUntilRemoteClear = true }
+                    exitSleepMode(source: "agent_mcp")
                 } else {
-                    if !selfTestMode { enterSleepMode(source: "agent_mcp") } else { sleepModeActive = true }
+                    enterSleepMode(source: "agent_mcp")
                 }
             default:
                 return (false, ["ok": false, "error": "invalid_action", "allowed": ["get", "enable", "disable", "toggle"]])
@@ -2327,8 +2085,8 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             return (true, [
                 "ok": true,
                 "action": act,
-                "sleep_mode": sleepModeActive,
-                "sleep_mode_from_remote": sleepModeFromRemote,
+                "sleep_mode": sm.sleepModeActive,
+                "sleep_mode_from_remote": sm.sleepModeFromRemote,
                 "audio_muted": MacAudioControl.isDefaultOutputMuted(),
                 "displays_asleep": !MacPowerControl.isAnyDisplayAwake(),
                 "last_event": lastEvent
@@ -2483,7 +2241,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
                         "hint": "Agent unlock needs a fresh verified phone beacon at unlock range. agent_unlock_requires_proximity can only be changed in config.json on disk."
                     ])
                 }
-                if !selfTestMode && !startUnlockAttempt(reason: "agent_power_unlock", trigger: .agent) {
+                if !startUnlockAttempt(reason: "agent_power_unlock", trigger: .agent) {
                     return (false, ["ok": false, "error": "unlock_not_started", "last_event": lastEvent])
                 }
                 return (true, ["ok": true, "action": "unlock", "triggered": true])
@@ -2771,13 +2529,13 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
     private func writeStatus() {
         if selfTestMode { return }
         let now = Date()
-        let ageMs: Int = pixelLastSeen.map { Int(now.timeIntervalSince($0) * 1000.0) } ?? -1
+        let ageMs: Int = sm.lastSeen.map { Int(now.timeIntervalSince($0) * 1000.0) } ?? -1
         let idleSec = MacPowerControl.getIdleSeconds()
-        let docked = (pixelFlags & DPProtocol.flagWirelessDocked) != 0
-        let pixelUnlocked = (pixelFlags & DPProtocol.flagDeviceUnlocked) != 0
-        let pixelScreenOn = (pixelFlags & DPProtocol.flagScreenOn) != 0
-        let rawWireless = (pixelFlags & DPProtocol.flagRawWireless) != 0
-        let pixelSleepFlag = (pixelFlags & DPProtocol.flagSleepMode) != 0
+        let docked = (sm.flags & DPProtocol.flagWirelessDocked) != 0
+        let pixelUnlocked = (sm.flags & DPProtocol.flagDeviceUnlocked) != 0
+        let pixelScreenOn = (sm.flags & DPProtocol.flagScreenOn) != 0
+        let rawWireless = (sm.flags & DPProtocol.flagRawWireless) != 0
+        let pixelSleepFlag = (sm.flags & DPProtocol.flagSleepMode) != 0
         if now.timeIntervalSince(lastKcCheckAt) >= 60.0 {
             let kcCheck = KeychainStore.canReadSilently()
             cachedKcSilentOk = kcCheck.ok
@@ -2800,9 +2558,9 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             "screen_locked": screenLocked,
             "displays_asleep": displaysAsleep,
             "audio_muted": MacAudioControl.isDefaultOutputMuted(),
-            "sleep_mode": sleepModeActive,
+            "sleep_mode": sm.sleepModeActive,
             "sleep_mode_system_assertion": sleepModeSystemAssertion != 0,
-            "was_present_at_desk": wasPresentAtDesk,
+            "was_present_at_desk": sm.wasPresentAtDesk,
             "idle_sec": idleSec.isFinite ? (idleSec * 10.0).rounded() / 10.0 : -1,
             "accessibility_trusted": AXIsProcessTrusted(),
             "keychain_password_saved": KeychainStore.hasPassword(),
@@ -2814,24 +2572,24 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             "walk_back_auto_unlock_enabled": config.walkBackAutoUnlockEnabled,
             "walk_back_require_phone_unlocked": config.walkBackRequirePhoneUnlocked,
             "walk_back_phone_unlocked_within_sec": config.walkBackPhoneUnlockedWithinSec,
-            "walk_back_awaiting_phone_unlock": walkBackAwaitingPhoneUnlock,
-            "unlock_attempts": unlockAttemptsThisLock,
+            "walk_back_awaiting_phone_unlock": sm.awaitingPhoneUnlock,
+            "unlock_attempts": sm.unlockAttemptsThisLock,
             "last_unlock_outcome": lastUnlockOutcome,
             "last_unlock_detail": lastUnlockDetail,
             "last_event": lastEvent,
             "mcp_port": Int(agentServer?.boundPort ?? effectiveMcpPortLocked()),
             "pixel": [
-                "seen": pixelLastSeen != nil,
+                "seen": sm.lastSeen != nil,
                 "age_ms": ageMs,
-                "last_rssi": pixelLastRssi,
-                "ema_rssi": (pixelEmaRssi * 10.0).rounded() / 10.0,
+                "last_rssi": sm.lastRssi,
+                "ema_rssi": (sm.emaRssi * 10.0).rounded() / 10.0,
                 "wireless_docked": docked,
                 "raw_wireless_now": rawWireless,
                 "device_unlocked": pixelUnlocked,
-                "unlocked_seen_age_ms": pixelUnlockedSeenAt.map { Int(now.timeIntervalSince($0) * 1000.0) } ?? -1,
+                "unlocked_seen_age_ms": sm.unlockedSeenAt.map { Int(now.timeIntervalSince($0) * 1000.0) } ?? -1,
                 "screen_on": pixelScreenOn,
                 "sleep_mode_flag": pixelSleepFlag,
-                "packets": pixelPackets
+                "packets": sm.packets
             ],
             "thresholds": thresholdsDictLocked()
         ]
@@ -2839,7 +2597,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         if let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys]) {
             try? data.write(to: URL(fileURLWithPath: stateDir + "/status.json"), options: .atomic)
         }
-        let fp = "\(config.enabled)|\(config.pausedUntilMs)|\(screenLocked)|\(displaysAsleep)|\(sleepModeActive)|\(wasPresentAtDesk)|\(lastEvent)|\(pixelFlags)"
+        let fp = "\(config.enabled)|\(config.pausedUntilMs)|\(screenLocked)|\(displaysAsleep)|\(sm.sleepModeActive)|\(sm.wasPresentAtDesk)|\(lastEvent)|\(sm.flags)"
         if fp != lastSseFingerprint {
             lastSseFingerprint = fp
             agentServer?.broadcastSseEvent(event: "status", jsonString: DeskPresenceAgentServer.encodeJSONString(dict, pretty: false))
@@ -2989,14 +2747,14 @@ func runSelfTest() -> Int32 {
 
     // 2a) Shared on-disk format (protocol/state-files.md): golden fixtures read identically by every implementation,
     //     snake_case writes, and sleep_mode.json readable in every key style.
-    func findConfigFixtureDir() -> String? {
+    func findConfigFixtureDir(_ relative: String = "tests/fixtures/config", marker: String = "expected.json") -> String? {
         let starts: [String] = [FileManager.default.currentDirectoryPath,
                                 (CommandLine.arguments[0] as NSString).deletingLastPathComponent]
         for start in starts {
             var dir: String = start
             for _ in 0..<12 {
-                let cand: String = dir + "/tests/fixtures/config"
-                if FileManager.default.fileExists(atPath: cand + "/expected.json") { return cand }
+                let cand: String = dir + "/" + relative
+                if FileManager.default.fileExists(atPath: cand + "/" + marker) { return cand }
                 let parent: String = (dir as NSString).deletingLastPathComponent
                 if parent == dir || parent.isEmpty { break }
                 dir = parent
@@ -3105,6 +2863,17 @@ func runSelfTest() -> Int32 {
            "Exit remote Pixel sleep mode when Pixel clears sleep_flag=false")
     expect(DeskPresenceDaemon.shouldExitSleepModeOnRemoteClear(sleepModeActive: true, sleepModeFromRemote: false, prevRemote: true),
            "Exit local sleep mode when Pixel toggles sleep_flag true->false")
+
+    // 2b2) Walk-away / walk-back / Sleep Mode state machine: shared table, also replayed by the Windows self-test.
+    if let scDir = findConfigFixtureDir("tests/fixtures/presence", marker: "scenarios.json"),
+       let scData = FileManager.default.contents(atPath: scDir + "/scenarios.json") {
+        let scResult = PresenceScenarioRunner.run(tableData: scData)
+        for failure in scResult.failures { fputs("         \(failure)\n", stderr) }
+        expect(scResult.scenarios > 0 && scResult.failures.isEmpty,
+               "Presence state machine replays \(scResult.scenarios) shared scenarios (\(scResult.failures.isEmpty ? "all match" : "\(scResult.failures.count) mismatches"))")
+    } else {
+        print("  [SKIP] Presence state machine scenarios (tests/fixtures/presence not found above the working or exe directory)")
+    }
 
     // 2c) Unlock policy: Sleep Mode exit only auto-unlocks for the phone's own beacon at the desk; API/CLI sources are wake-only
     typealias D = DeskPresenceDaemon

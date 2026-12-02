@@ -915,31 +915,12 @@ public static class Program
     private static DateTime _lastWatcherRestartAt = DateTime.UtcNow;
     private static Win32PowerMonitor? _powerMonitor;
 
-    private static DateTime? _pixelLastSeen;
-    private static short _pixelLastRssi = -127;
-    private static double _pixelEmaRssi = -127.0;
-    private static bool _pixelHasRssi;
-    private static byte _pixelFlags;
-    private static long _pixelPackets;
-    private static bool _prevPixelDocked;
-    // Receive time of the last verified phone frame with device_unlocked (0x02) set; never persisted.
-    private static DateTime? _pixelUnlockedSeenAt;
-    // Walk-back fired while the phone-unlock requirement was unmet: displays were woken once and the
-    // daemon now waits for the phone to report unlocked before it enters the password.
-    private static bool _walkBackAwaitingPhoneUnlock;
+    // Phone tracking, walk-away / walk-back and Sleep Mode state; decisions live in PresenceStateMachine.
+    private static readonly PresenceStateMachine _sm = new();
+    private static IPresenceProbes Probes = new Win32PresenceProbes();
 
     private static bool _isSystemSuspended;
     private static bool _screenLocked;
-    private static bool _wasPresentAtDesk;
-    private static DateTime? _weakSince;
-    private static DateTime? _lockedWeakSince;
-    private static DateTime? _strongSince;
-    private static int _strongPackets;
-    private static long _lastCountedUnlockPacket = -1;
-    private static DateTime _lastLockActionAt = DateTime.MinValue;
-    private static int _unlockAttemptsThisLock;
-    private static bool _unlockInFlight;
-    private static DateTime _nextUnlockRetryAt = DateTime.MinValue;
     private static string _lastUnlockOutcome = "none";
     private static string _lastUnlockDetail = "";
     private static string _lastEvent = "started";
@@ -949,11 +930,7 @@ public static class Program
     private static bool _preferManufacturerOnlyAdv;
     private static bool _scanningActive;
 
-    // Sleep Toggle Mode (Bedtime: full mute + displays off & stay off)
-    private static bool _sleepModeActive;
-    private static bool _sleepModeFromRemote;
-    private static bool _localOverrideUntilRemoteClear;
-    private static bool? _lastRemoteSleepFlag;
+    // Sleep Toggle Mode (Bedtime: full mute + displays off & stay off); the on/off state lives in _sm.
     private static DateTime _lastSleepEnforceAt = DateTime.MinValue;
     private static IntPtr _sleepModeSystemReqHandle = IntPtr.Zero;
 
@@ -1111,7 +1088,7 @@ public static class Program
         StartWatcher();
         AppendEventLog($"service_started pid={Environment.ProcessId} locked={_screenLocked} absent={_config.AbsentLockSec}s docked_absent={_config.DockedAbsentLockSec}s input_grace={_config.LocalInputGraceSec}s skip_dark={_config.SkipWalkAwayWhenDisplaysOff} rearm_absent={_config.RearmAbsentSec}s rearm_weak={_config.RearmWeakHoldSec}s mcp_port={_agentServer?.Port ?? mcpPort}");
 
-        if (_sleepModeActive)
+        if (_sm.SleepModeActive)
         {
             lock (Sync)
             {
@@ -1307,6 +1284,22 @@ public static class Program
                && !IsAutomationActive(enabled: true, pausedUntilMs: 2000, nowMs: 1000) && IsAutomationActive(enabled: true, pausedUntilMs: 500, nowMs: 1000),
             "Automation counts as paused when disabled or before paused_until_ms");
         {
+            // Walk-away / walk-back / Sleep Mode state machine: shared table, also replayed by the macOS self-test.
+            string? scDir = FindRepoFixtureDir(Path.Combine("tests", "fixtures", "presence"), "scenarios.json");
+            if (scDir == null)
+            {
+                Console.WriteLine("  [SKIP] Presence state machine scenarios (tests/fixtures/presence not found above the working or exe directory)");
+            }
+            else
+            {
+                var (count, bad) = PresenceScenarioRunner.Run(
+                    File.ReadAllText(Path.Combine(scDir, "scenarios.json")),
+                    json => TryDeserializeConfig(json, out var c, out _) ? c : null);
+                foreach (var f in bad) Console.Error.WriteLine($"         {f}");
+                Expect(count > 0 && bad.Count == 0, $"Presence state machine replays {count} shared scenarios ({(bad.Count == 0 ? "all match" : bad.Count + " mismatches")})");
+            }
+        }
+        {
             var prevCulture = CultureInfo.CurrentCulture;
             bool invariantDefault = CultureInfo.CurrentCulture.Equals(CultureInfo.InvariantCulture) && $"{-68.2:F1}" == "-68.2";
             string stamp;
@@ -1455,8 +1448,11 @@ public static class Program
         var savedConfig = _config;
         var savedSecret = _secret;
         var savedAgentToken = _agentLocalToken;
+        var savedProbes = Probes;
         string tokenDir = Path.Combine(Path.GetTempPath(), "desk-presence-selftest-" + Guid.NewGuid().ToString("N"));
         _selfTestMode = true;
+        // The agent handlers below run the real state machine; its OS probes are scripted, never the live system.
+        Probes = new SelfTestProbes();
         try
         {
             _config = snakeCfg;
@@ -1655,12 +1651,13 @@ public static class Program
 
             // Toggling Sleep Mode over the API must never reach an unlock.
             Expect(PostTool("presence_sleep_mode", """{"action":"enable"}""").Contains("sleep_mode") && PostTool("presence_sleep_mode", """{"action":"disable"}""").Contains("sleep_mode")
-                   && !_unlockInFlight && _unlockAttemptsThisLock == 0,
+                   && !_sm.UnlockInFlight && _sm.UnlockAttemptsThisLock == 0,
                 "presence_sleep_mode enable->disable starts no unlock attempt");
         }
         finally
         {
             _selfTestMode = false;
+            Probes = savedProbes;
             _config = savedConfig;
             _secret = savedSecret;
             _agentLocalToken = savedAgentToken;
@@ -2110,14 +2107,14 @@ public static class Program
         => JsonSerializer.SerializeToNode(cfg, StateFileJson)!.AsObject();
 
     /// <summary>Self-test helper: the repo's golden-fixture directory, searched upwards from the working and exe directories.</summary>
-    internal static string? FindRepoFixtureDir(string relative)
+    internal static string? FindRepoFixtureDir(string relative, string marker = "expected.json")
     {
         foreach (string start in new[] { Environment.CurrentDirectory, AppContext.BaseDirectory })
         {
             for (var dir = new DirectoryInfo(start); dir != null; dir = dir.Parent)
             {
                 string cand = Path.Combine(dir.FullName, relative);
-                if (File.Exists(Path.Combine(cand, "expected.json"))) return cand;
+                if (File.Exists(Path.Combine(cand, marker))) return cand;
             }
         }
         return null;
@@ -2179,9 +2176,9 @@ public static class Program
             var st = ParseSleepState(File.ReadAllText(SleepStatePath));
             if (st != null)
             {
-                _sleepModeActive = st.SleepModeActive;
-                _sleepModeFromRemote = st.SleepModeFromRemote;
-                _localOverrideUntilRemoteClear = st.LocalOverrideUntilRemoteClear;
+                _sm.SleepModeActive = st.SleepModeActive;
+                _sm.SleepModeFromRemote = st.SleepModeFromRemote;
+                _sm.LocalOverrideUntilRemoteClear = st.LocalOverrideUntilRemoteClear;
                 _sleepStateLastWriteUtc = File.GetLastWriteTimeUtc(SleepStatePath);
             }
         }
@@ -2194,9 +2191,9 @@ public static class Program
         {
             var st = new PersistedSleepState
             {
-                SleepModeActive = _sleepModeActive,
-                SleepModeFromRemote = _sleepModeFromRemote,
-                LocalOverrideUntilRemoteClear = _localOverrideUntilRemoteClear,
+                SleepModeActive = _sm.SleepModeActive,
+                SleepModeFromRemote = _sm.SleepModeFromRemote,
+                LocalOverrideUntilRemoteClear = _sm.LocalOverrideUntilRemoteClear,
                 PendingLocalCommand = pendingCmd,
                 UpdatedAtMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
             };
@@ -2246,14 +2243,14 @@ public static class Program
             }
             else if (cmd == "off")
             {
-                if (_lastRemoteSleepFlag == true) _localOverrideUntilRemoteClear = true;
+                if (_sm.LastRemoteSleepFlag == true) _sm.LocalOverrideUntilRemoteClear = true;
                 ExitSleepModeLocked("local_cli");
             }
             else if (cmd == "toggle")
             {
-                if (_sleepModeActive)
+                if (_sm.SleepModeActive)
                 {
-                    if (_lastRemoteSleepFlag == true) _localOverrideUntilRemoteClear = true;
+                    if (_sm.LastRemoteSleepFlag == true) _sm.LocalOverrideUntilRemoteClear = true;
                     ExitSleepModeLocked("local_cli");
                 }
                 else
@@ -2282,16 +2279,60 @@ public static class Program
         Win32.SetThreadExecutionState(Win32.ExecutionState.ES_CONTINUOUS);
     }
 
-    private static void EnterSleepModeLocked(string source)
+    private static void EnterSleepModeLocked(string source) => ApplyIntentLocked(_sm.EnterSleep(source));
+
+    private static void ExitSleepModeLocked(string source) => ApplyIntentLocked(_sm.ExitSleep(source, DateTime.UtcNow, _config));
+
+    /// <summary>
+    /// Carries out what the presence state machine decided. The state change itself already happened in
+    /// <see cref="_sm"/>; this only logs and touches the OS. In --self-test the decisions run for real but
+    /// no file, BLE, audio, display or Credential Provider effect is performed.
+    /// </summary>
+    private static void ApplyIntentsLocked(List<PresenceIntent> intents)
     {
-        bool alreadyOn = _sleepModeActive;
-        _sleepModeActive = true;
-        _sleepModeFromRemote = string.Equals(source, "pixel_ble", StringComparison.Ordinal);
-        _localOverrideUntilRemoteClear = false;
-        _weakSince = null;
-        ResetUnlockStateLocked();
+        foreach (var intent in intents) ApplyIntentLocked(intent);
+    }
+
+    private static void ApplyIntentLocked(PresenceIntent intent)
+    {
+        switch (intent.Kind)
+        {
+            case PresenceIntentKind.Lock:
+                _lastEvent = $"walk_away_lock:{intent.Reason}";
+                AppendEventLog(_lastEvent);
+                WriteStatus();
+                if (!_selfTestMode) Win32.LockAndSleepDisplays(_powerMonitor?.Hwnd ?? IntPtr.Zero);
+                break;
+            case PresenceIntentKind.WakeOnly:
+                _lastEvent = $"walk_back_wake_only:{intent.Reason}:phone_locked";
+                AppendEventLog(_lastEvent);
+                WriteStatus();
+                if (!_selfTestMode) Win32.WakeDisplays(_powerMonitor?.Hwnd ?? IntPtr.Zero);
+                break;
+            case PresenceIntentKind.Unlock:
+            case PresenceIntentKind.UnlockDenied:
+                ApplyUnlockIntentLocked(intent);
+                break;
+            case PresenceIntentKind.EnterSleep:
+                ApplyEnterSleepLocked(intent.Reason, alreadyOn: intent.Flag);
+                break;
+            case PresenceIntentKind.ExitSleep:
+                ApplyExitSleepLocked(intent.Reason, wasOn: intent.Flag, unlockSkip: intent.Detail);
+                break;
+            case PresenceIntentKind.EnforceSleep:
+                EnforceSleepModeLocked(intent.Reason);
+                break;
+            case PresenceIntentKind.Rearm:
+                AppendEventLog(intent.Reason);
+                break;
+        }
+    }
+
+    private static void ApplyEnterSleepLocked(string source, bool alreadyOn)
+    {
         _lastEvent = $"sleep_mode_on:{source}";
         AppendEventLog(_lastEvent);
+        if (_selfTestMode) return;
         PersistSleepStateLocked();
         AcquireSleepModeSystemAssertionLocked();
         StartPublisher(force: true);
@@ -2328,6 +2369,7 @@ public static class Program
         if ((now - _lastSleepEnforceAt).TotalSeconds < 2.5) return;
         _lastSleepEnforceAt = now;
         _lastEvent = $"sleep_mode_enforce:{reason}";
+        if (_selfTestMode) return;
         AcquireSleepModeSystemAssertionLocked();
 
         IntPtr hwnd = _powerMonitor?.Hwnd ?? IntPtr.Zero;
@@ -2347,16 +2389,13 @@ public static class Program
         });
     }
 
-    private static void ExitSleepModeLocked(string source)
+    private static void ApplyExitSleepLocked(string source, bool wasOn, string? unlockSkip)
     {
-        bool wasOn = _sleepModeActive;
-        _sleepModeActive = false;
-        _sleepModeFromRemote = false;
         _lastEvent = $"sleep_mode_off:{source}";
         AppendEventLog(_lastEvent);
+        if (_selfTestMode) return;
         PersistSleepStateLocked();
         ReleaseSleepModeSystemAssertionLocked();
-        ResetUnlockStateLocked();
         StartPublisher(force: true);
         WriteStatus();
 
@@ -2364,15 +2403,8 @@ public static class Program
         if (!wasOn) return;
 
         IntPtr hwnd = _powerMonitor?.Hwnd ?? IntPtr.Zero;
-        // Only the phone's own verified beacon may turn "Sleep Mode off" into an unlock, and only while it is
-        // at the desk and unlocked. API and CLI callers get a display wake; normal walk-back handles the rest.
-        string? unlockSkip = SleepExitUnlockSkipReason(
-            source,
-            _config.SleepModeAutoUnlockOnWake,
-            AutomationActiveLocked(),
-            _config.WalkBackWakeEnabled,
-            PhoneInUnlockRangeLocked(DateTime.UtcNow),
-            (_pixelFlags & DPProtocol.FlagDeviceUnlocked) != 0);
+        // unlockSkip (PresenceStateMachine.ExitSleep): only the phone's own verified beacon at the desk, unlocked,
+        // may turn "Sleep Mode off" into an unlock. API and CLI callers get a display wake; walk-back handles the rest.
         if (unlockSkip != null && _screenLocked)
         {
             AppendEventLog($"sleep_mode_wake_only:{source}:{unlockSkip}");
@@ -2411,12 +2443,7 @@ public static class Program
     internal static bool IsPhoneInUnlockRange(double ageSec, bool hasRssi, double emaRssi, bool docked, double unlockRssiDbm, double deskPresentRssiDbm)
         => ageSec <= UnlockFreshPacketSec && hasRssi && (emaRssi >= unlockRssiDbm || (docked && emaRssi >= deskPresentRssiDbm));
 
-    private static bool PhoneInUnlockRangeLocked(DateTime now)
-    {
-        double age = _pixelLastSeen.HasValue ? (now - _pixelLastSeen.Value).TotalSeconds : 9999.0;
-        bool docked = (_pixelFlags & DPProtocol.FlagWirelessDocked) != 0;
-        return IsPhoneInUnlockRange(age, _pixelHasRssi, _pixelEmaRssi, docked, _config.UnlockRssiDbm, _config.DeskPresentRssiDbm);
-    }
+    private static bool PhoneInUnlockRangeLocked(DateTime now) => _sm.PhoneInUnlockRange(now, _config);
 
     /// <summary>Returns null when leaving Sleep Mode may auto-unlock, otherwise the reason it must stay wake-only.</summary>
     internal static string? SleepExitUnlockSkipReason(string source, bool autoUnlockOnWake, bool automationActive, bool walkBackWakeEnabled, bool phoneInUnlockRange, bool phoneUnlocked)
@@ -2445,16 +2472,6 @@ public static class Program
         return sinceUnlockedSec >= 0.0 && sinceUnlockedSec <= window;
     }
 
-    private static bool PhoneUnlockRequirementMetLocked(DateTime now)
-    {
-        double since = _pixelUnlockedSeenAt.HasValue ? (now - _pixelUnlockedSeenAt.Value).TotalSeconds : double.PositiveInfinity;
-        return IsPhoneUnlockRequirementMet(
-            _config.WalkBackRequirePhoneUnlocked,
-            (_pixelFlags & DPProtocol.FlagDeviceUnlocked) != 0,
-            since,
-            _config.WalkBackPhoneUnlockedWithinSec);
-    }
-
     /// <summary>Single policy for every UNLOCK: returns null when allowed, otherwise the denial reason.</summary>
     internal static string? UnlockDenialReason(UnlockTrigger trigger, bool phoneInUnlockRange, bool automationActive, bool agentAllowUnlock, bool agentUnlockRequiresProximity, bool phoneUnlockRequirementMet = true)
     {
@@ -2473,20 +2490,7 @@ public static class Program
     internal static bool IsAutomationActive(bool enabled, long pausedUntilMs, long nowMs)
         => enabled && pausedUntilMs <= nowMs;
 
-    private static bool AutomationActiveLocked()
-        => IsAutomationActive(_config.Enabled, _config.PausedUntilMs, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-
-    private static void ResetUnlockStateLocked()
-    {
-        _unlockAttemptsThisLock = 0;
-        _unlockInFlight = false;
-        _nextUnlockRetryAt = DateTime.MinValue;
-        _lockedWeakSince = null;
-        _strongSince = null;
-        _strongPackets = 0;
-        _lastCountedUnlockPacket = -1;
-        _walkBackAwaitingPhoneUnlock = false;
-    }
+    private static bool AutomationActiveLocked() => PresenceStateMachine.AutomationActive(_config, DateTime.UtcNow);
 
     internal static bool ShouldSkipWalkAway(bool skipWhenDisplaysOff, bool displaysAsleep)
         => skipWhenDisplaysOff && displaysAsleep;
@@ -2519,7 +2523,7 @@ public static class Program
         // displayState: 0 = Off, 1 = On, 2 = Dimmed
         lock (Sync)
         {
-            if (_sleepModeActive && !_isSystemSuspended && displayState != 0)
+            if (_sm.SleepModeActive && !_isSystemSuspended && displayState != 0)
             {
                 EnforceSleepModeLocked($"display_state_{displayState}_blocked");
                 WriteStatus();
@@ -2546,7 +2550,7 @@ public static class Program
             _lastEvent = "system_wake";
             StartPublisher(force: true);
             StartWatcher();
-            if (_sleepModeActive)
+            if (_sm.SleepModeActive)
             {
                 EnforceSleepModeLocked("system_wake_re_enforce");
             }
@@ -2576,22 +2580,8 @@ public static class Program
     private static void HandleLockStateTransitionLocked(bool locked, string eventName)
     {
         if (locked == _screenLocked && _lastEvent == eventName) return;
-        var now = DateTime.UtcNow;
         _screenLocked = locked;
-        if (locked)
-        {
-            if ((now - _lastLockActionAt).TotalSeconds > 2.0)
-            {
-                // Honor cooldown after manual Win+L / sleep lock as well as walk-away lock
-                _lastLockActionAt = now;
-            }
-            ResetUnlockStateLocked();
-        }
-        else
-        {
-            ResetUnlockStateLocked();
-            _weakSince = null;
-        }
+        _sm.OnScreenLockChanged(locked, DateTime.UtcNow);
         _lastEvent = eventName;
         AppendEventLog(eventName);
         StartPublisher(force: true);
@@ -2602,8 +2592,8 @@ public static class Program
     {
         byte f = 0;
         if (!_screenLocked) f |= DPProtocol.FlagDeviceUnlocked;
-        if (!_isSystemSuspended && !_sleepModeActive) f |= DPProtocol.FlagScreenOn;
-        if (_sleepModeActive) f |= DPProtocol.FlagSleepMode;
+        if (!_isSystemSuspended && !_sm.SleepModeActive) f |= DPProtocol.FlagScreenOn;
+        if (_sm.SleepModeActive) f |= DPProtocol.FlagSleepMode;
         return f;
     }
 
@@ -2736,73 +2726,28 @@ public static class Program
 
             lock (Sync)
             {
-                var now = DateTime.UtcNow;
-                double prevAge = _pixelLastSeen.HasValue ? (now - _pixelLastSeen.Value).TotalSeconds : 9999.0;
-                _pixelLastSeen = now;
-                _pixelLastRssi = rssi;
-                // Reset stale EMA immediately when Pixel returns after absence (>= 8s)
-                if (!_pixelHasRssi || prevAge >= 8.0)
-                {
-                    _pixelEmaRssi = rssi;
-                    _pixelHasRssi = true;
-                }
-                else
-                {
-                    _pixelEmaRssi = 0.40 * rssi + 0.60 * _pixelEmaRssi;
-                }
-
-                bool docked = (pkt.Value.Flags & DPProtocol.FlagWirelessDocked) != 0;
-                bool justDocked = docked && !_prevPixelDocked;
-                _prevPixelDocked = docked;
-                _pixelFlags = pkt.Value.Flags;
-                _pixelPackets++;
-                if ((pkt.Value.Flags & DPProtocol.FlagDeviceUnlocked) != 0)
-                    _pixelUnlockedSeenAt = now;
-
-                // 1) Sleep Toggle Mode is honored at ANY valid RSSI (works from across the room / bed)
-                bool remoteSleep = (pkt.Value.Flags & DPProtocol.FlagSleepMode) != 0;
-                HandleRemoteSleepFlagLocked(remoteSleep);
-
-                if (_sleepModeActive) return;
-
-                if (docked || _pixelEmaRssi >= _config.DeskPresentRssiDbm)
-                    _wasPresentAtDesk = true;
-
-                // 2) Immediate walk-back proximity evaluation when locked
-                if (_screenLocked && _config.Enabled && !_isSystemSuspended)
-                    EvaluateWalkBackLocked(now, isFreshPacket: true, justDocked: justDocked);
+                var intents = new List<PresenceIntent>();
+                _sm.OnVerifiedPacket(DateTime.UtcNow, rssi, pkt.Value.Flags, _screenLocked, _isSystemSuspended, _config, Probes, intents);
+                ApplyIntentsLocked(intents);
+                if (_sm.SleepModeActive) return;
             }
         }
     }
 
-    private static void HandleRemoteSleepFlagLocked(bool remoteSleep)
+    /// <summary>Fixed probes for the --self-test agent checks: input idle, displays on, no stored unlock credential.</summary>
+    private sealed class SelfTestProbes : IPresenceProbes
     {
-        bool? prevRemote = _lastRemoteSleepFlag;
-        _lastRemoteSleepFlag = remoteSleep;
+        public double IdleSeconds() => 999.0;
+        public bool DisplaysAsleep() => false;
+        public bool HasUnlockCredential() => false;
+    }
 
-        if (!remoteSleep)
-        {
-            _localOverrideUntilRemoteClear = false;
-            if (ShouldExitSleepModeOnRemoteClear(_sleepModeActive, _sleepModeFromRemote, prevRemote))
-            {
-                ExitSleepModeLocked("pixel_ble");
-            }
-        }
-        else
-        {
-            if (!_sleepModeActive)
-            {
-                if (!_localOverrideUntilRemoteClear || prevRemote == false)
-                {
-                    _localOverrideUntilRemoteClear = false;
-                    EnterSleepModeLocked("pixel_ble");
-                }
-            }
-            else
-            {
-                _sleepModeFromRemote = true;
-            }
-        }
+    /// <summary>Production probes for <see cref="PresenceStateMachine"/>; --self-test swaps in a scripted fake.</summary>
+    private sealed class Win32PresenceProbes : IPresenceProbes
+    {
+        public double IdleSeconds() => Win32.GetIdleSeconds();
+        public bool DisplaysAsleep() => (_powerMonitor?.DisplayState ?? 1) == 0;
+        public bool HasUnlockCredential() => CredentialVault.HasCredential() && _secret.Length == 32;
     }
 
     private static void Tick()
@@ -2834,227 +2779,55 @@ public static class Program
             {
                 StartWatcher();
             }
-            else if (_scanningActive && _secret.Length == 32 && !_isSystemSuspended && _pixelLastSeen.HasValue)
+            else if (_scanningActive && _secret.Length == 32 && !_isSystemSuspended && _sm.LastSeen.HasValue)
             {
-                double scanAge = (now - _pixelLastSeen.Value).TotalSeconds;
+                double scanAge = (now - _sm.LastSeen.Value).TotalSeconds;
                 if (scanAge >= 12.0 && (now - _lastWatcherRestartAt).TotalSeconds >= 15.0)
                 {
-                    AppendEventLog($"watcher_recycle age={scanAge:F1}s ema={_pixelEmaRssi:F1}");
+                    AppendEventLog($"watcher_recycle age={scanAge:F1}s ema={_sm.EmaRssi:F1}");
                     StartWatcher();
                 }
             }
 
-            if (_sleepModeActive)
-            {
-                if (!_isSystemSuspended && (_powerMonitor?.DisplayState ?? 1) != 0)
-                {
-                    EnforceSleepModeLocked("display_awake_watchdog");
-                }
-            }
-            else if (_config.Enabled && !_isSystemSuspended)
-            {
-                if (!_screenLocked)
-                {
-                    EvaluateWalkAwayLocked(now);
-                }
-                else
-                {
-                    double age = _pixelLastSeen.HasValue ? (now - _pixelLastSeen.Value).TotalSeconds : 9999.0;
-                    bool docked = (_pixelFlags & DPProtocol.FlagWirelessDocked) != 0;
-                    bool weakNow = !docked && _pixelHasRssi && _pixelEmaRssi < _config.LockRssiDbm;
-                    if (weakNow)
-                        _lockedWeakSince ??= now;
-                    else
-                        _lockedWeakSince = null;
-
-                    double lockedWeakElapsed = _lockedWeakSince.HasValue ? (now - _lockedWeakSince.Value).TotalSeconds : 0.0;
-                    if ((_unlockAttemptsThisLock > 0 || _walkBackAwaitingPhoneUnlock) && !_unlockInFlight &&
-                        ShouldRearmLockedWake(
-                            age, docked, _pixelHasRssi, _pixelEmaRssi, _config.LockRssiDbm,
-                            _config.RearmAbsentSec, _config.DockedAbsentLockSec, _config.RearmWeakHoldSec, lockedWeakElapsed))
-                    {
-                        _unlockAttemptsThisLock = 0;
-                        _walkBackAwaitingPhoneUnlock = false;
-                        _nextUnlockRetryAt = DateTime.MinValue;
-                        _lockedWeakSince = null;
-                        AppendEventLog($"walk_back_rearmed age={age:F0}s ema={_pixelEmaRssi:F1} weak_hold={lockedWeakElapsed:F0}s");
-                    }
-                    EvaluateWalkBackLocked(now, isFreshPacket: false, justDocked: false);
-                }
-            }
+            var intents = new List<PresenceIntent>();
+            _sm.Tick(now, _screenLocked, _isSystemSuspended, _config, Probes, intents);
+            ApplyIntentsLocked(intents);
             WriteStatus();
         }
     }
 
-    private static void EvaluateWalkAwayLocked(DateTime now)
-    {
-        if (!_config.WalkAwayLockEnabled || !_wasPresentAtDesk) return;
-        bool displaysAsleep = (_powerMonitor?.DisplayState ?? 1) == 0;
-        if (ShouldSkipWalkAway(_config.SkipWalkAwayWhenDisplaysOff, displaysAsleep))
-        {
-            _weakSince = null;
-            return;
-        }
-        bool docked = (_pixelFlags & DPProtocol.FlagWirelessDocked) != 0;
-        double age = _pixelLastSeen.HasValue ? (now - _pixelLastSeen.Value).TotalSeconds : 9999.0;
-        double idleSec = Win32.GetIdleSeconds();
-
-        double absenceThreshold = docked
-            ? Math.Max(_config.DockedAbsentLockSec, _config.AbsentLockSec * 3.0)
-            : _config.AbsentLockSec;
-
-        if (age >= absenceThreshold)
-        {
-            // Never walk-away lock on a BLE packet dropout while the user is actively typing/mousing
-            if (idleSec < _config.LocalInputGraceSec)
-            {
-                _weakSince = null;
-                return;
-            }
-            TriggerWalkAwayLockLocked($"pixel_absent_{age:F0}s_docked={docked}_idle={idleSec:F0}s");
-            return;
-        }
-
-        if (docked)
-        {
-            _weakSince = null;
-            return;
-        }
-
-        if (_pixelHasRssi && _pixelEmaRssi < _config.LockRssiDbm)
-        {
-            if (idleSec < _config.WeakRssiInputGraceSec)
-            {
-                _weakSince = null;
-                return;
-            }
-            _weakSince ??= now;
-            if ((now - _weakSince.Value).TotalSeconds >= _config.LockWeakHoldSec)
-                TriggerWalkAwayLockLocked($"pixel_rssi_{_pixelEmaRssi:F1}_idle={idleSec:F0}s");
-        }
-        else
-        {
-            _weakSince = null;
-        }
-    }
-
-    private static void TriggerWalkAwayLockLocked(string reason)
-    {
-        _lastLockActionAt = DateTime.UtcNow;
-        _wasPresentAtDesk = false;
-        _weakSince = null;
-        ResetUnlockStateLocked();
-        _lastEvent = $"walk_away_lock:{reason}";
-        AppendEventLog(_lastEvent);
-        WriteStatus();
-        Win32.LockAndSleepDisplays(_powerMonitor?.Hwnd ?? IntPtr.Zero);
-    }
-
-    private static void EvaluateWalkBackLocked(DateTime now, bool isFreshPacket, bool justDocked)
-    {
-        if (!_config.WalkBackWakeEnabled || _unlockInFlight) return;
-        if (_unlockAttemptsThisLock >= Math.Max(1, _config.UnlockMaxRetries)) return;
-        if (now < _nextUnlockRetryAt) return;
-        if ((now - _lastLockActionAt).TotalSeconds < _config.CooldownSec) return;
-
-        bool canAutoUnlock = _config.WalkBackAutoUnlockEnabled && CredentialVault.HasCredential() && _secret.Length == 32;
-        bool displaysAsleep = (_powerMonitor?.DisplayState ?? 1) == 0;
-        if (ShouldSkipWalkBackWake(canAutoUnlock, displaysAsleep))
-        {
-            _strongSince = null;
-            _strongPackets = 0;
-            return;
-        }
-
-        double age = _pixelLastSeen.HasValue ? (now - _pixelLastSeen.Value).TotalSeconds : 9999.0;
-        bool docked = (_pixelFlags & DPProtocol.FlagWirelessDocked) != 0;
-
-        // Instant desk-arrival shortcut: placing Pixel on the desk wireless dock wakes & unlocks immediately.
-        // While a walk-back waits for the phone to report unlocked, a docked phone keeps qualifying.
-        if ((justDocked || _walkBackAwaitingPhoneUnlock) && docked && age <= 2.5 && _pixelHasRssi && _pixelEmaRssi >= _config.DeskPresentRssiDbm)
-        {
-            WalkBackTriggerLocked($"walk_back_dock_rssi_{_pixelEmaRssi:F1}", canAutoUnlock, now);
-            return;
-        }
-
-        if (age <= 2.5 && _pixelHasRssi && _pixelEmaRssi >= _config.UnlockRssiDbm)
-        {
-            if (_strongSince == null)
-            {
-                _strongSince = now;
-                _strongPackets = isFreshPacket ? 1 : 0;
-                if (isFreshPacket) _lastCountedUnlockPacket = _pixelPackets;
-            }
-            else if (isFreshPacket && _pixelPackets != _lastCountedUnlockPacket)
-            {
-                _strongPackets++;
-                _lastCountedUnlockPacket = _pixelPackets;
-            }
-
-            if ((now - _strongSince.Value).TotalSeconds >= _config.UnlockHoldSec && _strongPackets >= 2)
-            {
-                WalkBackTriggerLocked($"walk_back_wake_rssi_{_pixelEmaRssi:F1}", canAutoUnlock, now);
-            }
-        }
-        else if (age > 3.0 || (_pixelHasRssi && _pixelEmaRssi < _config.UnlockRssiDbm - 3.0))
-        {
-            _strongSince = null;
-            _strongPackets = 0;
-        }
-    }
-
-    /// <summary>
-    /// Walk-back reached unlock range. If the password would be entered but the phone has not reported
-    /// device_unlocked recently (walk_back_require_phone_unlocked), only wake the displays once and wait:
-    /// no unlock attempt is counted, and unlocking the phone at the desk lets the next beacon proceed.
-    /// </summary>
-    private static void WalkBackTriggerLocked(string reason, bool canAutoUnlock, DateTime now)
-    {
-        if (canAutoUnlock && !PhoneUnlockRequirementMetLocked(now))
-        {
-            _strongSince = null;
-            _strongPackets = 0;
-            if (_walkBackAwaitingPhoneUnlock) return;
-            _walkBackAwaitingPhoneUnlock = true;
-            _lastEvent = $"walk_back_wake_only:{reason}:phone_locked";
-            AppendEventLog(_lastEvent);
-            WriteStatus();
-            Win32.WakeDisplays(_powerMonitor?.Hwnd ?? IntPtr.Zero);
-            return;
-        }
-        StartUnlockAttemptLocked(reason, UnlockTrigger.WalkBack);
-    }
-
+    /// <summary>Starts an unlock through the state machine's single policy gate (walk-back, Sleep Mode exit, agent).</summary>
     private static bool StartUnlockAttemptLocked(string reason, UnlockTrigger trigger)
     {
-        if (_unlockInFlight) return false;
-        var nowUtc = DateTime.UtcNow;
-        // The phone-unlock requirement guards password entry; a wake-only attempt (no stored credential or
-        // auto-unlock off) does not need it.
-        bool willEnterPassword = _config.WalkBackAutoUnlockEnabled && CredentialVault.HasCredential() && _secret.Length == 32;
-        bool phoneUnlockOk = !willEnterPassword || PhoneUnlockRequirementMetLocked(nowUtc);
-        string? denied = UnlockDenialReason(trigger, PhoneInUnlockRangeLocked(nowUtc), AutomationActiveLocked(), _config.AgentAllowUnlock, _config.AgentUnlockRequiresProximity, phoneUnlockOk);
-        if (denied != null)
+        var intent = _sm.TryBeginUnlock(DateTime.UtcNow, reason, trigger, _config, Probes);
+        return intent != null && ApplyUnlockIntentLocked(intent.Value);
+    }
+
+    private static bool ApplyUnlockIntentLocked(PresenceIntent intent)
+    {
+        string reason = intent.Reason;
+        if (intent.Kind == PresenceIntentKind.UnlockDenied)
         {
-            _lastEvent = $"unlock_denied:{reason}:{denied}";
+            _lastEvent = $"unlock_denied:{reason}:{intent.Detail}";
             AppendEventLog(_lastEvent);
             WriteStatus();
             return false;
         }
-        _unlockInFlight = true;
-        _walkBackAwaitingPhoneUnlock = false;
-        _unlockAttemptsThisLock++;
-        int attemptNum = _unlockAttemptsThisLock;
-        _strongSince = null;
-        _strongPackets = 0;
+        int attemptNum = intent.Attempt;
         _lastEvent = $"{reason}_try{attemptNum}";
         AppendEventLog(_lastEvent);
+        if (_selfTestMode)
+        {
+            // Self-test: the attempt went through the real gate; nothing is woken or typed, nothing stays in flight.
+            _sm.FinishUnlockAttempt(DateTime.UtcNow, unlocked: true, _config);
+            return true;
+        }
         IntPtr hwnd = _powerMonitor?.Hwnd ?? IntPtr.Zero;
         WriteStatus();
 
         Win32.WakeDisplays(hwnd);
 
-        if (_config.WalkBackAutoUnlockEnabled && CredentialVault.HasCredential() && _secret.Length == 32)
+        if (intent.Flag)
         {
             var secretCopy = (byte[])_secret.Clone();
             Task.Run(async () =>
@@ -3071,20 +2844,18 @@ public static class Program
                 string lastCpLog = CredentialVault.ReadLastCpLogLine();
                 lock (Sync)
                 {
-                    _unlockInFlight = false;
+                    _sm.FinishUnlockAttempt(DateTime.UtcNow, unlocked: !stillLocked, _config);
                     _lastUnlockDetail = $"{pipeRes} (try={attemptNum}, cpLog={lastCpLog})";
                     if (!stillLocked)
                     {
                         _lastUnlockOutcome = "unlocked_ok";
                         _screenLocked = false;
-                        _unlockAttemptsThisLock = 0;
                     }
                     else
                     {
                         _lastUnlockOutcome = attemptNum >= _config.UnlockMaxRetries
                             ? $"still_locked_after_{attemptNum}_tries:{pipeRes}"
                             : $"retry_pending_try{attemptNum}:{pipeRes}";
-                        _nextUnlockRetryAt = DateTime.UtcNow.AddSeconds(_config.UnlockRetryDelaySec);
                     }
                     WriteStatus();
                 }
@@ -3093,8 +2864,7 @@ public static class Program
         else
         {
             var secretCopy = _secret.Length == 32 ? (byte[])_secret.Clone() : Array.Empty<byte>();
-            _unlockInFlight = false;
-            _unlockAttemptsThisLock = _config.UnlockMaxRetries;
+            _sm.GiveUpUnlock(_config);
             _lastUnlockOutcome = CredentialVault.HasCredential()
                 ? "auto_unlock_disabled"
                 : "wake_only_no_dpapi_cred";
@@ -3243,12 +3013,12 @@ public static class Program
         {
             var now = DateTime.UtcNow;
             long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            int ageMs = _pixelLastSeen.HasValue ? (int)(now - _pixelLastSeen.Value).TotalMilliseconds : -1;
+            int ageMs = _sm.LastSeen.HasValue ? (int)(now - _sm.LastSeen.Value).TotalMilliseconds : -1;
             double idleSec = Win32.GetIdleSeconds();
             bool paused = !_config.Enabled || (_config.PausedUntilMs > nowMs);
-            string proximityState = _sleepModeActive ? "sleep_mode"
+            string proximityState = _sm.SleepModeActive ? "sleep_mode"
                 : paused ? "paused"
-                : _wasPresentAtDesk ? "present_at_desk"
+                : _sm.WasPresentAtDesk ? "present_at_desk"
                 : "away";
 
             var root = new JsonObject
@@ -3269,10 +3039,10 @@ public static class Program
                 ["displays_asleep"] = (_powerMonitor?.DisplayState ?? 1) == 0,
                 ["display_power_state"] = _powerMonitor?.DisplayState ?? 1,
                 ["audio_muted"] = WinAudioControl.IsDefaultOutputMuted(),
-                ["sleep_mode"] = _sleepModeActive,
-                ["sleep_mode_from_remote"] = _sleepModeFromRemote,
+                ["sleep_mode"] = _sm.SleepModeActive,
+                ["sleep_mode_from_remote"] = _sm.SleepModeFromRemote,
                 ["sleep_mode_system_assertion"] = _sleepModeSystemReqHandle != IntPtr.Zero,
-                ["was_present_at_desk"] = _wasPresentAtDesk,
+                ["was_present_at_desk"] = _sm.WasPresentAtDesk,
                 ["idle_sec"] = double.IsFinite(idleSec) ? Math.Round(idleSec, 1) : -1,
                 ["cp_registered"] = CredentialVault.IsCredentialProviderRegistered(),
                 ["dpapi_credential_saved"] = CredentialVault.HasCredential(),
@@ -3280,25 +3050,25 @@ public static class Program
                 ["walk_back_wake_enabled"] = _config.WalkBackWakeEnabled,
                 ["walk_back_auto_unlock_enabled"] = _config.WalkBackAutoUnlockEnabled,
                 ["walk_back_require_phone_unlocked"] = _config.WalkBackRequirePhoneUnlocked,
-                ["walk_back_awaiting_phone_unlock"] = _walkBackAwaitingPhoneUnlock,
-                ["unlock_attempts"] = _unlockAttemptsThisLock,
+                ["walk_back_awaiting_phone_unlock"] = _sm.AwaitingPhoneUnlock,
+                ["unlock_attempts"] = _sm.UnlockAttemptsThisLock,
                 ["last_unlock_outcome"] = _lastUnlockOutcome,
                 ["last_unlock_detail"] = _lastUnlockDetail,
                 ["cp_last_log"] = CredentialVault.ReadLastCpLogLine(),
                 ["last_event"] = _lastEvent,
                 ["pixel"] = new JsonObject
                 {
-                    ["seen"] = _pixelLastSeen.HasValue,
+                    ["seen"] = _sm.LastSeen.HasValue,
                     ["age_ms"] = ageMs,
-                    ["last_rssi"] = _pixelLastRssi,
-                    ["ema_rssi"] = Math.Round(_pixelEmaRssi, 1),
-                    ["wireless_docked"] = (_pixelFlags & DPProtocol.FlagWirelessDocked) != 0,
-                    ["raw_wireless_now"] = (_pixelFlags & DPProtocol.FlagRawWireless) != 0,
-                    ["device_unlocked"] = (_pixelFlags & DPProtocol.FlagDeviceUnlocked) != 0,
-                    ["unlocked_seen_age_ms"] = _pixelUnlockedSeenAt.HasValue ? (long)(DateTime.UtcNow - _pixelUnlockedSeenAt.Value).TotalMilliseconds : -1L,
-                    ["screen_on"] = (_pixelFlags & DPProtocol.FlagScreenOn) != 0,
-                    ["sleep_mode_flag"] = (_pixelFlags & DPProtocol.FlagSleepMode) != 0,
-                    ["packets"] = _pixelPackets
+                    ["last_rssi"] = _sm.LastRssi,
+                    ["ema_rssi"] = Math.Round(_sm.EmaRssi, 1),
+                    ["wireless_docked"] = (_sm.Flags & DPProtocol.FlagWirelessDocked) != 0,
+                    ["raw_wireless_now"] = (_sm.Flags & DPProtocol.FlagRawWireless) != 0,
+                    ["device_unlocked"] = (_sm.Flags & DPProtocol.FlagDeviceUnlocked) != 0,
+                    ["unlocked_seen_age_ms"] = _sm.UnlockedSeenAt.HasValue ? (long)(DateTime.UtcNow - _sm.UnlockedSeenAt.Value).TotalMilliseconds : -1L,
+                    ["screen_on"] = (_sm.Flags & DPProtocol.FlagScreenOn) != 0,
+                    ["sleep_mode_flag"] = (_sm.Flags & DPProtocol.FlagSleepMode) != 0,
+                    ["packets"] = _sm.Packets
                 },
                 ["thresholds"] = BuildThresholdsObjectLocked(),
                 ["agent_guardrails"] = new JsonObject
@@ -3405,25 +3175,21 @@ public static class Program
                 case "get":
                     break;
                 case "enable":
-                    if (!_selfTestMode) EnterSleepModeLocked("agent_mcp");
-                    else _sleepModeActive = true;
+                    EnterSleepModeLocked("agent_mcp");
                     break;
                 case "disable":
-                    if (_lastRemoteSleepFlag == true) _localOverrideUntilRemoteClear = true;
-                    if (!_selfTestMode) ExitSleepModeLocked("agent_mcp");
-                    else _sleepModeActive = false;
+                    if (_sm.LastRemoteSleepFlag == true) _sm.LocalOverrideUntilRemoteClear = true;
+                    ExitSleepModeLocked("agent_mcp");
                     break;
                 case "toggle":
-                    if (_sleepModeActive)
+                    if (_sm.SleepModeActive)
                     {
-                        if (_lastRemoteSleepFlag == true) _localOverrideUntilRemoteClear = true;
-                        if (!_selfTestMode) ExitSleepModeLocked("agent_mcp");
-                        else _sleepModeActive = false;
+                        if (_sm.LastRemoteSleepFlag == true) _sm.LocalOverrideUntilRemoteClear = true;
+                        ExitSleepModeLocked("agent_mcp");
                     }
                     else
                     {
-                        if (!_selfTestMode) EnterSleepModeLocked("agent_mcp");
-                        else _sleepModeActive = true;
+                        EnterSleepModeLocked("agent_mcp");
                     }
                     break;
                 default:
@@ -3433,8 +3199,8 @@ public static class Program
             {
                 ["ok"] = true,
                 ["action"] = act,
-                ["sleep_mode"] = _sleepModeActive,
-                ["sleep_mode_from_remote"] = _sleepModeFromRemote,
+                ["sleep_mode"] = _sm.SleepModeActive,
+                ["sleep_mode_from_remote"] = _sm.SleepModeFromRemote,
                 ["audio_muted"] = WinAudioControl.IsDefaultOutputMuted(),
                 ["displays_asleep"] = (_powerMonitor?.DisplayState ?? 1) == 0,
                 ["last_event"] = _lastEvent
@@ -3613,7 +3379,7 @@ public static class Program
                             ["hint"] = "Agent unlock needs a fresh verified phone beacon at unlock range. agent_unlock_requires_proximity can only be changed in config.json on disk."
                         });
                     }
-                    if (!_selfTestMode && !StartUnlockAttemptLocked("agent_power_unlock", UnlockTrigger.Agent))
+                    if (!StartUnlockAttemptLocked("agent_power_unlock", UnlockTrigger.Agent))
                         return (false, new JsonObject { ["ok"] = false, ["error"] = "unlock_not_started", ["last_event"] = _lastEvent });
                     return (true, new JsonObject { ["ok"] = true, ["action"] = "unlock", ["triggered"] = true });
 
@@ -3979,7 +3745,7 @@ public static class Program
     {
         if (_selfTestMode) return;
         var now = DateTime.UtcNow;
-        int ageMs = _pixelLastSeen.HasValue ? (int)(now - _pixelLastSeen.Value).TotalMilliseconds : -1;
+        int ageMs = _sm.LastSeen.HasValue ? (int)(now - _sm.LastSeen.Value).TotalMilliseconds : -1;
         double idleSec = Win32.GetIdleSeconds();
         string nodeName = ResolveNodeName();
         var obj = new
@@ -3995,9 +3761,9 @@ public static class Program
             displays_asleep = (_powerMonitor?.DisplayState ?? 1) == 0,
             display_power_state = _powerMonitor?.DisplayState ?? 1,
             audio_muted = WinAudioControl.IsDefaultOutputMuted(),
-            sleep_mode = _sleepModeActive,
+            sleep_mode = _sm.SleepModeActive,
             sleep_mode_system_assertion = _sleepModeSystemReqHandle != IntPtr.Zero,
-            was_present_at_desk = _wasPresentAtDesk,
+            was_present_at_desk = _sm.WasPresentAtDesk,
             idle_sec = double.IsFinite(idleSec) ? Math.Round(idleSec, 1) : -1,
             cp_registered = CredentialVault.IsCredentialProviderRegistered(),
             dpapi_credential_saved = CredentialVault.HasCredential(),
@@ -4006,8 +3772,8 @@ public static class Program
             walk_back_auto_unlock_enabled = _config.WalkBackAutoUnlockEnabled,
             walk_back_require_phone_unlocked = _config.WalkBackRequirePhoneUnlocked,
             walk_back_phone_unlocked_within_sec = _config.WalkBackPhoneUnlockedWithinSec,
-            walk_back_awaiting_phone_unlock = _walkBackAwaitingPhoneUnlock,
-            unlock_attempts = _unlockAttemptsThisLock,
+            walk_back_awaiting_phone_unlock = _sm.AwaitingPhoneUnlock,
+            unlock_attempts = _sm.UnlockAttemptsThisLock,
             last_unlock_outcome = _lastUnlockOutcome,
             last_unlock_detail = _lastUnlockDetail,
             cp_last_log = CredentialVault.ReadLastCpLogLine(),
@@ -4015,17 +3781,17 @@ public static class Program
             mcp_port = _agentServer?.Port ?? GetEffectiveMcpPort(),
             pixel = new
             {
-                seen = _pixelLastSeen.HasValue,
+                seen = _sm.LastSeen.HasValue,
                 age_ms = ageMs,
-                last_rssi = _pixelLastRssi,
-                ema_rssi = Math.Round(_pixelEmaRssi, 1),
-                wireless_docked = (_pixelFlags & DPProtocol.FlagWirelessDocked) != 0,
-                raw_wireless_now = (_pixelFlags & DPProtocol.FlagRawWireless) != 0,
-                device_unlocked = (_pixelFlags & DPProtocol.FlagDeviceUnlocked) != 0,
-                unlocked_seen_age_ms = _pixelUnlockedSeenAt.HasValue ? (long)(now - _pixelUnlockedSeenAt.Value).TotalMilliseconds : -1L,
-                screen_on = (_pixelFlags & DPProtocol.FlagScreenOn) != 0,
-                sleep_mode_flag = (_pixelFlags & DPProtocol.FlagSleepMode) != 0,
-                packets = _pixelPackets
+                last_rssi = _sm.LastRssi,
+                ema_rssi = Math.Round(_sm.EmaRssi, 1),
+                wireless_docked = (_sm.Flags & DPProtocol.FlagWirelessDocked) != 0,
+                raw_wireless_now = (_sm.Flags & DPProtocol.FlagRawWireless) != 0,
+                device_unlocked = (_sm.Flags & DPProtocol.FlagDeviceUnlocked) != 0,
+                unlocked_seen_age_ms = _sm.UnlockedSeenAt.HasValue ? (long)(now - _sm.UnlockedSeenAt.Value).TotalMilliseconds : -1L,
+                screen_on = (_sm.Flags & DPProtocol.FlagScreenOn) != 0,
+                sleep_mode_flag = (_sm.Flags & DPProtocol.FlagSleepMode) != 0,
+                packets = _sm.Packets
             },
             thresholds = new
             {
@@ -4050,7 +3816,7 @@ public static class Program
             var json = JsonSerializer.Serialize(obj, new JsonSerializerOptions { WriteIndented = true });
             WriteAllTextAtomic(StatusPath, json);
 
-            string fp = $"{_config.Enabled}|{_config.PausedUntilMs}|{_screenLocked}|{_powerMonitor?.DisplayState ?? 1}|{_sleepModeActive}|{_wasPresentAtDesk}|{_lastEvent}|{_pixelFlags}";
+            string fp = $"{_config.Enabled}|{_config.PausedUntilMs}|{_screenLocked}|{_powerMonitor?.DisplayState ?? 1}|{_sm.SleepModeActive}|{_sm.WasPresentAtDesk}|{_lastEvent}|{_sm.Flags}";
             if (!string.Equals(fp, _lastSseFingerprint, StringComparison.Ordinal))
             {
                 _lastSseFingerprint = fp;
