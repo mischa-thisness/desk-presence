@@ -21,11 +21,16 @@ python3 -m py_compile mcp/desk_presence_mcp.py
 python3 mcp/desk_presence_mcp.py --self-test
 ```
 
-### Windows (.NET 8 + MSVC C++20)
+### Windows (.NET 10 + MSVC C++20)
 ```powershell
-dotnet build windows\DeskPresenceService\DeskPresenceService.csproj -c Release
-.\windows\DeskPresenceService\bin\Release\net8.0-windows10.0.22621.0\DeskPresenceService.exe --self-test
+dotnet restore windows\DeskPresenceService\DeskPresenceService.csproj -r win-x64 --locked-mode
+dotnet build windows\DeskPresenceService\DeskPresenceService.csproj -c Release --no-restore
+.\windows\DeskPresenceService\bin\Release\net10.0-windows10.0.22621.0\DeskPresenceService.exe --self-test
 ```
+The SDK is pinned by `global.json` (10.0.1xx or a later 10.0 feature band) and NuGet packages by
+`windows/DeskPresenceService/packages.lock.json`; CI restores with `--locked-mode`. After changing a
+`PackageReference`, run `dotnet restore windows\DeskPresenceService\DeskPresenceService.csproj -r win-x64 --force-evaluate`
+and commit the updated lock file.
 
 ### Windows Credential Provider E2E harness (`tests/windows/TestDeskPresenceCP.cpp`)
 CI runs this harness on a throwaway runner. It only accepts a **test build** of the DLL,

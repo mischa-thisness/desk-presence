@@ -1,0 +1,19 @@
+version: 2
+updates:
+  - package-ecosystem: nuget
+    directory: /windows/DeskPresenceService
+    schedule:
+      interval: weekly
+    groups:
+      dotnet-runtime-packages:
+        patterns:
+          - "Microsoft.*"
+          - "System.*"
+    ignore:
+      # Stay on the .NET 10 LTS line; a major retarget is a deliberate change, not a bot bump.
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

@@ -24,7 +24,7 @@ Licensed under the [MIT License](LICENSE).
 ## Highlights
 
 - **AI-Native / Full MCP Controllability (Zero Dependencies):**
-  - **Embedded Streamable HTTP MCP (`http://127.0.0.1:18431/mcp`):** Built directly into both macOS `DeskPresence.app` (Swift POSIX sockets) and Windows `DeskPresenceService.exe` (C# `.NET 8`) — connect Claude Code, Cursor, Antigravity, Codex, VS Code, Windsurf, or OpenAI Agents with zero extra installs.
+  - **Embedded Streamable HTTP MCP (`http://127.0.0.1:18431/mcp`):** Built directly into both macOS `DeskPresence.app` (Swift POSIX sockets) and Windows `DeskPresenceService.exe` (C# `.NET 10`) — connect Claude Code, Cursor, Antigravity, Codex, VS Code, Windsurf, or OpenAI Agents with zero extra installs.
   - **Universal Stdio & Standalone HTTP MCP (`mcp/desk_presence_mcp.py`):** Pure Python 3.9+ stdlib (zero pip packages) supporting fast-path proxy to `:18431/mcp`, full offline config/IPC/HMAC fallback, `--http` mode, `--print-config`, and isolated `--self-test`.
   - **10 Intent-Shaped Tools + 4 Live Resources + 3 Prompts:** Full read/write control over live proximity telemetry, transition logs, Bedtime Sleep Mode, timed pause/resume, RSSI hysteresis calibration, peer management, cryptographic BLE frame verification, sanitized config, diagnostics, and strictly gated power actions.
   - **Local REST API v1 + OpenAPI 3.1 + Live SSE Events:** `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` real-time SSE stream, plus repo-root [llms.txt](llms.txt), [AGENTS.md](AGENTS.md), and portable [skills/desk-presence/SKILL.md](skills/desk-presence/SKILL.md).
@@ -165,9 +165,9 @@ desk-presence/
 │   │   ├── Protocol.cs                # 15B BLE + named-pipe HMAC-SHA256 protocol
 │   │   ├── AgentServer.cs             # Embedded Streamable HTTP MCP/REST/OpenAPI/SSE (:18431)
 │   │   ├── PresenceStateMachine.cs    # Walk-away / walk-back / Sleep Mode decisions (no OS calls)
-│   │   └── Program.cs                 # .NET 8 WinRT BLE daemon, CoreAudio, Win32 power monitor & CLI
+│   │   └── Program.cs                 # .NET 10 WinRT BLE daemon, CoreAudio, Win32 power monitor & CLI
 │   ├── DeskPresenceCP/                # C++20 COM Credential Provider V2 (CPUS_UNLOCK_WORKSTATION + CPUS_LOGON)
-│   ├── build.ps1                      # Builds .NET 8 service + MSVC C++20 Credential Provider DLL
+│   ├── build.ps1                      # Builds .NET 10 service + MSVC C++20 Credential Provider DLL
 │   ├── register-cp.ps1                # Registers CP V2 & installs elevated \DeskPresence task
 │   └── unregister-cp.ps1              # Cleanly removes CP V2, task & DPAPI credential
 ├── mcp/
@@ -242,7 +242,7 @@ desk-presence --diagnose
 Optional hands-free unlock setup (zero PAM/authdb changes): grant `/Applications/DeskPresence.app` Accessibility access (`desk-presence --request-accessibility`) and save your verified login password in Keychain (`desk-presence --set-unlock-password`).
 
 #### Windows 11 (`win-workstation`)
-Requires Windows 11 (x64), [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0), and Visual Studio 2022 C++ Build Tools:
+Requires Windows 11 (x64), [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) (10.0.100 or a later 10.0 feature band, pinned by `global.json`), and Visual Studio 2022 C++ Build Tools:
 ```powershell
 # 1) Build DeskPresenceService.exe + DeskPresenceCP.dll
 powershell -ExecutionPolicy Bypass -File .\windows\build.ps1
@@ -257,6 +257,8 @@ powershell -ExecutionPolicy Bypass -File .\windows\register-cp.ps1
 .\windows\publish\service\DeskPresenceService.exe --set-unlock-password
 ```
 Uninstall cleanly at any time with `powershell -ExecutionPolicy Bypass -File .\windows\unregister-cp.ps1`.
+
+**Upgrading an existing .NET 8 install:** .NET 8 left support on 10 Nov 2026, so the service now targets .NET 10 (LTS). Install the .NET 10 SDK (it includes the .NET 10 runtime the `\DeskPresence` task needs), stop the task (`Stop-ScheduledTask -TaskName DeskPresence` in an Admin PowerShell), re-run `build.ps1`, then re-run `register-cp.ps1`. Config, `secret.hex`, `agent_token` and the DPAPI credential are unchanged.
 
 ---
 

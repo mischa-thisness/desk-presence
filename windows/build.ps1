@@ -1,7 +1,7 @@
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 
-Write-Host "==> 1) Building DeskPresenceService (.NET 8 WinRT BLE daemon + embedded MCP/REST/SSE)"
+Write-Host "==> 1) Building DeskPresenceService (.NET 10 WinRT BLE daemon + embedded MCP/REST/SSE)"
 dotnet publish "$Root\DeskPresenceService\DeskPresenceService.csproj" `
     -c Release -r win-x64 --no-self-contained `
     -o "$Root\publish\service"
