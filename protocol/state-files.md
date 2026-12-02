@@ -52,6 +52,9 @@ Rules for writers:
    daemons keep the last good configuration in memory, log `config_parse_error` to `events.log`, report
    `config_parse_error` under `issues` in `presence_diagnostics`, and return `config_parse_error` from
    every mutating API call until the file parses again. CLI `--pause`/`--resume` exit with status 1.
+   A daemon that starts on a broken file has no last good configuration, so it fails closed: it runs on
+   the defaults with `agent_mcp_enabled`, `agent_allow_lock`, `agent_allow_unlock`,
+   `walk_back_auto_unlock_enabled` and `sleep_mode_auto_unlock_on_wake` set to `false`.
    The Python fallback keeps no configuration between calls, so it fails closed instead: until the file
    parses, it reads `agent_mcp_enabled`, `agent_allow_lock` and `agent_allow_unlock` as `false` rather
    than falling back to its defaults.

@@ -208,6 +208,19 @@ struct DeskConfig: Codable {
 
     init() {}
 
+    /// The config used while config.json exists but has never parsed in this process (for example a typo
+    /// followed by a login restart): defaults with agent access and password entry switched off, so a broken
+    /// file can never re-enable a kill switch, agent lock/unlock or auto-unlock the user turned off.
+    static func failClosed() -> DeskConfig {
+        var cfg = DeskConfig()
+        cfg.agentMcpEnabled = false
+        cfg.agentAllowLock = false
+        cfg.agentAllowUnlock = false
+        cfg.walkBackAutoUnlockEnabled = false
+        cfg.sleepModeAutoUnlockOnWake = false
+        return cfg
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: DynamicCodingKey.self)
         var map: [String: DynamicCodingKey] = [:]
@@ -1083,6 +1096,9 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
     private var configLastMtime: Date? = nil
     // Set while config.json on disk cannot be parsed; the daemon keeps running on the last good config.
     fileprivate var configParseError: String? = nil
+    // True once config.json has parsed (or was created from defaults) in this process. Until then a parse
+    // failure has no last good config to keep, so the daemon runs on DeskConfig.failClosed(), never on defaults.
+    fileprivate var configLoadedOnce: Bool = false
     private var activityToken: NSObjectProtocol? = nil
     private var agentServer: DeskPresenceAgentServer? = nil
     private var lastSseFingerprint: String = ""
@@ -1424,13 +1440,17 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             let mtime = (try? fm.attributesOfItem(atPath: p)[.modificationDate]) as? Date
             if !force, let m = mtime, m == configLastMtime { return }
             // Unreadable right now (editor mid-save): keep the current config and retry on the next tick.
-            guard let data = fm.contents(atPath: p) else { return }
+            guard let data = fm.contents(atPath: p) else {
+                if !configLoadedOnce { config = DeskConfig.failClosed() }
+                return
+            }
             configLastMtime = mtime
             applyLoadedConfigData(data)
         } else {
             if let data = try? DPStateFiles.encoder().encode(config) {
                 try? DPStateFiles.writeAtomic(data, toPath: p)
                 configLastMtime = (try? fm.attributesOfItem(atPath: p)[.modificationDate]) as? Date
+                configLoadedOnce = true
             }
         }
     }
@@ -1443,12 +1463,14 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         if let obj = try? JSONSerialization.jsonObject(with: clean), obj is [String: Any],
            let cfg = try? JSONDecoder().decode(DeskConfig.self, from: clean) {
             config = cfg
+            configLoadedOnce = true
             if configParseError != nil {
                 configParseError = nil
                 appendEventLog("config_parse_recovered")
             }
             return true
         }
+        if !configLoadedOnce { config = DeskConfig.failClosed() }
         configParseError = "invalid JSON or not a JSON object"
         appendEventLog("config_parse_error")
         return false
@@ -1458,7 +1480,12 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
     /// platform), so the live config never diverges from a file the user is fixing.
     private func refuseIfConfigUnparseableLocked() -> [String: Any]? {
         if selfTestMode { return nil }
-        guard let problem = DPStateFiles.configFileProblem(atPath: configDir + "/config.json") else { return nil }
+        guard let problem = DPStateFiles.configFileProblem(atPath: configDir + "/config.json") else {
+            // The file may have been fixed since the last tick: adopt it before mutating, so the save that
+            // follows merges into the user's fixed values, not the last good (or fail-closed) config.
+            loadOrInitConfig(force: false)
+            return nil
+        }
         if problem != "config_unreadable" { configParseError = problem }
         return [
             "ok": false,
@@ -1948,6 +1975,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             // The agent handlers run the real state machine; its OS probes are scripted, never the live system.
             self.probes = SelfTestPresenceProbes()
             self.config = testCfg
+            self.configLoadedOnce = true
             self.secret = testSecret
         }
     }
@@ -3215,6 +3243,15 @@ func runSelfTest() -> Int32 {
         let probeOk: Bool = DPStateFiles.configFileProblem(atPath: probePath) == nil
         expect(!badApplied && keptLastGood && parseFlagged && bomApplied && bomNodeName && parseCleared && probeBad && probeOk,
                "Unparseable config.json keeps the last good config, is reported, and is detected before any save")
+        // Cold start on a broken file (no last good config yet): fail closed, never permissive defaults.
+        testDaemon.configLoadedOnce = false
+        let coldBad: Bool = testDaemon.applyLoadedConfigData(Data(brokenJson.utf8))
+        let coldCfg: [String: Any] = testDaemon.getSanitizedConfigDict()
+        let coldClosed: Bool = ["agent_mcp_enabled", "agent_allow_lock", "agent_allow_unlock",
+                                "walk_back_auto_unlock_enabled", "sleep_mode_auto_unlock_on_wake"]
+            .allSatisfy { (coldCfg[$0] as? Bool) == false }
+        expect(!coldBad && coldClosed && testDaemon.configParseError != nil,
+               "Unparseable config.json at startup fails closed: agent access, agent lock/unlock and auto-unlock stay off")
         testDaemon.configureForSelfTest(config: testCfg, secret: sec)
     }
 

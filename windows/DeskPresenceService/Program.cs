@@ -902,6 +902,9 @@ public static class Program
     private static DateTime _configLastWriteUtc = DateTime.MinValue;
     // Set while config.json on disk cannot be parsed; the daemon keeps running on the last good config.
     private static string? _configParseError;
+    // True once config.json has parsed (or was created from defaults) in this process. Until then a parse
+    // failure has no last good config to keep, so the daemon runs on FailClosedConfig(), never on defaults.
+    private static bool _configLoadedOnce;
     private static DateTime _sleepStateLastWriteUtc = DateTime.MinValue;
     private static AgentServer? _agentServer;
     private static string _lastSseFingerprint = "";
@@ -1418,12 +1421,14 @@ public static class Program
             var lastGood = DeserializeConfigFlexible("""{"node_name":"last-good","agent_mcp_enabled":false,"agent_allow_lock":false}""");
             var prevCfg = _config;
             var prevErr = _configParseError;
+            bool prevLoadedOnce = _configLoadedOnce;
             bool prevSelfTest = _selfTestMode;
             string probe = Path.Combine(Path.GetTempPath(), "desk-presence-selftest-cfg-" + Guid.NewGuid().ToString("N") + ".json");
             _selfTestMode = true;
             try
             {
                 _config = lastGood;
+                _configLoadedOnce = true;
                 bool badApplied = ApplyLoadedConfigText("{\"node_name\":\"typo\",}");
                 bool keptLastGood = !badApplied && ReferenceEquals(_config, lastGood) && _configParseError != null;
                 File.WriteAllText(probe, "{\"node_name\":\"typo\",}");
@@ -1435,11 +1440,20 @@ public static class Program
                 bool recovered = ApplyLoadedConfigText("{\"node_name\":\"fixed\"}") && _config.NodeName == "fixed" && _configParseError == null;
                 Expect(keptLastGood && trailingComma != null && notObject != null && fine == null && recovered,
                     "Unparseable config.json keeps the last good config, is reported, and is detected before any save");
+
+                // Cold start on a broken file (no last good config yet): fail closed, never permissive defaults.
+                _configLoadedOnce = false;
+                _config = new DeskConfig();
+                bool coldBad = ApplyLoadedConfigText("{\"agent_mcp_enabled\":false,}");
+                Expect(!coldBad && !_config.AgentMcpEnabled && !_config.AgentAllowLock && !_config.AgentAllowUnlock
+                       && !_config.WalkBackAutoUnlockEnabled && !_config.SleepModeAutoUnlockOnWake && _configParseError != null,
+                    "Unparseable config.json at startup fails closed: agent access, agent lock/unlock and auto-unlock stay off");
             }
             finally
             {
                 _config = prevCfg;
                 _configParseError = prevErr;
+                _configLoadedOnce = prevLoadedOnce;
                 _selfTestMode = prevSelfTest;
                 try { File.Delete(probe); } catch { }
             }
@@ -1976,13 +1990,28 @@ public static class Program
             {
                 // Transient (an editor holding the file, a sharing violation): keep the current config and
                 // retry on the next tick. Never fall through to SaveConfig, which would overwrite the file.
+                if (!_configLoadedOnce) _config = FailClosedConfig();
                 return;
             }
             _configLastWriteUtc = mtime;
             ApplyLoadedConfigText(text);
             return;
         }
-        SaveConfig();
+        if (SaveConfig()) _configLoadedOnce = true;
+    }
+
+    /// <summary>The config used while config.json exists but has never parsed in this process (for example a
+    /// typo followed by a logon restart): defaults with agent access and password entry switched off, so a
+    /// broken file can never re-enable a kill switch, agent lock/unlock or auto-unlock the user turned off.</summary>
+    internal static DeskConfig FailClosedConfig()
+    {
+        var cfg = new DeskConfig();
+        cfg.AgentMcpEnabled = false;
+        cfg.AgentAllowLock = false;
+        cfg.AgentAllowUnlock = false;
+        cfg.WalkBackAutoUnlockEnabled = false;
+        cfg.SleepModeAutoUnlockOnWake = false;
+        return cfg;
     }
 
     /// <summary>Adopts freshly read config.json text. On a parse failure the last good config stays live
@@ -1992,6 +2021,7 @@ public static class Program
         if (TryDeserializeConfig(text, out var cfg, out var err))
         {
             _config = cfg;
+            _configLoadedOnce = true;
             if (_configParseError != null)
             {
                 _configParseError = null;
@@ -1999,6 +2029,7 @@ public static class Program
             }
             return true;
         }
+        if (!_configLoadedOnce) _config = FailClosedConfig();
         _configParseError = err;
         AppendEventLog($"config_parse_error:{err}");
         return false;
@@ -2020,7 +2051,13 @@ public static class Program
     {
         if (_selfTestMode) return null;
         string? err = ConfigFileProblem(ConfigPath);
-        if (err == null) return null;
+        if (err == null)
+        {
+            // The file may have been fixed since the last tick: adopt it before mutating, so the save that
+            // follows merges into the user's fixed values, not the last good (or fail-closed) config.
+            LoadOrInitConfig(force: false);
+            return null;
+        }
         if (err != "config_unreadable") _configParseError = err;
         return new JsonObject
         {
