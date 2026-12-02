@@ -164,7 +164,7 @@ desk-presence/
 │   │   ├── Protocol.cs                # 15B BLE + named-pipe HMAC-SHA256 protocol
 │   │   ├── AgentServer.cs             # Embedded Streamable HTTP MCP/REST/OpenAPI/SSE (:18431)
 │   │   └── Program.cs                 # .NET 8 WinRT BLE daemon, CoreAudio, Win32 power monitor & CLI
-│   ├── DeskPresenceCP/                # C++20 COM Credential Provider V2 (CPUS_UNLOCK_WORKSTATION)
+│   ├── DeskPresenceCP/                # C++20 COM Credential Provider V2 (CPUS_UNLOCK_WORKSTATION + CPUS_LOGON)
 │   ├── build.ps1                      # Builds .NET 8 service + MSVC C++20 Credential Provider DLL
 │   ├── register-cp.ps1                # Registers CP V2 & installs elevated \DeskPresence task
 │   └── unregister-cp.ps1              # Cleanly removes CP V2, task & DPAPI credential

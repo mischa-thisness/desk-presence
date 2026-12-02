@@ -86,7 +86,7 @@ private:
 
 class MockUserArray final : public ICredentialProviderUserArray {
 public:
-    explicit MockUserArray(std::wstring sid) : m_ref(1), m_sid(std::move(sid)) {}
+    explicit MockUserArray(std::vector<std::wstring> sids) : m_ref(1), m_sids(std::move(sids)) {}
     IFACEMETHODIMP_(ULONG) AddRef() override { return ++m_ref; }
     IFACEMETHODIMP_(ULONG) Release() override {
         long r = --m_ref;
@@ -109,17 +109,17 @@ public:
         return S_OK;
     }
     IFACEMETHODIMP GetCount(DWORD* userCount) override {
-        *userCount = 1;
+        *userCount = static_cast<DWORD>(m_sids.size());
         return S_OK;
     }
     IFACEMETHODIMP GetAt(DWORD idx, ICredentialProviderUser** user) override {
-        if (idx != 0 || !user) return E_INVALIDARG;
-        *user = new MockUser(m_sid);
+        if (idx >= m_sids.size() || !user) return E_INVALIDARG;
+        *user = new MockUser(m_sids[idx]);
         return S_OK;
     }
 private:
     std::atomic<long> m_ref;
-    std::wstring m_sid;
+    std::vector<std::wstring> m_sids;
 };
 
 class MockEvents final : public ICredentialProviderEvents {
@@ -214,11 +214,54 @@ static std::string SendPipe(const std::string& payload) {
     return out;
 }
 
-static std::wstring ReadRelativeUnicode(const BYTE* base, const UNICODE_STRING& u) {
+static std::wstring ReadRelativeUnicode(const BYTE* base, size_t cb, const UNICODE_STRING& u) {
     if (u.Length == 0 || u.Buffer == nullptr) return {};
     size_t offset = reinterpret_cast<size_t>(u.Buffer);
+    if (offset > cb || u.Length > cb - offset) return L"<out of bounds>";
     const wchar_t* ptr = reinterpret_cast<const wchar_t*>(base + offset);
     return std::wstring(ptr, u.Length / sizeof(wchar_t));
+}
+
+static size_t PackedStringBytes(const std::wstring& s) {
+    return s.empty() ? 0 : (s.size() + 1) * sizeof(wchar_t);
+}
+
+// Checks an LSA logon serialization the way LSA consumes it: the MessageType, the exact
+// blob size (header + NUL-terminated domain/user/password) and that every relative
+// UNICODE_STRING offset is laid out back to back after the header and decodes exactly.
+static void CheckKerbSerialization(const CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION& cpcs,
+                                   KERB_LOGON_SUBMIT_TYPE expectedType, size_t headerSize,
+                                   const std::string& label,
+                                   const std::wstring& dom, const std::wstring& usr, const std::wstring& pass) {
+    const BYTE* base = cpcs.rgbSerialization;
+    const size_t cb = cpcs.cbSerialization;
+    const size_t expectedCb = headerSize + PackedStringBytes(dom) + PackedStringBytes(usr) + PackedStringBytes(pass);
+    Expect(cb == expectedCb, (label + " cbSerialization == sizeof(header) + NUL-terminated string bytes").c_str());
+    if (base == nullptr || cb < sizeof(KERB_INTERACTIVE_LOGON)) return;
+
+    // KERB_INTERACTIVE_UNLOCK_LOGON starts with a KERB_INTERACTIVE_LOGON, so this view is valid for both.
+    const auto* pLogon = reinterpret_cast<const KERB_INTERACTIVE_LOGON*>(base);
+    Expect(pLogon->MessageType == expectedType, (label + " MessageType matches usage scenario").c_str());
+
+    const size_t domOff  = headerSize;
+    const size_t usrOff  = domOff + PackedStringBytes(dom);
+    const size_t passOff = usrOff + PackedStringBytes(usr);
+    Expect(reinterpret_cast<size_t>(pLogon->LogonDomainName.Buffer) == domOff
+           && reinterpret_cast<size_t>(pLogon->UserName.Buffer) == usrOff
+           && reinterpret_cast<size_t>(pLogon->Password.Buffer) == passOff,
+           (label + " relative Buffer offsets follow the header back to back").c_str());
+    Expect(pLogon->LogonDomainName.Length == dom.size() * sizeof(wchar_t)
+           && pLogon->UserName.Length == usr.size() * sizeof(wchar_t)
+           && pLogon->Password.Length == pass.size() * sizeof(wchar_t)
+           && pLogon->Password.MaximumLength == pass.size() * sizeof(wchar_t) + sizeof(wchar_t),
+           (label + " UNICODE_STRING Length/MaximumLength").c_str());
+
+    std::wstring gotDom  = ReadRelativeUnicode(base, cb, pLogon->LogonDomainName);
+    std::wstring gotUsr  = ReadRelativeUnicode(base, cb, pLogon->UserName);
+    std::wstring gotPass = ReadRelativeUnicode(base, cb, pLogon->Password);
+    Expect(gotDom == dom && gotUsr == usr && gotPass == pass,
+           (label + " relative LSA UNICODE_STRING offsets decode to exact domain/user/password").c_str());
+    if (!gotPass.empty()) SecureZeroMemory(&gotPass[0], gotPass.size() * sizeof(wchar_t));
 }
 
 static std::wstring g_testDir;
@@ -344,12 +387,14 @@ int wmain(int argc, wchar_t** argv) {
     hr = pProv->QueryInterface(__uuidof(ICredentialProviderSetUserArray), reinterpret_cast<void**>(&pSetUsers));
     Expect(SUCCEEDED(hr) && pSetUsers != nullptr, "QueryInterface(ICredentialProviderSetUserArray) [V2]");
 
-    // Scenario checks: must reject CPUS_CREDUI/CPUS_CHANGE_PASSWORD and accept CPUS_LOGON + CPUS_UNLOCK_WORKSTATION
+    // Scenario checks: must reject CPUS_CREDUI/CPUS_CHANGE_PASSWORD and accept CPUS_LOGON + CPUS_UNLOCK_WORKSTATION.
+    // This pass ends in CPUS_UNLOCK_WORKSTATION; pass 2 below covers a provider that stays in CPUS_LOGON.
     Expect(pProv->SetUsageScenario(CPUS_CREDUI, 0) == E_NOTIMPL, "Rejects CPUS_CREDUI (leaves UAC/CredUI untouched)");
+    Expect(pProv->SetUsageScenario(CPUS_CHANGE_PASSWORD, 0) == E_NOTIMPL, "Rejects CPUS_CHANGE_PASSWORD");
     Expect(SUCCEEDED(pProv->SetUsageScenario(CPUS_LOGON, 0)), "Accepts CPUS_LOGON (Windows 10/11 Fast User Switching lock screen)");
     Expect(SUCCEEDED(pProv->SetUsageScenario(CPUS_UNLOCK_WORKSTATION, 0)), "Accepts CPUS_UNLOCK_WORKSTATION");
 
-    auto* mockUsers = new MockUserArray(testSid);
+    auto* mockUsers = new MockUserArray({ testSid });
     Expect(SUCCEEDED(pSetUsers->SetUserArray(mockUsers)), "SetUserArray(mock user SID)");
     mockUsers->Release();
 
@@ -410,13 +455,8 @@ int wmain(int argc, wchar_t** argv) {
            "GetSerialization returns packed KERB_INTERACTIVE_UNLOCK_LOGON");
 
     if (cpcs.rgbSerialization) {
-        const auto* pUnlock = reinterpret_cast<const KERB_INTERACTIVE_UNLOCK_LOGON*>(cpcs.rgbSerialization);
-        Expect(pUnlock->Logon.MessageType == KerbWorkstationUnlockLogon, "MessageType == KerbWorkstationUnlockLogon");
-        std::wstring dom  = ReadRelativeUnicode(cpcs.rgbSerialization, pUnlock->Logon.LogonDomainName);
-        std::wstring usr  = ReadRelativeUnicode(cpcs.rgbSerialization, pUnlock->Logon.UserName);
-        std::wstring pass = ReadRelativeUnicode(cpcs.rgbSerialization, pUnlock->Logon.Password);
-        Expect(dom == testDomain && usr == testUser && pass == testPass,
-               "Relative LSA UNICODE_STRING offsets decode to exact domain/user/password");
+        CheckKerbSerialization(cpcs, KerbWorkstationUnlockLogon, sizeof(KERB_INTERACTIVE_UNLOCK_LOGON),
+                               "[UNLOCK_WORKSTATION] KerbWorkstationUnlockLogon:", testDomain, testUser, testPass);
         SecureZeroMemory(cpcs.rgbSerialization, cpcs.cbSerialization);
         CoTaskMemFree(cpcs.rgbSerialization);
     }
@@ -446,6 +486,86 @@ int wmain(int argc, wchar_t** argv) {
     mockEvents->Release();
     pSetUsers->Release();
     pProv->Release();
+
+    // --- Pass 2: CPUS_LOGON (Windows 10/11 lock screen when Fast User Switching is on) ---
+    // A fresh provider that stays in CPUS_LOGON must pack a plain KERB_INTERACTIVE_LOGON
+    // (MessageType KerbInteractiveLogon). The user array lists another account first, so
+    // the tile must be bound to the SID stored with the credential, not to index 0.
+    {
+        Sleep(1100); // fresh pipe timestamp, distinct from pass 1's UNLOCK command
+        const std::wstring otherSid = L"S-1-5-21-111111111-222222222-333333333-1002";
+
+        ICredentialProvider* pProvLogon = nullptr;
+        hr = pFactory->CreateInstance(nullptr, __uuidof(ICredentialProvider), reinterpret_cast<void**>(&pProvLogon));
+        Expect(SUCCEEDED(hr) && pProvLogon != nullptr, "[LOGON] CreateInstance(ICredentialProvider)");
+        if (pProvLogon) {
+            Expect(SUCCEEDED(pProvLogon->SetUsageScenario(CPUS_LOGON, 0)), "[LOGON] SetUsageScenario(CPUS_LOGON)");
+
+            ICredentialProviderSetUserArray* pSetUsersLogon = nullptr;
+            hr = pProvLogon->QueryInterface(__uuidof(ICredentialProviderSetUserArray), reinterpret_cast<void**>(&pSetUsersLogon));
+            Expect(SUCCEEDED(hr) && pSetUsersLogon != nullptr, "[LOGON] QueryInterface(ICredentialProviderSetUserArray)");
+            if (pSetUsersLogon) {
+                auto* logonUsers = new MockUserArray({ otherSid, testSid });
+                Expect(SUCCEEDED(pSetUsersLogon->SetUserArray(logonUsers)), "[LOGON] SetUserArray(two user SIDs)");
+                logonUsers->Release();
+            }
+
+            auto* logonEvents = new MockEvents();
+            const UINT_PTR kCtxLogon = 0x4302;
+            Expect(SUCCEEDED(pProvLogon->Advise(logonEvents, kCtxLogon)), "[LOGON] Advise() starts pipe thread");
+
+            std::string logonReply = SendPipe(SignPipeCommand(secretBytes, "UNLOCK"));
+            Expect(logonReply == "OK_TRIGGERED", "[LOGON] Pipe handles signed DP1-UNLOCK (OK_TRIGGERED)");
+            Expect(logonEvents->WaitForChanged(2000) && logonEvents->LastContext() == kCtxLogon,
+                   "[LOGON] CredentialsChanged(upAdviseContext) callback fired");
+
+            DWORD lcnt = 99, ldef = 99;
+            BOOL lauto = FALSE;
+            Expect(SUCCEEDED(pProvLogon->GetCredentialCount(&lcnt, &ldef, &lauto))
+                   && lcnt == 1 && ldef == 0 && lauto == TRUE,
+                   "[LOGON] GetCredentialCount returns count=1 default=0 autoLogon=TRUE");
+
+            ICredentialProviderCredential* pLogonCred = nullptr;
+            Expect(SUCCEEDED(pProvLogon->GetCredentialAt(0, &pLogonCred)) && pLogonCred != nullptr,
+                   "[LOGON] GetCredentialAt(0)");
+            ICredentialProviderCredential2* pLogonCred2 = nullptr;
+            if (pLogonCred) {
+                pLogonCred->QueryInterface(__uuidof(ICredentialProviderCredential2), reinterpret_cast<void**>(&pLogonCred2));
+            }
+            Expect(pLogonCred2 != nullptr, "[LOGON] QueryInterface(ICredentialProviderCredential2)");
+            if (pLogonCred2) {
+                PWSTR logonSid = nullptr;
+                hr = pLogonCred2->GetUserSid(&logonSid);
+                Expect(SUCCEEDED(hr) && logonSid != nullptr && testSid == logonSid,
+                       "[LOGON] GetUserSid picks the stored SID, not the first user in the array");
+                if (logonSid) CoTaskMemFree(logonSid);
+
+                CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESPONSE lgsr = CPGSR_NO_CREDENTIAL_NOT_FINISHED;
+                CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION lcs{};
+                PWSTR lText = nullptr;
+                CREDENTIAL_PROVIDER_STATUS_ICON lIcon = CPSI_NONE;
+                hr = pLogonCred2->GetSerialization(&lgsr, &lcs, &lText, &lIcon);
+                Expect(SUCCEEDED(hr) && lgsr == CPGSR_RETURN_CREDENTIAL_FINISHED
+                       && lcs.clsidCredentialProvider == CLSID_DeskPresenceCP
+                       && lcs.rgbSerialization != nullptr,
+                       "[LOGON] GetSerialization returns a packed credential");
+                if (lcs.rgbSerialization) {
+                    CheckKerbSerialization(lcs, KerbInteractiveLogon, sizeof(KERB_INTERACTIVE_LOGON),
+                                           "[LOGON] KerbInteractiveLogon:", testDomain, testUser, testPass);
+                    SecureZeroMemory(lcs.rgbSerialization, lcs.cbSerialization);
+                    CoTaskMemFree(lcs.rgbSerialization);
+                }
+                pLogonCred2->Release();
+            }
+            if (pLogonCred) pLogonCred->Release();
+
+            Expect(SUCCEEDED(pProvLogon->UnAdvise()), "[LOGON] UnAdvise() cleanly stops pipe listener");
+            logonEvents->Release();
+            if (pSetUsersLogon) pSetUsersLogon->Release();
+            pProvLogon->Release();
+        }
+    }
+
     pFactory->Release();
     Expect(fnCanUnload() == S_OK, "DllCanUnloadNow() == S_OK (zero COM refcount leaks)");
 
