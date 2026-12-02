@@ -1,6 +1,12 @@
 // TestDeskPresenceCP.cpp — Real Windows COM + DPAPI + ACL Named Pipe + LSA Serialization
 // end-to-end test harness for DeskPresenceCP.dll (Credential Provider V2).
 // Exercises the exact LogonUI.exe COM call sequence against the compiled DLL.
+//
+// The DLL under test MUST be built with /DDESKPRESENCE_CP_TEST_HOOKS. The harness then
+// points it at a private temp directory and a unique pipe name through
+// DESKPRESENCE_CP_TEST_DATA_DIR / DESKPRESENCE_CP_TEST_PIPE_NAME, so it never reads or
+// writes C:\ProgramData\DeskPresence or \\.\pipe\DeskPresenceCP of a live install.
+// Against a production DLL (no test hooks) it refuses to run and exits with code 2.
 
 #define WIN32_LEAN_AND_MEAN
 #define SECURITY_WIN32
@@ -12,6 +18,7 @@
 #include <sspi.h>
 #include <wincrypt.h>
 #include <bcrypt.h>
+#include <sddl.h>
 
 #include <atomic>
 #include <cstdint>
@@ -181,10 +188,12 @@ static std::string SignPipeCommand(const std::vector<uint8_t>& secret, const std
     return prefix + ":" + ToHexUpper(mac, 32) + "\n";
 }
 
+static std::wstring g_pipePath;
+
 static std::string SendPipe(const std::string& payload) {
     HANDLE hPipe = INVALID_HANDLE_VALUE;
     for (int i = 0; i < 40; ++i) {
-        hPipe = CreateFileW(L"\\\\.\\pipe\\DeskPresenceCP", GENERIC_READ | GENERIC_WRITE,
+        hPipe = CreateFileW(g_pipePath.c_str(), GENERIC_READ | GENERIC_WRITE,
             0, nullptr, OPEN_EXISTING, 0, nullptr);
         if (hPipe != INVALID_HANDLE_VALUE) break;
         Sleep(100);
@@ -212,12 +221,75 @@ static std::wstring ReadRelativeUnicode(const BYTE* base, const UNICODE_STRING& 
     return std::wstring(ptr, u.Length / sizeof(wchar_t));
 }
 
+static std::wstring g_testDir;
+
+// Private scratch directory under %TEMP%: protected DACL (SYSTEM, Administrators and the
+// creating owner only), so the test secret and DPAPI blob are not readable by other users.
+static bool CreatePrivateTestDir() {
+    wchar_t tmp[MAX_PATH]{};
+    DWORD n = GetTempPathW(MAX_PATH, tmp);
+    if (n == 0 || n >= MAX_PATH) return false;
+
+    PSECURITY_DESCRIPTOR pSD = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)", SDDL_REVISION_1, &pSD, nullptr)) {
+        return false;
+    }
+    SECURITY_ATTRIBUTES sa{ sizeof(SECURITY_ATTRIBUTES), pSD, FALSE };
+    std::wstring dir = std::wstring(tmp) + L"DeskPresenceCP-test-"
+        + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+    BOOL ok = CreateDirectoryW(dir.c_str(), &sa);
+    LocalFree(pSD);
+    if (!ok) return false;
+    g_testDir = dir;
+    return true;
+}
+
+static void CleanupTestDir() {
+    if (g_testDir.empty()) return;
+    for (const wchar_t* name : { L"secret.hex", L"cred.dpapi", L"cp.log" }) {
+        DeleteFileW((g_testDir + L"\\" + name).c_str());
+    }
+    RemoveDirectoryW(g_testDir.c_str());
+    g_testDir.clear();
+}
+
 int wmain(int argc, wchar_t** argv) {
     std::printf("=== DeskPresenceCP V2 End-to-End COM + Pipe + DPAPI Test ===\n");
-    const wchar_t* dllPath = (argc >= 2) ? argv[1] : L"windows\\publish\\cp\\DeskPresenceCP.dll";
+    const wchar_t* dllPath = (argc >= 2) ? argv[1] : L"windows\\publish\\cp\\DeskPresenceCP-test.dll";
 
-    // Prepare isolated test secret + DPAPI credential in C:\ProgramData\DeskPresence
-    CreateDirectoryW(L"C:\\ProgramData\\DeskPresence", nullptr);
+    // Isolate the DLL under test: private temp data dir + unique pipe name. Must be set
+    // before LoadLibraryW because the DLL resolves its paths once, on first use.
+    if (!CreatePrivateTestDir()) {
+        std::fprintf(stderr, "Could not create a private temp directory for the test (err=%lu)\n", GetLastError());
+        return 2;
+    }
+    const std::wstring pipeLeaf = L"DeskPresenceCP-test-"
+        + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+    g_pipePath = L"\\\\.\\pipe\\" + pipeLeaf;
+    SetEnvironmentVariableW(L"DESKPRESENCE_CP_TEST_DATA_DIR", g_testDir.c_str());
+    SetEnvironmentVariableW(L"DESKPRESENCE_CP_TEST_PIPE_NAME", pipeLeaf.c_str());
+    const std::wstring secretPath = g_testDir + L"\\secret.hex";
+    const std::wstring credPath   = g_testDir + L"\\cred.dpapi";
+    const std::wstring logPath    = g_testDir + L"\\cp.log";
+
+    HMODULE hMod = LoadLibraryW(dllPath);
+    Expect(hMod != nullptr, "LoadLibraryW(DeskPresenceCP.dll)");
+    if (!hMod) {
+        CleanupTestDir();
+        return 1;
+    }
+    if (GetProcAddress(hMod, "DeskPresenceCP_TestHooksEnabled") == nullptr) {
+        std::fprintf(stderr,
+            "Refusing to run: %ls was not built with /DDESKPRESENCE_CP_TEST_HOOKS.\n"
+            "A production DLL would use the real C:\\ProgramData\\DeskPresence files and pipe.\n",
+            dllPath);
+        FreeLibrary(hMod);
+        CleanupTestDir();
+        return 2;
+    }
+    Expect(true, "DLL built with test hooks (private temp data dir + unique pipe name)");
+
     const std::string secretHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     std::vector<uint8_t> secretBytes(32);
     for (size_t i = 0; i < 32; ++i) {
@@ -225,7 +297,7 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     {
-        std::ofstream f("C:\\ProgramData\\DeskPresence\\secret.hex", std::ios::binary | std::ios::trunc);
+        std::ofstream f(secretPath.c_str(), std::ios::binary | std::ios::trunc);
         f << secretHex << "\n";
     }
 
@@ -248,14 +320,10 @@ int wmain(int argc, wchar_t** argv) {
         CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN, &cipherBlob);
     Expect(dpapiOk != FALSE, "CryptProtectData created test cred.dpapi");
     if (dpapiOk) {
-        std::ofstream cf("C:\\ProgramData\\DeskPresence\\cred.dpapi", std::ios::binary | std::ios::trunc);
+        std::ofstream cf(credPath.c_str(), std::ios::binary | std::ios::trunc);
         cf.write(reinterpret_cast<const char*>(cipherBlob.pbData), cipherBlob.cbData);
         LocalFree(cipherBlob.pbData);
     }
-
-    HMODULE hMod = LoadLibraryW(dllPath);
-    Expect(hMod != nullptr, "LoadLibraryW(DeskPresenceCP.dll)");
-    if (!hMod) return 1;
 
     using FnGetClassObj = HRESULT(STDAPICALLTYPE*)(REFCLSID, REFIID, void**);
     using FnCanUnload   = HRESULT(STDAPICALLTYPE*)();
@@ -362,7 +430,7 @@ int wmain(int argc, wchar_t** argv) {
 
     // Verify cp.log exists and NEVER contains plaintext password
     {
-        std::ifstream lf("C:\\ProgramData\\DeskPresence\\cp.log");
+        std::ifstream lf(logPath.c_str());
         std::string logContent((std::istreambuf_iterator<char>(lf)), std::istreambuf_iterator<char>());
         Expect(!logContent.empty() && logContent.find("GetUserSid") != std::string::npos
                && logContent.find("ReportResult") != std::string::npos,
@@ -382,6 +450,7 @@ int wmain(int argc, wchar_t** argv) {
     Expect(fnCanUnload() == S_OK, "DllCanUnloadNow() == S_OK (zero COM refcount leaks)");
 
     FreeLibrary(hMod);
+    CleanupTestDir();
 
     std::printf(g_failures == 0 ? "ALL DESKPRESENCE CP V2 TESTS PASSED.\n" : "FAILED %d TEST(S).\n", g_failures);
     return g_failures == 0 ? 0 : 1;

@@ -42,10 +42,59 @@ static const CLSID CLSID_DeskPresenceCP = {
     0x7b9e4301, 0x7468, 0x6973, { 0x6e, 0x65, 0x73, 0x73, 0x2e, 0x75, 0x73, 0x03 }
 };
 
-static const wchar_t* kPipeName   = L"\\\\.\\pipe\\DeskPresenceCP";
-static const wchar_t* kSecretPath = L"C:\\ProgramData\\DeskPresence\\secret.hex";
-static const wchar_t* kCredPath   = L"C:\\ProgramData\\DeskPresence\\cred.dpapi";
-static const wchar_t* kLogPath    = L"C:\\ProgramData\\DeskPresence\\cp.log";
+static const wchar_t* kPipePrefix     = L"\\\\.\\pipe\\";
+static const wchar_t* kDefaultPipeLeaf = L"DeskPresenceCP";
+static const wchar_t* kDefaultDataDir  = L"C:\\ProgramData\\DeskPresence";
+
+// Resolved pipe name and data file paths. Production builds always use the fixed
+// ProgramData directory and \\.\pipe\DeskPresenceCP. Only a DLL compiled with
+// /DDESKPRESENCE_CP_TEST_HOOKS (the CI test harness build, never registered with
+// LogonUI) honours DESKPRESENCE_CP_TEST_DATA_DIR / DESKPRESENCE_CP_TEST_PIPE_NAME,
+// so the harness can run against a scratch directory and a private pipe.
+struct CpPaths {
+    std::wstring pipeName;
+    std::wstring secretPath;
+    std::wstring credPath;
+    std::wstring logPath;
+};
+
+#ifdef DESKPRESENCE_CP_TEST_HOOKS
+static std::wstring ReadTestOverride(const wchar_t* name) {
+    wchar_t buf[MAX_PATH]{};
+    DWORD n = GetEnvironmentVariableW(name, buf, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return {};
+    return std::wstring(buf, n);
+}
+
+// Exported only from test-hook builds so the harness can refuse to run against a
+// production DLL (which would use the real ProgramData files and pipe name).
+extern "C" __declspec(dllexport) int DeskPresenceCP_TestHooksEnabled() { return 1; }
+#endif
+
+static const CpPaths& Paths() {
+    static const CpPaths paths = [] {
+        std::wstring dataDir = kDefaultDataDir;
+        std::wstring pipeLeaf = kDefaultPipeLeaf;
+#ifdef DESKPRESENCE_CP_TEST_HOOKS
+        std::wstring dirOverride = ReadTestOverride(L"DESKPRESENCE_CP_TEST_DATA_DIR");
+        while (!dirOverride.empty() && (dirOverride.back() == L'\\' || dirOverride.back() == L'/')) {
+            dirOverride.pop_back();
+        }
+        if (!dirOverride.empty()) dataDir = dirOverride;
+        std::wstring pipeOverride = ReadTestOverride(L"DESKPRESENCE_CP_TEST_PIPE_NAME");
+        if (!pipeOverride.empty() && pipeOverride.find_first_of(L"\\/") == std::wstring::npos) {
+            pipeLeaf = pipeOverride;
+        }
+#endif
+        CpPaths p;
+        p.pipeName   = std::wstring(kPipePrefix) + pipeLeaf;
+        p.secretPath = dataDir + L"\\secret.hex";
+        p.credPath   = dataDir + L"\\cred.dpapi";
+        p.logPath    = dataDir + L"\\cp.log";
+        return p;
+    }();
+    return paths;
+}
 
 static std::atomic<long> g_cDllRef{ 0 };
 static std::mutex g_logMtx;
@@ -73,14 +122,15 @@ static void LogCp(const char* fmt, ...) {
         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, msg);
     if (len <= 0) return;
 
-    HANDLE h = CreateFileW(kLogPath, FILE_APPEND_DATA | GENERIC_READ,
+    const wchar_t* logPath = Paths().logPath.c_str();
+    HANDLE h = CreateFileW(logPath, FILE_APPEND_DATA | GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return;
 
     LARGE_INTEGER sz{};
     if (GetFileSizeEx(h, &sz) && sz.QuadPart > 65536) {
         CloseHandle(h);
-        h = CreateFileW(kLogPath, GENERIC_WRITE,
+        h = CreateFileW(logPath, GENERIC_WRITE,
             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) return;
     }
@@ -197,7 +247,7 @@ static bool ParseHex(const std::string& s, std::vector<uint8_t>& out) {
 
 static bool LoadSecret32(std::vector<uint8_t>& secretOut) {
     std::vector<uint8_t> raw;
-    if (!ReadAllBytes(kSecretPath, raw)) return false;
+    if (!ReadAllBytes(Paths().secretPath.c_str(), raw)) return false;
     std::string hex(reinterpret_cast<const char*>(raw.data()), raw.size());
     bool ok = ParseHex(hex, secretOut) && secretOut.size() == 32;
     SecureZeroMemory(raw.data(), raw.size());
@@ -278,7 +328,7 @@ struct DecryptedCred {
 
 static bool LoadAndDecryptCred(const std::vector<uint8_t>& secret, DecryptedCred& out) {
     std::vector<uint8_t> cipher;
-    if (!ReadAllBytes(kCredPath, cipher)) return false;
+    if (!ReadAllBytes(Paths().credPath.c_str(), cipher)) return false;
 
     DATA_BLOB inBlob{ static_cast<DWORD>(cipher.size()), cipher.data() };
     DATA_BLOB entBlob{ static_cast<DWORD>(secret.size()), const_cast<BYTE*>(secret.data()) };
@@ -760,7 +810,7 @@ private:
 
         while (WaitForSingleObject(m_hStopEvent, 0) != WAIT_OBJECT_0) {
             HANDLE hPipe = CreateNamedPipeW(
-                kPipeName,
+                Paths().pipeName.c_str(),
                 PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
                 2, 256, 256, 0, &sa);

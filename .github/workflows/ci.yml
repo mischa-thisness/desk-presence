@@ -126,10 +126,15 @@ jobs:
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vsPath = & $vswhere -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
-          $cmd = "`"$vcvars`" && cl /nologo /O2 /MT /EHsc /std:c++20 /DUNICODE /D_UNICODE tests\windows\TestDeskPresenceCP.cpp /Fe:windows\publish\cp\TestDeskPresenceCP.exe /link advapi32.lib bcrypt.lib crypt32.lib ole32.lib shlwapi.lib"
+          # Test-only DLL variant: DESKPRESENCE_CP_TEST_HOOKS lets the harness point it at a
+          # private temp dir and pipe name. The shipped DeskPresenceCP.dll is built without it.
+          $cmd = "`"$vcvars`" && cl /nologo /O2 /MT /W3 /EHsc /std:c++20 /LD /DUNICODE /D_UNICODE /DDESKPRESENCE_CP_TEST_HOOKS windows\DeskPresenceCP\DeskPresenceCP.cpp /Fe:windows\publish\cp\DeskPresenceCP-test.dll /Fo:windows\publish\cp\DeskPresenceCP-test.obj /link /DEF:windows\DeskPresenceCP\DeskPresenceCP.def /IMPLIB:windows\publish\cp\DeskPresenceCP-test.lib advapi32.lib bcrypt.lib crypt32.lib ole32.lib secur32.lib shlwapi.lib user32.lib"
+          cmd /c $cmd
+          if ($LASTEXITCODE -ne 0) { throw "DeskPresenceCP-test.dll build failed ($LASTEXITCODE)" }
+          $cmd = "`"$vcvars`" && cl /nologo /O2 /MT /EHsc /std:c++20 /DUNICODE /D_UNICODE tests\windows\TestDeskPresenceCP.cpp /Fe:windows\publish\cp\TestDeskPresenceCP.exe /Fo:windows\publish\cp\TestDeskPresenceCP.obj /link advapi32.lib bcrypt.lib crypt32.lib ole32.lib shlwapi.lib"
           cmd /c $cmd
           if ($LASTEXITCODE -ne 0) { throw "TestDeskPresenceCP.cpp build failed ($LASTEXITCODE)" }
-          .\windows\publish\cp\TestDeskPresenceCP.exe windows\publish\cp\DeskPresenceCP.dll
+          .\windows\publish\cp\TestDeskPresenceCP.exe windows\publish\cp\DeskPresenceCP-test.dll
           if ($LASTEXITCODE -ne 0) { throw "TestDeskPresenceCP E2E test failed" }
 
   android:

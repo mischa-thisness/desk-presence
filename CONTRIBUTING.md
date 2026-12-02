@@ -26,6 +26,21 @@ dotnet build windows\DeskPresenceService\DeskPresenceService.csproj -c Release
 .\windows\DeskPresenceService\bin\Release\net8.0-windows10.0.22621.0\DeskPresenceService.exe --self-test
 ```
 
+### Windows Credential Provider E2E harness (`tests/windows/TestDeskPresenceCP.cpp`)
+CI runs this harness on a throwaway runner. It only accepts a **test build** of the DLL,
+compiled with `/DDESKPRESENCE_CP_TEST_HOOKS`; that build reads
+`DESKPRESENCE_CP_TEST_DATA_DIR` and `DESKPRESENCE_CP_TEST_PIPE_NAME`, which the harness sets
+to a private `%TEMP%\DeskPresenceCP-test-*` directory (deleted afterwards) and a unique pipe
+name. It never touches `C:\ProgramData\DeskPresence` or `\\.\pipe\DeskPresenceCP`, and it
+exits with code `2` if given a production DLL. Never register the test DLL with LogonUI.
+From a VS 2022 x64 Developer prompt:
+```powershell
+New-Item -ItemType Directory -Force windows\publish\cp | Out-Null
+cl /nologo /O2 /MT /W3 /EHsc /std:c++20 /LD /DUNICODE /D_UNICODE /DDESKPRESENCE_CP_TEST_HOOKS windows\DeskPresenceCP\DeskPresenceCP.cpp /Fe:windows\publish\cp\DeskPresenceCP-test.dll /Fo:windows\publish\cp\DeskPresenceCP-test.obj /link /DEF:windows\DeskPresenceCP\DeskPresenceCP.def /IMPLIB:windows\publish\cp\DeskPresenceCP-test.lib advapi32.lib bcrypt.lib crypt32.lib ole32.lib secur32.lib shlwapi.lib user32.lib
+cl /nologo /O2 /MT /EHsc /std:c++20 /DUNICODE /D_UNICODE tests\windows\TestDeskPresenceCP.cpp /Fe:windows\publish\cp\TestDeskPresenceCP.exe /Fo:windows\publish\cp\TestDeskPresenceCP.obj /link advapi32.lib bcrypt.lib crypt32.lib ole32.lib shlwapi.lib
+.\windows\publish\cp\TestDeskPresenceCP.exe windows\publish\cp\DeskPresenceCP-test.dll
+```
+
 ### macOS (Apple Silicon / Intel Swift)
 ```zsh
 ./macos/build.sh
