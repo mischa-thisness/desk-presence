@@ -1175,6 +1175,9 @@ public static class Program
             tampered[14] ^= 0x01;
             Expect(DPProtocol.VerifyPayload(secret, tampered, epoch) == null, "Reject tampered HMAC tag");
             Expect(DPProtocol.VerifyPayload(secret, payload, epoch + 120) == null, "Reject stale 30s time bucket");
+            Expect(DPProtocol.VerifyPayload(secret, payload, epoch + 30) != null && DPProtocol.VerifyPayload(secret, payload, epoch - 30) != null
+                   && DPProtocol.VerifyPayload(secret, payload, epoch + 60) == null && DPProtocol.VerifyPayload(secret, payload, epoch - 60) == null,
+                "Receiver replay window is +/-1 bucket (a frame two buckets old is rejected)");
 
             foreach (var verb in new[] { "UNLOCK", "WAKE", "SLEEP" })
             {
@@ -3333,7 +3336,7 @@ public static class Program
         string? packetHex = args["packet_hex"]?.GetValue<string>()?.Trim();
         string? localName = args["local_name"]?.GetValue<string>()?.Trim();
         long? nowEpoch = args["now_epoch_sec"]?.GetValue<long>();
-        int maxSkew = Math.Clamp(args["max_bucket_skew"]?.GetValue<int>() ?? 2, 0, 5);
+        int maxSkew = Math.Clamp(args["max_bucket_skew"]?.GetValue<int>() ?? DPProtocol.ReceiverMaxBucketSkew, 0, 5);
 
         byte[]? payload = null;
         string encoding = "";

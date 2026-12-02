@@ -21,6 +21,12 @@ public static class DPProtocol
 
     public const int PayloadLen = 15;
 
+    /// <summary>
+    /// Receivers accept |bucket - now_bucket| <= 1, so a captured advert stays valid for at most ~60 s
+    /// (30-60 s depending on where in its bucket it was recorded) and phone/desk clocks may differ by up to ~30 s.
+    /// </summary>
+    public const int ReceiverMaxBucketSkew = 1;
+
     public readonly record struct DecodedPacket(byte NodeId, byte Flags, uint Bucket);
 
     public static byte[]? HexToBytes(string hex)
@@ -80,7 +86,7 @@ public static class DPProtocol
         }
     }
 
-    public static DecodedPacket? VerifyPayload(byte[] secret, ReadOnlySpan<byte> payload, long? nowEpochSec = null, int maxBucketSkew = 2)
+    public static DecodedPacket? VerifyPayload(byte[] secret, ReadOnlySpan<byte> payload, long? nowEpochSec = null, int maxBucketSkew = ReceiverMaxBucketSkew)
     {
         if (secret.Length != 32 || payload.Length != PayloadLen) return null;
         if (payload[0] != Version) return null;

@@ -17,6 +17,10 @@ enum DPProtocol {
 
     static let payloadLen = 15
 
+    /// Receivers accept |bucket - now_bucket| <= 1, so a captured advert stays valid for at most ~60 s
+    /// (30-60 s depending on where in its bucket it was recorded) and phone/desk clocks may differ by up to ~30 s.
+    static let receiverMaxBucketSkew: Int64 = 1
+
     struct DecodedPacket {
         let nodeId: UInt8
         let flags: UInt8
@@ -92,7 +96,7 @@ enum DPProtocol {
         return Data(mfg.subdata(in: 2..<(2 + payloadLen)))
     }
 
-    static func verifyPayload(secret: Data, payload: Data, nowEpochSec: Int64 = Int64(Date().timeIntervalSince1970), maxBucketSkew: Int64 = 2) -> DecodedPacket? {
+    static func verifyPayload(secret: Data, payload: Data, nowEpochSec: Int64 = Int64(Date().timeIntervalSince1970), maxBucketSkew: Int64 = DPProtocol.receiverMaxBucketSkew) -> DecodedPacket? {
         guard payload.count == payloadLen, payload[0] == version else { return nil }
         let nodeId = payload[1]
         let flags = payload[2]

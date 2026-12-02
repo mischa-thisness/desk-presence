@@ -16,6 +16,16 @@ public class SleepModeTileService extends TileService {
     @Override
     public void onClick() {
         super.onClick();
+        // Turning Sleep Mode OFF wakes the desks (and may lead to an unlock), so from the lock screen it
+        // first asks for the phone's own credential. Turning it ON stays one tap.
+        if (DeskBeaconService.isSleepModeActive(this) && isLocked()) {
+            unlockAndRun(this::toggleNow);
+        } else {
+            toggleNow();
+        }
+    }
+
+    private void toggleNow() {
         boolean nextState = !DeskBeaconService.isSleepModeActive(this);
         DeskBeaconService.toggleSleepMode(this);
         syncTile(nextState);

@@ -331,6 +331,7 @@ public class DeskBeaconService extends Service {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
 
         ingestSeedSecretIfPresent();
+        migrateSecretFromDeviceProtectedStorage();
         loadSecret();
         loadConfig();
         registerReceivers();
@@ -358,12 +359,13 @@ public class DeskBeaconService extends Service {
                 writeStatusJson();
                 updateNotification();
             } else if (ACTION_TOGGLE_SLEEP_MODE.equals(action)) {
-                applySleepModeChange(!sleepMode, "toggle");
+                requestSleepModeChange(!sleepMode, "toggle");
             } else if (ACTION_SET_SLEEP_MODE.equals(action)) {
                 boolean target = intent.getBooleanExtra(EXTRA_SLEEP_MODE, false);
-                applySleepModeChange(target, "set");
+                requestSleepModeChange(target, "set");
             } else if (ACTION_RELOAD_CONFIG.equals(action)) {
                 ingestSeedSecretIfPresent();
+                migrateSecretFromDeviceProtectedStorage();
                 loadSecret();
                 loadConfig();
                 if (!advertisingActive) startAdvertising();
@@ -377,6 +379,24 @@ public class DeskBeaconService extends Service {
             }
         }
         return START_STICKY;
+    }
+
+    /**
+     * Clearing Sleep Mode wakes the desks and, with the phone unlocked at the desk, can lead to an
+     * automatic unlock. It is therefore refused while the phone itself is locked (widget, notification
+     * action or any other start request from the lock screen); entering Sleep Mode is always allowed.
+     */
+    private void requestSleepModeChange(boolean active, String reason) {
+        if (!active && sleepMode && keyguardManager != null && keyguardManager.isDeviceLocked()) {
+            Log.w(TAG, "Sleep Mode off refused while the phone is locked (reason=" + reason + ")");
+            lastError = "sleep_off_requires_phone_unlock";
+            writeStatusJson();
+            updateNotification();
+            SleepToggleWidgetProvider.updateAllWidgets(this);
+            SleepModeTileService.requestSync(this);
+            return;
+        }
+        applySleepModeChange(active, reason);
     }
 
     private void applySleepModeChange(boolean active, String reason) {
@@ -426,9 +446,49 @@ public class DeskBeaconService extends Service {
         registerReceiver(systemReceiver, f, Context.RECEIVER_NOT_EXPORTED);
     }
 
+    /** Credential-encrypted app storage: unreadable until the user unlocks the phone after boot. */
     private File privateSecretFile() {
+        return new File(getFilesDir(), "secret.hex");
+    }
+
+    /** Earlier builds kept the key in device-protected storage (readable before the first unlock). */
+    private File legacyDeviceProtectedSecretFile() {
         Context dpCtx = createDeviceProtectedStorageContext();
         return new File(dpCtx.getFilesDir(), "secret.hex");
+    }
+
+    private static void restrictToOwner(File f) {
+        f.setReadable(false, false);
+        f.setReadable(true, true);
+        f.setWritable(false, false);
+        f.setWritable(true, true);
+    }
+
+    /** One-time upgrade: move a key left in device-protected storage into credential-encrypted storage. */
+    private void migrateSecretFromDeviceProtectedStorage() {
+        File legacy = legacyDeviceProtectedSecretFile();
+        if (!legacy.exists()) return;
+        File dest = privateSecretFile();
+        try {
+            if (!dest.exists()) {
+                String content = new String(Files.readAllBytes(legacy.toPath()), StandardCharsets.UTF_8).trim();
+                if (Protocol.hexToBytes(content) == null) {
+                    Log.w(TAG, "Legacy device-protected secret is malformed; not migrated");
+                } else {
+                    try (FileOutputStream fos = new FileOutputStream(dest)) {
+                        fos.write((content + "\n").getBytes(StandardCharsets.UTF_8));
+                    }
+                    restrictToOwner(dest);
+                    Log.i(TAG, "Moved shared HMAC secret to credential-encrypted storage");
+                }
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to migrate legacy secret", e);
+            return;
+        }
+        if (dest.exists() && !legacy.delete()) {
+            Log.w(TAG, "Could not delete legacy device-protected secret");
+        }
     }
 
     private void ingestSeedSecretIfPresent() {
@@ -444,12 +504,9 @@ public class DeskBeaconService extends Service {
                 try (FileOutputStream fos = new FileOutputStream(dest)) {
                     fos.write((content + "\n").getBytes(StandardCharsets.UTF_8));
                 }
-                dest.setReadable(false, false);
-                dest.setReadable(true, true);
-                dest.setWritable(false, false);
-                dest.setWritable(true, true);
+                restrictToOwner(dest);
                 secretKey = parsed;
-                Log.i(TAG, "Ingested shared HMAC secret into device-protected storage");
+                Log.i(TAG, "Ingested shared HMAC secret into credential-encrypted storage");
             }
         } catch (Exception e) {
             Log.e(TAG, "Failed to ingest seed secret", e);
@@ -869,10 +926,13 @@ public class DeskBeaconService extends Service {
         PendingIntent sleepPi = PendingIntent.getForegroundService(
                 this, 1, sleepIntent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
 
+        // "Wake Desk" from the lock screen first asks for the phone's credential.
         Notification.Action sleepAction = new Notification.Action.Builder(
                 Icon.createWithResource(this, sleepMode ? R.drawable.ic_sleep_active : R.drawable.ic_sleep_moon),
                 sleepMode ? "Wake Desk" : "Sleep Desk",
-                sleepPi).build();
+                sleepPi)
+                .setAuthenticationRequired(sleepMode)
+                .build();
 
         return new Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle(sleepMode ? "DeskBeacon · SLEEP MODE ON" : "DeskBeacon")

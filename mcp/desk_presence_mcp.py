@@ -68,6 +68,8 @@ DP_FLAG_DEVICE_UNLOCKED = 0x02
 DP_FLAG_SCREEN_ON = 0x04
 DP_FLAG_RAW_WIRELESS = 0x08
 DP_FLAG_SLEEP_MODE = 0x10
+# Receivers accept |bucket - now_bucket| <= 1 (a captured advert stays valid for at most ~60 s).
+DP_RECEIVER_MAX_BUCKET_SKEW = 1
 
 # Canonical snake_case <-> camelCase <-> PascalCase config key map
 CONFIG_KEY_MAP: Dict[str, Tuple[str, str, Any]] = {
@@ -643,7 +645,7 @@ def verify_ble_packet(
     packet_hex: Optional[str] = None,
     local_name: Optional[str] = None,
     now_epoch_sec: Optional[int] = None,
-    max_bucket_skew: int = 2,
+    max_bucket_skew: int = DP_RECEIVER_MAX_BUCKET_SKEW,
 ) -> Tuple[bool, Dict[str, Any]]:
     payload: Optional[bytes] = None
     encoding = ""
@@ -1155,7 +1157,7 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
             packet_hex=args.get("packet_hex"),
             local_name=args.get("local_name"),
             now_epoch_sec=args.get("now_epoch_sec"),
-            max_bucket_skew=2 if args.get("max_bucket_skew") is None else int(args["max_bucket_skew"]),
+            max_bucket_skew=DP_RECEIVER_MAX_BUCKET_SKEW if args.get("max_bucket_skew") is None else int(args["max_bucket_skew"]),
         )
 
     if name == "presence_config":
@@ -2133,13 +2135,17 @@ def run_self_test() -> int:
             expect((not ok_cf) and res_cf.get("error") == "confirmation_required", "presence_power_action(unlock) needs a real boolean confirm=true")
             _edit_config_on_disk(agent_allow_unlock=False, agent_unlock_requires_proximity=True)
 
-            # max_bucket_skew=0 is a strict same-bucket check, not the default of 2
+            # max_bucket_skew=0 is a strict same-bucket check, not the default of 1
             ok, vp_s0 = execute_standalone_tool("presence_verify_packet", {"packet_hex": "01011503917280dcdb479fdba91d56", "now_epoch_sec": 1795910400 + 30, "max_bucket_skew": 0})
             ok2, vp_s1 = execute_standalone_tool("presence_verify_packet", {"packet_hex": "01011503917280dcdb479fdba91d56", "now_epoch_sec": 1795910400 + 30, "max_bucket_skew": 1})
             ok3, vp_s0b = execute_standalone_tool("presence_verify_packet", {"packet_hex": "01011503917280dcdb479fdba91d56", "now_epoch_sec": 1795910400, "max_bucket_skew": 0})
             expect(ok and vp_s0.get("valid") is False and vp_s0.get("reason") == "replay_window_exceeded"
                    and ok2 and vp_s1.get("valid") is True and ok3 and vp_s0b.get("valid") is True,
                    "presence_verify_packet honours max_bucket_skew=0")
+            ok4, vp_d1 = execute_standalone_tool("presence_verify_packet", {"packet_hex": "01011503917280dcdb479fdba91d56", "now_epoch_sec": 1795910400 + 30})
+            ok5, vp_d2 = execute_standalone_tool("presence_verify_packet", {"packet_hex": "01011503917280dcdb479fdba91d56", "now_epoch_sec": 1795910400 + 60})
+            expect(ok4 and vp_d1.get("valid") is True and ok5 and vp_d2.get("valid") is False and vp_d2.get("reason") == "replay_window_exceeded",
+                   "presence_verify_packet defaults to the receivers' +/-1 bucket replay window")
 
             ok, cfg_set = execute_standalone_tool("presence_config", {"action": "set", "updates": {"node_name": "desk-pc"}})
             expect(ok and cfg_set.get("node_name") == "desk-pc", "presence_config updates non-secret settings")

@@ -2379,7 +2379,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         let packetHex = (args["packet_hex"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let localName = (args["local_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let nowEpoch = (args["now_epoch_sec"] as? Int64) ?? (args["now_epoch_sec"] as? NSNumber)?.int64Value ?? Int64(Date().timeIntervalSince1970)
-        let maxSkew = max(0, min(5, (args["max_bucket_skew"] as? Int64) ?? (args["max_bucket_skew"] as? NSNumber)?.int64Value ?? 2))
+        let maxSkew = max(0, min(5, (args["max_bucket_skew"] as? Int64) ?? (args["max_bucket_skew"] as? NSNumber)?.int64Value ?? DPProtocol.receiverMaxBucketSkew))
 
         var payload: Data? = nil
         var encoding = ""
@@ -2812,6 +2812,12 @@ func runSelfTest() -> Int32 {
                "Reject tampered HMAC tag")
         expect(DPProtocol.verifyPayload(secret: sec, payload: payload, nowEpochSec: epoch + 120) == nil,
                "Reject stale 30s time bucket")
+        let skewNext: Bool = DPProtocol.verifyPayload(secret: sec, payload: payload, nowEpochSec: epoch + 30) != nil
+        let skewPrev: Bool = DPProtocol.verifyPayload(secret: sec, payload: payload, nowEpochSec: epoch - 30) != nil
+        let skewTwoLate: Bool = DPProtocol.verifyPayload(secret: sec, payload: payload, nowEpochSec: epoch + 60) == nil
+        let skewTwoEarly: Bool = DPProtocol.verifyPayload(secret: sec, payload: payload, nowEpochSec: epoch - 60) == nil
+        expect(skewNext && skewPrev && skewTwoLate && skewTwoEarly,
+               "Receiver replay window is +/-1 bucket (a frame two buckets old is rejected)")
     }
 
     // 2) Legacy v1 config.json backwards-compatible decoding

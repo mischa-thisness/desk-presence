@@ -10,8 +10,8 @@ Cross-platform cryptographically authenticated BLE proximity protocol across thr
 ## Constants
 - **16-bit BLE Service UUID**: `0xFD43` (`0000FD43-0000-1000-8000-00805F9B34FB`)
 - **BLE Manufacturer Company ID**: `0x4D47` (little-endian on air: `47 4D`)
-- **Shared Secret**: 32-byte (256-bit) cryptographically random key, hex-encoded (64 lowercase hex chars) in `~/.config/desk-presence/secret.hex` (`0600` on macOS, ACL-protected on Windows, device-protected private storage on Android). Generate with `openssl rand -hex 32`.
-- **Time Bucket**: `bucket = uint32(floor(unix_epoch_seconds / 30))` (rotates every 30s; workstation receivers accept `|bucket - now_bucket| <= 2`, Android accepts `<= 1`).
+- **Shared Secret**: 32-byte (256-bit) cryptographically random key, hex-encoded (64 lowercase hex chars) in `~/.config/desk-presence/secret.hex` (`0600` on macOS, ACL-protected on Windows, credential-encrypted private storage on Android, so the phone advertises nothing until its first unlock after boot). Generate with `openssl rand -hex 32`.
+- **Time Bucket**: `bucket = uint32(floor(unix_epoch_seconds / 30))` (rotates every 30s; every receiver accepts only `|bucket - now_bucket| <= 1`, so a captured frame stays valid for at most ~60s and clocks may differ by up to ~30s).
 
 ## Canonical 15-Byte Binary Payload
 | Offset | Size | Field | Description |
@@ -55,6 +55,7 @@ Used locally between `DeskPresenceService.exe` and `DeskPresenceCP.dll` inside `
   - Retries up to `3` times (`3s` apart) if screen remains locked while phone stays proximal; re-arms after sustained departure (`rearm_absent_sec = 20s` or `rearm_weak_hold_sec = 10s`).
 - **Sleep Toggle Mode (Bedtime / Full Mute + Displays Stay Off)**:
   - Toggled from the Android Home Screen Widget, Quick Settings Tile, app, CLI (`--sleep-on`/`--sleep-off`/`--sleep-toggle`), or AI Agent MCP (`presence_sleep_mode`).
+  - On Android, turning Sleep Mode **off** requires the phone to be unlocked: the Quick Settings tile and the notification's "Wake Desk" action ask for the phone's credential first, and the service refuses any other off request while the phone is locked. Turning it on works from the lock screen.
   - Encoded as authenticated level-triggered flag `0x10` (`sleep_mode_active`) in the phone's BLE beacon; honored by workstations at **any valid RSSI** (`-120 < rssi < 0`, works from across the room).
   - **When ON**:
     - Workstations hold a system-only idle-sleep assertion (keeping BLE scanning alive while displays remain powered off), mute all audio output devices, turn off all displays, and suppress walk-away/walk-back transitions.

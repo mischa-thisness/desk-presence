@@ -22,7 +22,6 @@
     <application
         android:label="DeskBeacon"
         android:allowBackup="false"
-        android:directBootAware="true"
         android:theme="@android:style/Theme.DeviceDefault.DayNight">
 
         <activity
@@ -42,7 +41,6 @@
 
         <receiver
             android:name=".SleepToggleWidgetProvider"
-            android:directBootAware="true"
             android:exported="true"
             android:label="@string/widget_sleep_label">
             <intent-filter>
@@ -55,7 +53,6 @@
 
         <service
             android:name=".SleepModeTileService"
-            android:directBootAware="true"
             android:exported="true"
             android:icon="@drawable/ic_sleep_moon"
             android:label="@string/tile_sleep_label"
@@ -67,11 +64,9 @@
 
         <receiver
             android:name=".BootReceiver"
-            android:exported="true"
-            android:directBootAware="true">
+            android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
-                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
