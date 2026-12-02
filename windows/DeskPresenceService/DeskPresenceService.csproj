@@ -10,6 +10,12 @@
     <!-- Always restore the win-x64 graph so packages.lock.json is identical for build, publish and CI. -->
     <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <!-- Logon-start daemon: precompile (ReadyToRun) instead of JIT-ing every start, and keep the
+         resident footprint small with non-concurrent workstation GC (the managed heap is tiny).
+         InvariantGlobalization is deliberately not set: Main already forces the invariant culture,
+         and the self-test culture check needs real cultures (new CultureInfo("th-TH")). -->
+    <PublishReadyToRun>true</PublishReadyToRun>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Win32.SystemEvents" Version="10.0.15" />
