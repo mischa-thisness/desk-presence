@@ -176,9 +176,12 @@ desk-presence/
 ├── config/
 │   └── config.example.json            # Full ~/.config/desk-presence/config.json schema
 ├── protocol/
-│   └── PROTOCOL.md                    # Canonical BLE & Windows pipe wire specification
-├── tests/windows/
-│   └── TestDeskPresenceCP.cpp         # End-to-end COM + Pipe + DPAPI + LSA test harness
+│   ├── PROTOCOL.md                    # Canonical BLE & Windows pipe wire specification
+│   ├── config.schema.json             # JSON Schema for config.json (canonical snake_case keys)
+│   └── state-files.md                 # Encoding & write rules for config/state files shared on a machine
+├── tests/
+│   ├── fixtures/config/               # Golden config files every self-test must decode identically
+│   └── windows/TestDeskPresenceCP.cpp # End-to-end COM + Pipe + DPAPI + LSA test harness
 ├── scripts/                           # Hardware verification scripts (macOS & Windows)
 ├── llms.txt                           # Machine-readable AI discovery index
 ├── AGENTS.md                          # Coding-agent quick workspace context
@@ -198,6 +201,12 @@ Generate a cryptographically random 32-byte (64-hex-char) shared key once and st
 ```bash
 openssl rand -hex 32 > ~/.config/desk-presence/secret.hex
 chmod 600 ~/.config/desk-presence/secret.hex
+```
+
+On Windows without OpenSSL, use PowerShell 7 and write the file as ASCII (a `>` redirect in Windows PowerShell 5.1 writes UTF-16):
+
+```powershell
+[Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLower() | Set-Content -Encoding ascii "$env:USERPROFILE\.config\desk-presence\secret.hex"
 ```
 
 Place the identical `secret.hex` on each participating node:
@@ -251,7 +260,7 @@ Uninstall cleanly at any time with `powershell -ExecutionPolicy Bypass -File .\w
 
 ## Configuration (`~/.config/desk-presence/config.json`)
 
-Both macOS and Windows daemons and `mcp/desk_presence_mcp.py` share a unified config schema at `~/.config/desk-presence/config.json` (see [config/config.example.json](config/config.example.json)) and automatically accept `snake_case`, `camelCase`, or `PascalCase` keys for seamless backwards compatibility.
+Both macOS and Windows daemons and `mcp/desk_presence_mcp.py` share a unified config schema at `~/.config/desk-presence/config.json` (see [config/config.example.json](config/config.example.json) and [protocol/config.schema.json](protocol/config.schema.json)). Every component writes `snake_case` keys as UTF-8 without a BOM and still reads the `camelCase` and `PascalCase` keys older builds wrote; the exact rules for this and the other shared files are in [protocol/state-files.md](protocol/state-files.md).
 
 | Key | Default | Purpose |
 |---|---:|---|

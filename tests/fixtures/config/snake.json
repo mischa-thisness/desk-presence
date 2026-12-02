@@ -1,0 +1,25 @@
+{
+  "node_name": "fixture-node",
+  "enabled": false,
+  "lock_rssi_dbm": -86.5,
+  "unlock_rssi_dbm": -68,
+  "absent_lock_sec": 25.0,
+  "unlock_max_retries": 5,
+  "paused_until_ms": 1795910400000,
+  "walk_back_phone_unlocked_within_sec": 120,
+  "agent_mcp_enabled": false,
+  "agent_mcp_port": 18500,
+  "agent_allow_lock": false,
+  "agent_allow_unlock": false,
+  "peers": [
+    {
+      "id": "phone-beacon",
+      "name": "Test Phone",
+      "role": "android",
+      "node_id": 1,
+      "host": "192.0.2.30",
+      "notes": "fixture peer"
+    }
+  ],
+  "user_extra_key": "kept"
+}

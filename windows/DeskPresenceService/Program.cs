@@ -770,8 +770,25 @@ internal static class CredentialVault
 
         if (File.Exists(userSecretPath))
         {
-            File.Copy(userSecretPath, SystemSecretPath, overwrite: true);
+            // The Credential Provider reads the system copy as raw ASCII hex, so a byte-for-byte copy of a user
+            // file with a BOM or in UTF-16 (a PowerShell 5.1 '>' redirect) only failed at the lock screen.
+            // File.ReadAllText decodes any BOM'd encoding; write back exactly 64 ASCII hex characters plus LF.
+            string? canonical = CanonicalSecretHex(File.ReadAllText(userSecretPath));
+            if (canonical == null)
+                throw new InvalidDataException($"{userSecretPath} does not contain exactly 64 hex characters; the system copy was not updated.");
+            string tmp = SystemSecretPath + ".tmp";
+            File.WriteAllText(tmp, canonical + "\n", Encoding.ASCII);
+            File.Move(tmp, SystemSecretPath, overwrite: true);
         }
+    }
+
+    /// <summary>Lower-case 64-character hex form of a secret.hex file's text, or null when it is not a 256-bit key.</summary>
+    internal static string? CanonicalSecretHex(string text)
+    {
+        byte[]? key = DPProtocol.HexToBytes(text.Trim('﻿', ' ', '\t', '\r', '\n'));
+        if (key == null || key.Length != 32) return null;
+        try { return Convert.ToHexString(key).ToLowerInvariant(); }
+        finally { CryptographicOperations.ZeroMemory(key); }
     }
 
     public static void SaveEncryptedCredential(string domain, string username, string password, string userSid, byte[] secretEntropy)
@@ -1033,7 +1050,12 @@ public static class Program
         }
         if (args.Contains("--sync-system-secret"))
         {
-            CredentialVault.EnsureProgramDataPermissions(SecretPath);
+            try { CredentialVault.EnsureProgramDataPermissions(SecretPath); }
+            catch (InvalidDataException ex)
+            {
+                Console.Error.WriteLine(ex.Message);
+                return 1;
+            }
             Console.WriteLine("Synced secret to C:\\ProgramData\\DeskPresence (SYSTEM + Administrators ACL).");
             return 0;
         }
@@ -1329,11 +1351,64 @@ public static class Program
             string bomProbe = Path.Combine(Path.GetTempPath(), "desk-presence-selftest-bom-" + Guid.NewGuid().ToString("N") + ".json");
             try
             {
-                WriteAllTextAtomic(bomProbe, "{\"node_name\":\"x\"}");
+                WriteAllTextAtomic(bomProbe, "{\r\n  \"node_name\": \"x\"\r\n}");
                 byte[] head = File.ReadAllBytes(bomProbe);
-                Expect(head.Length > 0 && head[0] == (byte)'{', "State files are written as UTF-8 without a BOM (Python can parse them)");
+                Expect(head.Length > 0 && head[0] == (byte)'{' && Array.IndexOf(head, (byte)'\r') < 0 && head[^1] == (byte)'\n',
+                    "State files are written as UTF-8 without a BOM, with LF line endings (Python can parse them)");
+
+                var sleepSnake = ParseSleepState(JsonSerializer.Serialize(new PersistedSleepState { SleepModeActive = true, PendingLocalCommand = "on", UpdatedAtMs = 42 }, StateFileJson));
+                var sleepLegacy = ParseSleepState("""{"SleepModeActive":true,"PendingLocalCommand":"off","UpdatedAtMs":7}""");
+                var sleepCamel = ParseSleepState("""{"sleepModeActive":true,"pendingLocalCommand":"toggle"}""");
+                string sleepJson = JsonSerializer.Serialize(new PersistedSleepState(), StateFileJson);
+                Expect(sleepSnake is { SleepModeActive: true, PendingLocalCommand: "on", UpdatedAtMs: 42 }
+                       && sleepLegacy is { SleepModeActive: true, PendingLocalCommand: "off", UpdatedAtMs: 7 }
+                       && sleepCamel is { SleepModeActive: true, PendingLocalCommand: "toggle" }
+                       && sleepJson.Contains("\"sleep_mode_active\"", StringComparison.Ordinal) && !sleepJson.Contains("SleepModeActive", StringComparison.Ordinal),
+                    "sleep_mode.json is written in snake_case and read in every key style");
+
+                var canonCfg = ConfigToCanonicalJson(new DeskConfig { Peers = { new PeerNode { Id = "p", NodeId = 2 } } });
+                Expect(canonCfg.ContainsKey("walk_back_phone_unlocked_within_sec") && canonCfg.ContainsKey("agent_mcp_port")
+                       && canonCfg["peers"]![0]!["node_id"]!.GetValue<int>() == 2 && !canonCfg.ContainsKey("NodeName"),
+                    "config.json is written with canonical snake_case keys (protocol/config.schema.json)");
+
+                File.WriteAllText(bomProbe, " 0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789ABCDEF\r\n", Encoding.Unicode);
+                string? canonSecret = CredentialVault.CanonicalSecretHex(File.ReadAllText(bomProbe));
+                Expect(canonSecret == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                       && CredentialVault.CanonicalSecretHex("abcd") == null,
+                    "--sync-system-secret normalizes a UTF-16/BOM secret.hex to 64 ASCII hex characters for the Credential Provider");
             }
             finally { try { File.Delete(bomProbe); } catch { } }
+        }
+        {
+            string? fxDir = FindRepoFixtureDir(Path.Combine("tests", "fixtures", "config"));
+            if (fxDir == null)
+            {
+                Console.WriteLine("  [SKIP] Config golden fixtures (tests/fixtures/config not found above the working or exe directory)");
+            }
+            else
+            {
+                var spec = JsonNode.Parse(File.ReadAllText(Path.Combine(fxDir, "expected.json")))!.AsObject();
+                var expectedCfg = spec["expected"]!.AsObject();
+                var bad = new List<string>();
+                foreach (var n in spec["valid"]!.AsArray())
+                {
+                    string name = n!.GetValue<string>();
+                    if (!TryDeserializeConfig(File.ReadAllText(Path.Combine(fxDir, name)), out var fxCfg, out _))
+                    {
+                        bad.Add(name + ":unparsed");
+                        continue;
+                    }
+                    var canon = JsonNode.Parse(ConfigToCanonicalJson(fxCfg).ToJsonString())!.AsObject();
+                    foreach (var kv in expectedCfg)
+                        if (!JsonLooseEquals(kv.Value, canon[kv.Key])) bad.Add($"{name}:{kv.Key}");
+                }
+                foreach (var n in spec["invalid"]!.AsArray())
+                {
+                    string name = n!.GetValue<string>();
+                    if (TryDeserializeConfig(File.ReadAllText(Path.Combine(fxDir, name)), out _, out _)) bad.Add(name + ":parsed");
+                }
+                Expect(bad.Count == 0, $"Config golden fixtures decode identically in every key style ({(bad.Count == 0 ? "all match" : string.Join(", ", bad))})");
+            }
         }
         {
             // A typo in config.json keeps the last good config live and is never saved over.
@@ -1760,6 +1835,9 @@ public static class Program
     private static void WriteAllTextAtomic(string path, string content)
     {
         string tmp = path + ".tmp";
+        // LF line endings on every platform (indented System.Text.Json output uses CRLF on Windows).
+        content = content.Replace("\r\n", "\n", StringComparison.Ordinal);
+        if (!content.EndsWith('\n')) content += "\n";
         File.WriteAllText(tmp, content, Utf8NoBom);
         File.Move(tmp, path, overwrite: true);
     }
@@ -1958,10 +2036,82 @@ public static class Program
             AppendEventLog(problem == "config_unreadable" ? "config_save_refused:config_unreadable" : "config_save_refused:config_parse_error");
             return false;
         }
-        var json = JsonSerializer.Serialize(_config, new JsonSerializerOptions { WriteIndented = true });
-        WriteAllTextAtomic(ConfigPath, json);
+        WriteAllTextAtomic(ConfigPath, ConfigToCanonicalJson(_config).ToJsonString(StateFileJson));
         _configLastWriteUtc = File.GetLastWriteTimeUtc(ConfigPath);
         return true;
+    }
+
+    // protocol/state-files.md: shared files use snake_case keys, UTF-8 without BOM, LF line endings.
+    internal static readonly JsonSerializerOptions StateFileJson = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower
+    };
+
+    /// <summary>The config in its canonical on-disk form (snake_case keys, protocol/config.schema.json).</summary>
+    internal static JsonObject ConfigToCanonicalJson(DeskConfig cfg)
+        => JsonSerializer.SerializeToNode(cfg, StateFileJson)!.AsObject();
+
+    /// <summary>Self-test helper: the repo's golden-fixture directory, searched upwards from the working and exe directories.</summary>
+    internal static string? FindRepoFixtureDir(string relative)
+    {
+        foreach (string start in new[] { Environment.CurrentDirectory, AppContext.BaseDirectory })
+        {
+            for (var dir = new DirectoryInfo(start); dir != null; dir = dir.Parent)
+            {
+                string cand = Path.Combine(dir.FullName, relative);
+                if (File.Exists(Path.Combine(cand, "expected.json"))) return cand;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>Golden-fixture equality: numbers compare by value (-68 == -68.0); objects compare the expected keys.</summary>
+    internal static bool JsonLooseEquals(JsonNode? expected, JsonNode? actual)
+    {
+        switch (expected)
+        {
+            case null:
+                return actual == null;
+            case JsonObject eo:
+                if (actual is not JsonObject ao) return false;
+                foreach (var kv in eo)
+                    if (!ao.TryGetPropertyValue(kv.Key, out var av) || !JsonLooseEquals(kv.Value, av)) return false;
+                return true;
+            case JsonArray ea:
+                if (actual is not JsonArray aa || aa.Count != ea.Count) return false;
+                for (int i = 0; i < ea.Count; i++)
+                    if (!JsonLooseEquals(ea[i], aa[i])) return false;
+                return true;
+            case JsonValue ev:
+                if (actual is not JsonValue avv) return false;
+                var ek = ev.GetValueKind();
+                var ak = avv.GetValueKind();
+                if (ek == JsonValueKind.Number && ak == JsonValueKind.Number) return ev.GetValue<double>() == avv.GetValue<double>();
+                if (ek != ak) return false;
+                return ek != JsonValueKind.String || ev.GetValue<string>() == avv.GetValue<string>();
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>Reads sleep_mode.json in any key style (snake_case today; PascalCase/camelCase from older builds).</summary>
+    internal static PersistedSleepState? ParseSleepState(string json)
+    {
+        if (JsonNode.Parse(json) is not JsonObject o) return null;
+        var m = new Dictionary<string, JsonNode?>(StringComparer.Ordinal);
+        foreach (var kv in o) m[NormalizeConfigKey(kv.Key)] = kv.Value;
+        bool B(string k) => m.TryGetValue(k, out var v) && v is JsonValue jv && jv.GetValueKind() == JsonValueKind.True;
+        string S(string k) => m.TryGetValue(k, out var v) && v is JsonValue jv && jv.GetValueKind() == JsonValueKind.String ? jv.GetValue<string>() : "";
+        long L(string k) => m.TryGetValue(k, out var v) && v is JsonValue jv && jv.GetValueKind() == JsonValueKind.Number ? (long)Math.Round(jv.GetValue<double>()) : 0L;
+        return new PersistedSleepState
+        {
+            SleepModeActive = B("sleepmodeactive"),
+            SleepModeFromRemote = B("sleepmodefromremote"),
+            LocalOverrideUntilRemoteClear = B("localoverrideuntilremoteclear"),
+            PendingLocalCommand = S("pendinglocalcommand"),
+            UpdatedAtMs = L("updatedatms")
+        };
     }
 
     private static void LoadPersistedSleepState()
@@ -1969,7 +2119,7 @@ public static class Program
         if (!File.Exists(SleepStatePath)) return;
         try
         {
-            var st = JsonSerializer.Deserialize<PersistedSleepState>(File.ReadAllText(SleepStatePath));
+            var st = ParseSleepState(File.ReadAllText(SleepStatePath));
             if (st != null)
             {
                 _sleepModeActive = st.SleepModeActive;
@@ -1993,7 +2143,7 @@ public static class Program
                 PendingLocalCommand = pendingCmd,
                 UpdatedAtMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
             };
-            var json = JsonSerializer.Serialize(st, new JsonSerializerOptions { WriteIndented = true });
+            var json = JsonSerializer.Serialize(st, StateFileJson);
             WriteAllTextAtomic(SleepStatePath, json);
             _sleepStateLastWriteUtc = File.GetLastWriteTimeUtc(SleepStatePath);
         }
@@ -2007,14 +2157,14 @@ public static class Program
         {
             try
             {
-                var loaded = JsonSerializer.Deserialize<PersistedSleepState>(File.ReadAllText(SleepStatePath));
+                var loaded = ParseSleepState(File.ReadAllText(SleepStatePath));
                 if (loaded != null) st = loaded;
             }
             catch { }
         }
         st.PendingLocalCommand = cmd;
         st.UpdatedAtMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        var json = JsonSerializer.Serialize(st, new JsonSerializerOptions { WriteIndented = true });
+        var json = JsonSerializer.Serialize(st, StateFileJson);
         WriteAllTextAtomic(SleepStatePath, json);
         Console.WriteLine($"Queued Sleep Mode command '{cmd}' for DeskPresenceService daemon.");
     }
@@ -2028,7 +2178,7 @@ public static class Program
             if (mtime == _sleepStateLastWriteUtc) return;
             _sleepStateLastWriteUtc = mtime;
 
-            var st = JsonSerializer.Deserialize<PersistedSleepState>(File.ReadAllText(SleepStatePath));
+            var st = ParseSleepState(File.ReadAllText(SleepStatePath));
             if (st == null || string.IsNullOrEmpty(st.PendingLocalCommand)) return;
             string cmd = st.PendingLocalCommand;
             PersistSleepStateLocked(pendingCmd: "");

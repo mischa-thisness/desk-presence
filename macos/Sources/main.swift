@@ -26,6 +26,21 @@ enum DPStateFiles {
         return data
     }
 
+    /// Encoder for shared files: snake_case keys, sorted, pretty-printed with LF, UTF-8 without BOM.
+    static func encoder() -> JSONEncoder {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        enc.keyEncodingStrategy = .convertToSnakeCase
+        return enc
+    }
+
+    /// Writes `data` plus a trailing newline atomically.
+    static func writeAtomic(_ data: Data, toPath path: String) throws {
+        var out = data
+        if out.last != 0x0A { out.append(0x0A) }
+        try out.write(to: URL(fileURLWithPath: path), options: .atomic)
+    }
+
     /// nil when the file is missing or parses as a JSON object; otherwise why it cannot be used.
     /// A config.json in that state is never overwritten.
     static func configFileProblem(atPath path: String) -> String? {
@@ -200,13 +215,18 @@ struct PersistedSleepState: Codable {
         self.updatedAtMs = updatedAtMs
     }
 
+    /// Accepts snake_case (current, protocol/state-files.md) as well as camelCase/PascalCase from older builds.
     init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        sleepModeActive = try c.decodeIfPresent(Bool.self, forKey: .sleepModeActive) ?? false
-        sleepModeFromRemote = try c.decodeIfPresent(Bool.self, forKey: .sleepModeFromRemote) ?? false
-        localOverrideUntilRemoteClear = try c.decodeIfPresent(Bool.self, forKey: .localOverrideUntilRemoteClear) ?? false
-        pendingLocalCommand = try c.decodeIfPresent(String.self, forKey: .pendingLocalCommand) ?? ""
-        updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs) ?? 0
+        let c = try decoder.container(keyedBy: DynamicCodingKey.self)
+        var map: [String: DynamicCodingKey] = [:]
+        for k in c.allKeys {
+            map[k.stringValue.replacingOccurrences(of: "_", with: "").lowercased()] = k
+        }
+        sleepModeActive = map["sleepmodeactive"].flatMap { try? c.decode(Bool.self, forKey: $0) } ?? false
+        sleepModeFromRemote = map["sleepmodefromremote"].flatMap { try? c.decode(Bool.self, forKey: $0) } ?? false
+        localOverrideUntilRemoteClear = map["localoverrideuntilremoteclear"].flatMap { try? c.decode(Bool.self, forKey: $0) } ?? false
+        pendingLocalCommand = map["pendinglocalcommand"].flatMap { try? c.decode(String.self, forKey: $0) } ?? ""
+        updatedAtMs = map["updatedatms"].flatMap { try? c.decode(Int64.self, forKey: $0) } ?? 0
     }
 }
 
@@ -1388,10 +1408,8 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             configLastMtime = mtime
             applyLoadedConfigData(data)
         } else {
-            let enc = JSONEncoder()
-            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-            if let data = try? enc.encode(config) {
-                try? data.write(to: URL(fileURLWithPath: p), options: .atomic)
+            if let data = try? DPStateFiles.encoder().encode(config) {
+                try? DPStateFiles.writeAtomic(data, toPath: p)
                 configLastMtime = (try? fm.attributesOfItem(atPath: p)[.modificationDate]) as? Date
             }
         }
@@ -1434,7 +1452,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
 
     private func loadPersistedSleepState() {
         guard let data = FileManager.default.contents(atPath: sleepStatePath),
-              let st = try? JSONDecoder().decode(PersistedSleepState.self, from: data) else { return }
+              let st = try? JSONDecoder().decode(PersistedSleepState.self, from: DPStateFiles.stripBOM(data)) else { return }
         sleepModeActive = st.sleepModeActive
         sleepModeFromRemote = st.sleepModeFromRemote
         localOverrideUntilRemoteClear = st.localOverrideUntilRemoteClear
@@ -1448,16 +1466,14 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             pendingLocalCommand: pendingCmd,
             updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000.0)
         )
-        let enc = JSONEncoder()
-        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? enc.encode(st) {
-            try? data.write(to: URL(fileURLWithPath: sleepStatePath), options: .atomic)
+        if let data = try? DPStateFiles.encoder().encode(st) {
+            try? DPStateFiles.writeAtomic(data, toPath: sleepStatePath)
         }
     }
 
     private func processPendingLocalSleepCommand() {
         guard let data = FileManager.default.contents(atPath: sleepStatePath),
-              let st = try? JSONDecoder().decode(PersistedSleepState.self, from: data),
+              let st = try? JSONDecoder().decode(PersistedSleepState.self, from: DPStateFiles.stripBOM(data)),
               !st.pendingLocalCommand.isEmpty else { return }
         let cmd = st.pendingLocalCommand
         persistSleepState(pendingCmd: "")
@@ -2029,11 +2045,9 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             appendEventLog(problem == "config_unreadable" ? "config_save_refused:config_unreadable" : "config_save_refused:config_parse_error")
             return false
         }
-        let enc = JSONEncoder()
-        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? enc.encode(config) else { return false }
+        guard let data = try? DPStateFiles.encoder().encode(config) else { return false }
         do {
-            try data.write(to: URL(fileURLWithPath: p), options: .atomic)
+            try DPStateFiles.writeAtomic(data, toPath: p)
         } catch {
             return false
         }
@@ -2789,13 +2803,11 @@ func sendLocalSleepCommand(_ cmd: String) {
     let stateDir = NSHomeDirectory() + "/.local/state/desk-presence"
     try? FileManager.default.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
     let path = stateDir + "/sleep_mode.json"
-    var st = (FileManager.default.contents(atPath: path).flatMap { try? JSONDecoder().decode(PersistedSleepState.self, from: $0) }) ?? PersistedSleepState()
+    var st = (FileManager.default.contents(atPath: path).flatMap { try? JSONDecoder().decode(PersistedSleepState.self, from: DPStateFiles.stripBOM($0)) }) ?? PersistedSleepState()
     st.pendingLocalCommand = cmd
     st.updatedAtMs = Int64(Date().timeIntervalSince1970 * 1000.0)
-    let enc = JSONEncoder()
-    enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-    if let data = try? enc.encode(st) {
-        try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
+    if let data = try? DPStateFiles.encoder().encode(st) {
+        try? DPStateFiles.writeAtomic(data, toPath: path)
     }
     DistributedNotificationCenter.default().postNotificationName(
         NSNotification.Name("us.thisness.deskpresence.sleep_cmd"), object: nil, userInfo: nil, deliverImmediately: true)
@@ -2903,6 +2915,76 @@ func runSelfTest() -> Int32 {
            && decodedCfg!.dockedAbsentLockSec == 60.0 && decodedCfg!.localInputGraceSec == 45.0 && decodedCfg!.weakRssiInputGraceSec == 10.0
            && decodedCfg!.skipWalkAwayWhenDisplaysOff == true && decodedCfg!.rearmAbsentSec == 20.0 && decodedCfg!.rearmWeakHoldSec == 10.0,
            "Backwards-compatible DeskConfig decoding")
+
+    // 2a) Shared on-disk format (protocol/state-files.md): golden fixtures read identically by every implementation,
+    //     snake_case writes, and sleep_mode.json readable in every key style.
+    func findConfigFixtureDir() -> String? {
+        let starts: [String] = [FileManager.default.currentDirectoryPath,
+                                (CommandLine.arguments[0] as NSString).deletingLastPathComponent]
+        for start in starts {
+            var dir: String = start
+            for _ in 0..<12 {
+                let cand: String = dir + "/tests/fixtures/config"
+                if FileManager.default.fileExists(atPath: cand + "/expected.json") { return cand }
+                let parent: String = (dir as NSString).deletingLastPathComponent
+                if parent == dir || parent.isEmpty { break }
+                dir = parent
+            }
+        }
+        return nil
+    }
+    func looseJSONEqual(_ expected: Any?, _ actual: Any?) -> Bool {
+        guard let e = expected else { return actual == nil }
+        if let eo = e as? [String: Any] {
+            guard let ao = actual as? [String: Any] else { return false }
+            return eo.allSatisfy { looseJSONEqual($0.value, ao[$0.key]) }
+        }
+        if let ea = e as? [Any] {
+            guard let aa = actual as? [Any], aa.count == ea.count else { return false }
+            return zip(ea, aa).allSatisfy { looseJSONEqual($0.0, $0.1) }
+        }
+        if let es = e as? String { return (actual as? String) == es }
+        if let en = e as? NSNumber {
+            guard let an = actual as? NSNumber else { return false }
+            return en.doubleValue == an.doubleValue
+        }
+        return false
+    }
+    if let fxDir = findConfigFixtureDir(),
+       let specData = FileManager.default.contents(atPath: fxDir + "/expected.json"),
+       let spec = (try? JSONSerialization.jsonObject(with: specData)) as? [String: Any],
+       let validNames = spec["valid"] as? [String], let invalidNames = spec["invalid"] as? [String],
+       let expectedCfg = spec["expected"] as? [String: Any] {
+        var bad: [String] = []
+        for name in validNames {
+            guard let raw = FileManager.default.contents(atPath: fxDir + "/" + name),
+                  let fxCfg = try? JSONDecoder().decode(DeskConfig.self, from: DPStateFiles.stripBOM(raw)),
+                  let encoded = try? DPStateFiles.encoder().encode(fxCfg),
+                  let canon = (try? JSONSerialization.jsonObject(with: encoded)) as? [String: Any] else {
+                bad.append(name + ":unparsed")
+                continue
+            }
+            for (k, v) in expectedCfg where !looseJSONEqual(v, canon[k]) { bad.append(name + ":" + k) }
+        }
+        for name in invalidNames where DPStateFiles.configFileProblem(atPath: fxDir + "/" + name) == nil {
+            bad.append(name + ":parsed")
+        }
+        expect(bad.isEmpty, "Config golden fixtures decode identically in every key style (\(bad.isEmpty ? "all match" : bad.joined(separator: ", ")))")
+    } else {
+        print("  [SKIP] Config golden fixtures (tests/fixtures/config not found above the working or executable directory)")
+    }
+    let sleepEncoded: Data = (try? DPStateFiles.encoder().encode(PersistedSleepState(sleepModeActive: true, pendingLocalCommand: "on"))) ?? Data()
+    let sleepText: String = String(data: sleepEncoded, encoding: .utf8) ?? ""
+    let sleepRoundTrip: PersistedSleepState? = try? JSONDecoder().decode(PersistedSleepState.self, from: sleepEncoded)
+    let sleepPascal: PersistedSleepState? = try? JSONDecoder().decode(PersistedSleepState.self, from: Data(#"{"SleepModeActive":true,"PendingLocalCommand":"off"}"#.utf8))
+    let sleepCamel: PersistedSleepState? = try? JSONDecoder().decode(PersistedSleepState.self, from: Data(#"{"sleepModeActive":true,"pendingLocalCommand":"toggle"}"#.utf8))
+    expect(sleepText.contains("\"sleep_mode_active\"") && !sleepText.contains("sleepModeActive")
+           && sleepRoundTrip?.sleepModeActive == true && sleepRoundTrip?.pendingLocalCommand == "on"
+           && sleepPascal?.pendingLocalCommand == "off" && sleepCamel?.pendingLocalCommand == "toggle",
+           "sleep_mode.json is written in snake_case and read in every key style")
+    let cfgEncoded: String = (try? DPStateFiles.encoder().encode(DeskConfig())).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+    expect(cfgEncoded.contains("\"walk_back_phone_unlocked_within_sec\"") && cfgEncoded.contains("\"agent_mcp_port\"") && !cfgEncoded.contains("lockRssiDbm"),
+           "config.json is written with canonical snake_case keys (protocol/config.schema.json)")
 
     // 2b) Guardrails: never walk-away lock already-off displays, never re-arm on brief jitter, never wake lit wake-only displays
     expect(DeskPresenceDaemon.shouldSkipWalkAway(skipWhenDisplaysOff: true, displaysAsleep: true),

@@ -1,0 +1,40 @@
+{
+  "description": "Every reader (Python, Windows, macOS self-tests) must decode each file in 'valid' to these canonical snake_case values, and must reject every file in 'invalid' without falling back to defaults. Keys not listed in a fixture take the documented defaults.",
+  "valid": [
+    "snake.json",
+    "camel_legacy.json",
+    "pascal_legacy.json",
+    "pascal_bom_legacy.json"
+  ],
+  "invalid": [
+    "invalid_unterminated.json"
+  ],
+  "expected": {
+    "node_name": "fixture-node",
+    "enabled": false,
+    "lock_rssi_dbm": -86.5,
+    "unlock_rssi_dbm": -68.0,
+    "absent_lock_sec": 25.0,
+    "unlock_max_retries": 5,
+    "paused_until_ms": 1795910400000,
+    "walk_back_phone_unlocked_within_sec": 120.0,
+    "agent_mcp_enabled": false,
+    "agent_mcp_port": 18500,
+    "agent_allow_lock": false,
+    "agent_allow_unlock": false,
+    "peers": [
+      {
+        "id": "phone-beacon",
+        "name": "Test Phone",
+        "role": "android",
+        "node_id": 1,
+        "host": "192.0.2.30",
+        "notes": "fixture peer"
+      }
+    ],
+    "rearm_absent_sec": 20.0,
+    "sleep_mode_locks_screen": false,
+    "agent_unlock_requires_proximity": true,
+    "walk_back_require_phone_unlocked": true
+  }
+}

@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DeskPresence config.json",
+  "description": "Shared configuration read by the Windows daemon, the macOS daemon and mcp/desk_presence_mcp.py. Canonical keys are snake_case; readers also accept the camelCase and PascalCase spellings written by older builds (a key matches when it is equal after removing underscores and lower-casing). Unknown keys are allowed and are preserved by every writer. Encoding and write rules: protocol/state-files.md.",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "node_name": { "type": "string", "maxLength": 64, "default": "", "description": "Display label; empty means the OS host name." },
+    "enabled": { "type": "boolean", "default": true, "description": "Master toggle for proximity automation (false = paused)." },
+    "walk_away_lock_enabled": { "type": "boolean", "default": true },
+    "walk_back_wake_enabled": { "type": "boolean", "default": true },
+    "walk_back_auto_unlock_enabled": { "type": "boolean", "default": true, "description": "File-only guardrail." },
+    "walk_back_require_phone_unlocked": { "type": "boolean", "default": true, "description": "File-only guardrail." },
+    "walk_back_phone_unlocked_within_sec": { "type": "number", "minimum": 0, "maximum": 86400, "default": 300.0, "description": "File-only guardrail." },
+    "lock_rssi_dbm": { "type": "number", "minimum": -110, "maximum": -40, "default": -84.0 },
+    "lock_weak_hold_sec": { "type": "number", "minimum": 1, "maximum": 120, "default": 4.0 },
+    "absent_lock_sec": { "type": "number", "minimum": 3, "maximum": 600, "default": 15.0 },
+    "docked_absent_lock_sec": { "type": "number", "minimum": 10, "maximum": 1800, "default": 60.0 },
+    "local_input_grace_sec": { "type": "number", "minimum": 0, "maximum": 600, "default": 45.0 },
+    "weak_rssi_input_grace_sec": { "type": "number", "minimum": 0, "maximum": 300, "default": 10.0 },
+    "unlock_rssi_dbm": { "type": "number", "minimum": -100, "maximum": -30, "default": -70.0 },
+    "unlock_hold_sec": { "type": "number", "minimum": 0.2, "maximum": 30, "default": 1.5 },
+    "cooldown_sec": { "type": "number", "minimum": 1, "maximum": 300, "default": 10.0 },
+    "desk_present_rssi_dbm": { "type": "number", "minimum": -105, "maximum": -35, "default": -78.0 },
+    "unlock_max_retries": { "type": "integer", "minimum": 0, "default": 3 },
+    "unlock_retry_delay_sec": { "type": "number", "minimum": 0, "default": 3.0 },
+    "skip_walk_away_when_displays_off": { "type": "boolean", "default": true },
+    "rearm_absent_sec": { "type": "number", "minimum": 5, "maximum": 600, "default": 20.0 },
+    "rearm_weak_hold_sec": { "type": "number", "minimum": 2, "maximum": 300, "default": 10.0 },
+    "sleep_mode_keep_ble_awake": { "type": "boolean", "default": true },
+    "sleep_mode_locks_screen": { "type": "boolean", "default": false },
+    "sleep_mode_auto_unlock_on_wake": { "type": "boolean", "default": true, "description": "File-only guardrail." },
+    "paused_until_ms": { "type": "integer", "minimum": 0, "default": 0, "description": "Unix epoch milliseconds when a timed pause ends; 0 = no timed pause." },
+    "peers": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["id"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "name": { "type": "string", "maxLength": 64 },
+          "role": { "type": "string", "maxLength": 32, "default": "beacon" },
+          "node_id": { "type": "integer", "minimum": 1, "maximum": 255, "default": 1 },
+          "host": { "type": "string", "maxLength": 255 },
+          "notes": { "type": "string", "maxLength": 256 }
+        }
+      }
+    },
+    "agent_mcp_enabled": { "type": "boolean", "default": true, "description": "File-only guardrail: kill switch for /mcp and /api/v1/*." },
+    "agent_mcp_port": { "type": "integer", "minimum": 1024, "maximum": 65535, "default": 18431, "description": "File-only guardrail." },
+    "agent_allow_lock": { "type": "boolean", "default": true, "description": "File-only guardrail." },
+    "agent_allow_unlock": { "type": "boolean", "default": false, "description": "File-only guardrail." },
+    "agent_unlock_requires_proximity": { "type": "boolean", "default": true, "description": "File-only guardrail." },
+    "agent_remote_token": { "type": "string", "default": "", "description": "Bearer token for non-loopback clients. A secret: never returned by any API." }
+  }
+}

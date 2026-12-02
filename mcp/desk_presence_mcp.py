@@ -386,8 +386,11 @@ def read_config_raw() -> Tuple[Dict[str, Any], Optional[str]]:
 
 def load_config_with_style() -> Tuple[Dict[str, Any], str, Dict[str, Any]]:
     raw, _ = read_config_raw()
+    return normalize_config(raw), _detect_config_style(raw), raw
 
-    style = _detect_config_style(raw)
+
+def normalize_config(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """Canonical snake_case view of a parsed config.json in any key style, with defaults filled in."""
     cfg: Dict[str, Any] = {k: (list(v[2]) if isinstance(v[2], list) else v[2]) for k, v in CONFIG_KEY_MAP.items()}
     for rk, rv in raw.items():
         nk = str(rk).replace("_", "").lower()
@@ -403,7 +406,7 @@ def load_config_with_style() -> Tuple[Dict[str, Any], str, Dict[str, Any]]:
             cfg["peers"] = peers
         else:
             cfg[sk] = rv
-    return cfg, style, raw
+    return cfg
 
 
 def load_config() -> Dict[str, Any]:
@@ -460,9 +463,7 @@ def save_config(cfg: Dict[str, Any], preserve_style: Optional[str] = None) -> No
 
     p = config_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, p)
+    _write_json_atomic(p, out)
 
 
 def _append_event(msg: str) -> None:
@@ -611,25 +612,23 @@ def _write_sleep_state(active: bool, pending_cmd: str = "") -> None:
     sp = sleep_state_path()
     sp.parent.mkdir(parents=True, exist_ok=True)
     now_ms = int(time.time() * 1000)
-    if current_platform() == "windows":
-        payload = {
-            "SleepModeActive": active,
-            "SleepModeFromRemote": False,
-            "LocalOverrideUntilRemoteClear": not active,
-            "PendingLocalCommand": pending_cmd,
-            "UpdatedAtMs": now_ms,
-        }
-    else:
-        payload = {
-            "sleepModeActive": active,
-            "sleepModeFromRemote": False,
-            "localOverrideUntilRemoteClear": not active,
-            "pendingLocalCommand": pending_cmd,
-            "updatedAtMs": now_ms,
-        }
-    tmp = sp.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, sp)
+    # protocol/state-files.md: snake_case on every platform; the daemons read every key style.
+    payload = {
+        "sleep_mode_active": active,
+        "sleep_mode_from_remote": False,
+        "local_override_until_remote_clear": not active,
+        "pending_local_command": pending_cmd,
+        "updated_at_ms": now_ms,
+    }
+    _write_json_atomic(sp, payload)
+
+
+def _write_json_atomic(p: Path, obj: Any) -> None:
+    """Shared-file writer: UTF-8 without BOM, LF line endings, trailing newline, atomic replace."""
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(obj, indent=2, sort_keys=True) + "\n")
+    os.replace(tmp, p)
 
 
 # ---------------------------------------------------------------------------
@@ -1985,6 +1984,24 @@ def print_client_config(client: str, include_token: bool = False) -> int:
 # Isolated Self-Test Suite (Zero Mutation to User's Real ~/.config)
 # ---------------------------------------------------------------------------
 
+def _config_fixture_dir() -> Optional[Path]:
+    d = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "config"
+    return d if (d / "expected.json").is_file() else None
+
+
+def _loose_json_equal(expected: Any, actual: Any) -> bool:
+    """Equality for golden fixtures: numbers compare by value (-68 == -68.0); objects compare expected keys."""
+    if isinstance(expected, bool) or isinstance(actual, bool):
+        return isinstance(expected, bool) and isinstance(actual, bool) and expected == actual
+    if isinstance(expected, (int, float)) and isinstance(actual, (int, float)):
+        return float(expected) == float(actual)
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        return all(k in actual and _loose_json_equal(v, actual[k]) for k, v in expected.items())
+    if isinstance(expected, list) and isinstance(actual, list):
+        return len(expected) == len(actual) and all(_loose_json_equal(x, y) for x, y in zip(expected, actual))
+    return bool(expected == actual)
+
+
 def run_self_test() -> int:
     failures = 0
 
@@ -2228,6 +2245,30 @@ def run_self_test() -> int:
             expect(ok_dg and "config_parse_error" in dg_broken.get("issues", []) and dg_broken.get("checks", {}).get("config_parse_error")
                    and any("config_save_refused" in ev for ev in dg_broken.get("recent_events", [])),
                    "presence_diagnostics reports config_parse_error and the refused save is logged")
+            # Golden fixtures shared with the Windows and macOS self-tests (protocol/state-files.md).
+            fx_dir = _config_fixture_dir()
+            if fx_dir is None:
+                print("  [SKIP] config golden fixtures (tests/fixtures/config not found next to this script)")
+            else:
+                fx_spec = _read_json_file(fx_dir / "expected.json")
+                fx_bad: List[str] = []
+                for fx_name in fx_spec["valid"]:
+                    fx_cfg = normalize_config(_read_json_file(fx_dir / fx_name))
+                    fx_bad += [f"{fx_name}:{k}" for k, v in fx_spec["expected"].items() if not _loose_json_equal(v, fx_cfg.get(k))]
+                for fx_name in fx_spec["invalid"]:
+                    try:
+                        _read_json_file(fx_dir / fx_name)
+                        fx_bad.append(f"{fx_name}:parsed")
+                    except ValueError:
+                        pass
+                expect(not fx_bad and len(fx_spec["valid"]) >= 4,
+                       f"config golden fixtures decode identically in every key style ({', '.join(fx_bad) or 'all match'})")
+            _write_sleep_state(active=True, pending_cmd="on")
+            sleep_raw = sleep_file.read_bytes()
+            expect(json.loads(sleep_raw.decode("utf-8")).get("sleep_mode_active") is True and b"\r" not in sleep_raw
+                   and not sleep_raw.startswith(bom) and b"sleepModeActive" not in sleep_raw and b"SleepModeActive" not in sleep_raw,
+                   "sleep_mode.json is written in snake_case, UTF-8 without BOM, LF line endings on every platform")
+
             cfg_file.write_bytes(cfg_bytes_saved)
             if sleep_bytes_saved is None:
                 sleep_file.unlink()
