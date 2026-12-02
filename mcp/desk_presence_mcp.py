@@ -361,16 +361,31 @@ def _normalize_peer(p: Any) -> Optional[Dict[str, Any]]:
     }
 
 
-def load_config_with_style() -> Tuple[Dict[str, Any], str, Dict[str, Any]]:
-    raw: Dict[str, Any] = {}
+class ConfigFileError(Exception):
+    """config.json exists but is not a readable JSON object; it must never be overwritten in that state."""
+
+
+def _read_json_file(p: Path) -> Any:
+    # utf-8-sig accepts files with or without a UTF-8 BOM (older Windows daemons wrote one).
+    return json.loads(p.read_text(encoding="utf-8-sig"))
+
+
+def read_config_raw() -> Tuple[Dict[str, Any], Optional[str]]:
+    """Returns (raw object, error). error is None when the file is missing or parsed into an object."""
     p = config_path()
     try:
-        if p.exists():
-            parsed = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(parsed, dict):
-                raw = parsed
-    except Exception:
-        raw = {}
+        if not p.exists():
+            return {}, None
+        parsed = _read_json_file(p)
+    except Exception as e:
+        return {}, f"{type(e).__name__}: {e}"
+    if not isinstance(parsed, dict):
+        return {}, "top-level value is not a JSON object"
+    return parsed, None
+
+
+def load_config_with_style() -> Tuple[Dict[str, Any], str, Dict[str, Any]]:
+    raw, _ = read_config_raw()
 
     style = _detect_config_style(raw)
     cfg: Dict[str, Any] = {k: (list(v[2]) if isinstance(v[2], list) else v[2]) for k, v in CONFIG_KEY_MAP.items()}
@@ -396,7 +411,11 @@ def load_config() -> Dict[str, Any]:
 
 
 def save_config(cfg: Dict[str, Any], preserve_style: Optional[str] = None) -> None:
-    _, existing_style, existing_raw = load_config_with_style()
+    existing_raw, err = read_config_raw()
+    if err is not None:
+        # Never replace a file the user may be hand-editing with defaults plus one change.
+        raise ConfigFileError(err)
+    existing_style = _detect_config_style(existing_raw)
     style = preserve_style or (existing_style if existing_raw else "snake")
 
     out: Dict[str, Any] = {}
@@ -465,7 +484,7 @@ def _load_secret_bytes() -> Optional[bytes]:
     if not sp.exists():
         return None
     try:
-        raw = sp.read_text(encoding="utf-8").strip()
+        raw = sp.read_text(encoding="utf-8-sig").strip()
         if len(raw) != 64:
             return None
         return bytes.fromhex(raw)
@@ -556,7 +575,7 @@ def _read_status_file() -> Tuple[Dict[str, Any], float]:
     if not sp.exists():
         return {}, -1.0
     try:
-        data = json.loads(sp.read_text(encoding="utf-8"))
+        data = _read_json_file(sp)
         if isinstance(data, dict):
             ts_ms = data.get("timestamp_ms")
             if isinstance(ts_ms, (int, float)) and ts_ms > 0:
@@ -574,7 +593,7 @@ def _read_sleep_state() -> Dict[str, Any]:
     if not sp.exists():
         return {"sleep_mode_active": False, "sleep_mode_from_remote": False}
     try:
-        raw = json.loads(sp.read_text(encoding="utf-8"))
+        raw = _read_json_file(sp)
         if isinstance(raw, dict):
             norm = {str(k).replace("_", "").lower(): v for k, v in raw.items()}
             return {
@@ -809,7 +828,10 @@ def standalone_status(include_peers: bool = True) -> Dict[str, Any]:
         cfg["enabled"] = True
         cfg["paused_until_ms"] = 0
         paused_until = 0
-        save_config(cfg)
+        try:
+            save_config(cfg)
+        except ConfigFileError:
+            pass  # reported by presence_diagnostics; the unreadable file is left untouched
 
     live, status_age = _read_status_file()
     sleep_st = _read_sleep_state()
@@ -880,7 +902,7 @@ def standalone_events(limit: int = 50, flt: Optional[str] = None) -> Dict[str, A
         try:
             f_low = (flt or "").strip().lower()
             matched = []
-            for line in lp.read_text(encoding="utf-8", errors="replace").splitlines():
+            for line in lp.read_text(encoding="utf-8-sig", errors="replace").splitlines():
                 s = line.strip()
                 if not s:
                     continue
@@ -969,6 +991,18 @@ def _path_present(p: Path) -> bool:
 
 
 def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
+    try:
+        return _execute_standalone_tool(name, args)
+    except ConfigFileError as e:
+        return False, {
+            "ok": False,
+            "error": "config_parse_error",
+            "detail": sanitize_free_text(str(e), MAX_LOG_LINE_LEN),
+            "hint": "config.json is not valid JSON, so it was left untouched. Fix the file on disk and retry.",
+        }
+
+
+def _execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
     cfg = load_config()
     dry_run = os.environ.get("DESK_PRESENCE_DRY_RUN", "") == "1"
 
@@ -1013,11 +1047,12 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
             if dur is not None:
                 mins = max(1.0, min(1440.0, float(dur)))
                 cfg["paused_until_ms"] = now_ms + int(mins * 60_000)
+                save_config(cfg)
                 _append_event(f"agent_paused_{int(mins)}m")
             else:
                 cfg["paused_until_ms"] = 0
+                save_config(cfg)
                 _append_event("agent_paused")
-            save_config(cfg)
             return True, {"ok": True, "action": "pause", "enabled": False, "paused": True, "paused_until_ms": cfg["paused_until_ms"]}
         if act == "resume":
             cfg["enabled"] = True
@@ -2149,6 +2184,46 @@ def run_self_test() -> int:
 
             ok, cfg_set = execute_standalone_tool("presence_config", {"action": "set", "updates": {"node_name": "desk-pc"}})
             expect(ok and cfg_set.get("node_name") == "desk-pc", "presence_config updates non-secret settings")
+
+            # Files written by older Windows daemons start with a UTF-8 BOM; they must load, and a save must keep the user's keys.
+            bom = b"\xef\xbb\xbf"
+            cfg_file = td_path / "config.json"
+            cfg_bytes_saved = cfg_file.read_bytes()
+            sleep_file = sleep_state_path()
+            sleep_bytes_saved = sleep_file.read_bytes() if sleep_file.exists() else None
+            cfg_file.write_bytes(bom + json.dumps({
+                "NodeName": "bom-node", "AgentMcpEnabled": False, "AgentAllowLock": False,
+                "AgentRemoteToken": "bom-remote-token", "Peers": [{"Id": "p1", "NodeId": 1}], "UserNote": "keep me",
+            }).encode("utf-8"))
+            cfg_bom = load_config()
+            ok_bom, _ = execute_standalone_tool("presence_pause", {"action": "pause", "duration_minutes": 5})
+            after_bom = json.loads(cfg_file.read_text(encoding="utf-8"))
+            expect(cfg_bom["node_name"] == "bom-node" and cfg_bom["agent_mcp_enabled"] is False and ok_bom
+                   and after_bom.get("AgentRemoteToken") == "bom-remote-token" and after_bom.get("AgentMcpEnabled") is False
+                   and after_bom.get("AgentAllowLock") is False and after_bom.get("UserNote") == "keep me"
+                   and len(after_bom.get("Peers", [])) == 1 and not cfg_file.read_bytes().startswith(bom),
+                   "config.json with a UTF-8 BOM loads, and a save keeps every user key and writes no BOM")
+            sleep_file.write_bytes(bom + json.dumps({"SleepModeActive": True, "PendingLocalCommand": ""}).encode("utf-8"))
+            expect(_read_sleep_state().get("sleep_mode_active") is True, "sleep_mode.json with a UTF-8 BOM is read")
+            status_file = status_path()
+            status_file.write_bytes(bom + json.dumps({"timestamp_ms": int(time.time() * 1000), "node": "bom-status"}).encode("utf-8"))
+            expect(_read_status_file()[0].get("node") == "bom-status", "status.json with a UTF-8 BOM is read")
+            status_file.unlink()
+
+            # An unparseable config.json is never overwritten (it used to be replaced by defaults plus one change).
+            broken_cfg = '{"node_name": "typo-node", "agent_mcp_enabled": false,}\n'
+            cfg_file.write_text(broken_cfg, encoding="utf-8")
+            ok_broken, res_broken = execute_standalone_tool("presence_pause", {"action": "resume"})
+            ok_broken2, res_broken2 = execute_standalone_tool("presence_config", {"action": "set", "updates": {"node_name": "x"}})
+            expect((not ok_broken) and res_broken.get("error") == "config_parse_error"
+                   and (not ok_broken2) and res_broken2.get("error") == "config_parse_error"
+                   and cfg_file.read_text(encoding="utf-8") == broken_cfg,
+                   "Mutating tools refuse to save over an unparseable config.json and leave it untouched")
+            cfg_file.write_bytes(cfg_bytes_saved)
+            if sleep_bytes_saved is None:
+                sleep_file.unlink()
+            else:
+                sleep_file.write_bytes(sleep_bytes_saved)
 
             ok, ev = execute_standalone_tool("presence_events", {"limit": 20})
             expect(ok and ev.get("count", 0) >= 3, f"presence_events reads transition log ({ev.get('count', 0)} events)")

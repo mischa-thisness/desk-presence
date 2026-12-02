@@ -1319,6 +1319,16 @@ public static class Program
         var snakeCfg = DeserializeConfigFlexible("""{"node_name":"win-workstation","lock_rssi_dbm":-85.5,"unlock_rssi_dbm":-69.0,"agent_mcp_enabled":true,"agent_mcp_port":18431,"agent_allow_unlock":false}""");
         Expect(snakeCfg.NodeName == "win-workstation" && snakeCfg.LockRssiDbm == -85.5 && snakeCfg.UnlockRssiDbm == -69.0 && snakeCfg.AgentMcpEnabled && !snakeCfg.AgentAllowUnlock,
             "Flexible snake_case/camelCase/PascalCase DeskConfig decoding");
+        {
+            string bomProbe = Path.Combine(Path.GetTempPath(), "desk-presence-selftest-bom-" + Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                WriteAllTextAtomic(bomProbe, "{\"node_name\":\"x\"}");
+                byte[] head = File.ReadAllBytes(bomProbe);
+                Expect(head.Length > 0 && head[0] == (byte)'{', "State files are written as UTF-8 without a BOM (Python can parse them)");
+            }
+            finally { try { File.Delete(bomProbe); } catch { } }
+        }
 
         var savedConfig = _config;
         var savedSecret = _secret;
@@ -1707,10 +1717,13 @@ public static class Program
         return sb.ToString();
     }
 
+    // Shared state files are UTF-8 without a BOM: Encoding.UTF8 emits EF BB BF, which Python's json.loads rejects.
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
     private static void WriteAllTextAtomic(string path, string content)
     {
         string tmp = path + ".tmp";
-        File.WriteAllText(tmp, content, Encoding.UTF8);
+        File.WriteAllText(tmp, content, Utf8NoBom);
         File.Move(tmp, path, overwrite: true);
     }
 
