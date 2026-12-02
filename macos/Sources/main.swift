@@ -1803,9 +1803,9 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
 
         MacPowerControl.wakeDisplays()
 
-        if intent.flag {        MacPowerControl.wakeDisplays()
-
-        if config.walkBackAutoUnlockEnabled && AXIsProcessTrusted() && KeychainStore.hasPassword() {
+        // intent.flag: the state machine decided the password will be typed (auto-unlock on, Accessibility
+        // trusted, Keychain password stored), the same condition that gated the phone-unlock requirement.
+        if intent.flag {
             DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.65) { [weak self] in
                 let res = MacPowerControl.attemptAccessibilityUnlock(waitForFieldSec: 4.0)
                 self?.bleQueue.async {
