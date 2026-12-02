@@ -384,9 +384,25 @@ def read_config_raw() -> Tuple[Dict[str, Any], Optional[str]]:
     return parsed, None
 
 
+# Agent guardrails forced off while config.json exists but cannot be parsed. The daemons keep their last
+# good config; this server keeps none between calls, so it fails closed instead of falling back to the
+# permissive defaults (a typo must never re-enable a kill switch or agent locking the user turned off).
+FAIL_CLOSED_ON_CONFIG_ERROR = ("agent_mcp_enabled", "agent_allow_lock", "agent_allow_unlock")
+
+
 def load_config_with_style() -> Tuple[Dict[str, Any], str, Dict[str, Any]]:
-    raw, _ = read_config_raw()
-    return normalize_config(raw), _detect_config_style(raw), raw
+    raw, err = read_config_raw()
+    cfg = normalize_config(raw)
+    if err is not None:
+        for k in FAIL_CLOSED_ON_CONFIG_ERROR:
+            cfg[k] = False
+    return cfg, _detect_config_style(raw), raw
+
+
+def kill_switch_hint() -> str:
+    if read_config_raw()[1] is not None:
+        return "config.json is not valid JSON, so agent access stays off. Fix the file on disk and retry."
+    return "Set agent_mcp_enabled=true in ~/.config/desk-presence/config.json."
 
 
 def normalize_config(raw: Dict[str, Any]) -> Dict[str, Any]:
@@ -1584,7 +1600,7 @@ def handle_standalone_rpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             "error": {
                 "code": -32000,
                 "message": "agent_mcp_disabled",
-                "data": {"hint": "Set agent_mcp_enabled=true in ~/.config/desk-presence/config.json."},
+                "data": {"hint": kill_switch_hint()},
             },
         }
     if method == "resources/read":
@@ -1755,7 +1771,7 @@ def _make_http_handler(session_id: str, local_token: Optional[str] = None):
                 return
 
             if not cfg_flag(load_config(), "agent_mcp_enabled"):
-                self._send_json(503, {"ok": False, "error": "agent_mcp_disabled", "hint": "Set agent_mcp_enabled=true in ~/.config/desk-presence/config.json."})
+                self._send_json(503, {"ok": False, "error": "agent_mcp_disabled", "hint": kill_switch_hint()})
                 return
 
             if route == "mcp":
@@ -1824,7 +1840,7 @@ def _make_http_handler(session_id: str, local_token: Optional[str] = None):
             if not self._authorize():
                 return
             if not cfg_flag(load_config(), "agent_mcp_enabled"):
-                self._send_json(503, {"ok": False, "error": "agent_mcp_disabled", "hint": "Set agent_mcp_enabled=true in ~/.config/desk-presence/config.json."})
+                self._send_json(503, {"ok": False, "error": "agent_mcp_disabled", "hint": kill_switch_hint()})
                 return
             raw = self._read_body()
             if raw is None:
@@ -2237,6 +2253,14 @@ def run_self_test() -> int:
             expect(ok_dg and "config_parse_error" in dg_broken.get("issues", []) and dg_broken.get("checks", {}).get("config_parse_error")
                    and any("config_save_refused" in ev for ev in dg_broken.get("recent_events", [])),
                    "presence_diagnostics reports config_parse_error and the refused save is logged")
+            broken_view = load_config()
+            ok_lock_broken, res_lock_broken = execute_standalone_tool("presence_power_action", {"action": "lock"})
+            ks_broken = handle_standalone_rpc({"jsonrpc": "2.0", "id": 69, "method": "tools/call", "params": {"name": "presence_status", "arguments": {}}}) or {}
+            expect(all(broken_view[k] is False for k in FAIL_CLOSED_ON_CONFIG_ERROR)
+                   and (not ok_lock_broken) and res_lock_broken.get("error") == "lock_disabled_by_guardrail"
+                   and ks_broken.get("error", {}).get("message") == "agent_mcp_disabled"
+                   and "not valid JSON" in str(ks_broken.get("error", {}).get("data", {}).get("hint", "")),
+                   "An unparseable config.json fails closed: kill switch and lock/unlock guardrails read as off, not as defaults")
             # Golden fixtures shared with the Windows and macOS self-tests (protocol/state-files.md).
             fx_dir = _config_fixture_dir()
             if fx_dir is None:

@@ -52,6 +52,9 @@ Rules for writers:
    daemons keep the last good configuration in memory, log `config_parse_error` to `events.log`, report
    `config_parse_error` under `issues` in `presence_diagnostics`, and return `config_parse_error` from
    every mutating API call until the file parses again. CLI `--pause`/`--resume` exit with status 1.
+   The Python fallback keeps no configuration between calls, so it fails closed instead: until the file
+   parses, it reads `agent_mcp_enabled`, `agent_allow_lock` and `agent_allow_unlock` as `false` rather
+   than falling back to its defaults.
 2. **Merge, do not replace.** A save starts from the parsed file on disk. For each known setting the
    writer updates every existing key that matches it (in whatever spelling the file already uses) and
    adds the setting in snake_case only if no spelling of it exists. Keys the writer does not know are
