@@ -1629,6 +1629,19 @@ public static class Program
                 Console.Error.WriteLine(ex.Message);
                 return 1;
             }
+            // Exit 2 (not 0) when there is nothing to sync, so register-cp.ps1 can tell the user that auto-unlock
+            // stays off instead of printing success over a missing system secret.
+            if (!File.Exists(SecretPath))
+            {
+                Console.Error.WriteLine("No secret.hex in the DeskPresence config directory yet; nothing was synced. "
+                                        + "Run --pair or --pair-import from an elevated prompt to create or import the key.");
+                return 2;
+            }
+            if (!File.Exists(CredentialVault.SystemSecretPath))
+            {
+                Console.Error.WriteLine($"{CredentialVault.SystemSecretPath} is missing after the sync.");
+                return 1;
+            }
             Console.WriteLine("Synced secret to C:\\ProgramData\\DeskPresence (SYSTEM + Administrators ACL).");
             return 0;
         }

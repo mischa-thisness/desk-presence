@@ -225,7 +225,7 @@ On Windows without OpenSSL, use PowerShell 7 and write the file as ASCII (a `>` 
 
 Place the identical `secret.hex` on each participating node:
 - **macOS (`mac-workstation`):** `~/.config/desk-presence/secret.hex` (`chmod 600`; the daemon removes group/other permissions before reading it and refuses a key file owned by another account)
-- **Windows 11 (`win-workstation`):** `%USERPROFILE%\.config\desk-presence\secret.hex` (and synced to `C:\ProgramData\DeskPresence\secret.hex` via `--sync-system-secret` with `SYSTEM` + `Administrators` ACL)
+- **Windows 11 (`win-workstation`):** `%USERPROFILE%\.config\desk-presence\secret.hex` (and synced to `C:\ProgramData\DeskPresence\secret.hex` via `--sync-system-secret` with `SYSTEM` + `Administrators` ACL; it exits with code 2 and syncs nothing while there is no user `secret.hex` yet, and `register-cp.ps1` then warns that auto-unlock stays off until you run `--pair` or `--pair-import` elevated)
 - **Android (`phone-beacon`):** Stage temporarily to `/sdcard/Android/data/us.thisness.deskbeacon/files/.seed_secret.hex` — `DeskBeaconService` ingests it into credential-encrypted private storage (`0600`) as soon as the file is closed (and on its 5 s tick as a fallback), then overwrites and deletes the staged file. Keep the phone unlocked and the app running while you push it, so the key does not wait in external storage. The app is not direct-boot aware: after a reboot it starts advertising only once the phone has been unlocked.
 
 ### 2. Build & Install Per Platform

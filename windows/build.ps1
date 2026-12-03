@@ -12,6 +12,9 @@ Write-Host "==> 1) Building DeskPresenceService (.NET 10 WinRT BLE daemon + embe
 dotnet publish "$Root\DeskPresenceService\DeskPresenceService.csproj" `
     -c Release -r win-x64 --no-self-contained `
     -o "$Root\publish\service"
+# $ErrorActionPreference does not cover native commands: without this a failed publish left the old binaries
+# in publish\service and the build still reported success.
+if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
 
 Write-Host "==> 2) Building DeskPresenceCP.dll (C++20 COM Credential Provider)"
 New-Item -ItemType Directory -Force -Path "$Root\publish\cp" | Out-Null

@@ -27,8 +27,18 @@ Copy-Item -Recurse -Force "$SvcSrc\*" $InstallDir
 # Create (or take over) C:\ProgramData\DeskPresence with owner Administrators and a SYSTEM + Administrators
 # ACL and sync the shared secret into it, before LogonUI can load the provider. A folder another account
 # prepared beforehand is emptied and recreated (the service prints a warning).
+# Exit code 2 means there is no user secret.hex yet (nothing to sync): the install still completes, but auto-unlock
+# stays off until --pair / --pair-import (elevated) or the next start of the task copies the key over.
+$SystemSecret = Join-Path $env:ProgramData "DeskPresence\secret.hex"
 & $svcExe --sync-system-secret
-if ($LASTEXITCODE -ne 0) { throw "--sync-system-secret failed with exit code $LASTEXITCODE" }
+$syncExit = $LASTEXITCODE
+if ($syncExit -eq 2) {
+    Write-Warning "No secret.hex in $env:USERPROFILE\.config\desk-presence yet. Auto-unlock stays off until you pair: run '& `"$svcExe`" --pair' (or --pair-import) from this Admin PowerShell."
+} elseif ($syncExit -ne 0) {
+    throw "--sync-system-secret failed with exit code $syncExit"
+} elseif (-not (Test-Path -LiteralPath $SystemSecret -PathType Leaf)) {
+    throw "--sync-system-secret reported success but $SystemSecret is missing."
+}
 
 Copy-Item -Force $DllSrc $DllDst
 
