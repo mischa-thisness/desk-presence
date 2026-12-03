@@ -1463,6 +1463,13 @@ public static class Program
     private static BluetoothLEAdvertisementPublisher? _publisher;
     private static BluetoothLEAdvertisementWatcher? _watcher;
     private static DateTime _lastWatcherRestartAt = DateTime.UtcNow;
+    // Restart pacing (see WatcherRecycleIntervalSeconds / BleRestartBackoffSeconds): recycles since the last verified
+    // packet, and consecutive start failures of the watcher and the publisher with the earliest next retry.
+    private static int _watcherRecyclesWithoutPacket;
+    private static int _watcherFailures;
+    private static DateTime _nextWatcherRetryAt = DateTime.MinValue;
+    private static int _publisherFailures;
+    private static DateTime _nextPublisherRetryAt = DateTime.MinValue;
     private static Win32PowerMonitor? _powerMonitor;
 
     // Phone tracking, walk-away / walk-back and Sleep Mode state; decisions live in PresenceStateMachine.
@@ -2677,6 +2684,18 @@ public static class Program
         Expect(caught.StartsWith("WARN config_save: IOException: ", StringComparison.Ordinal) && caught.Contains("%USERPROFILE%")
                && (UserProfileDir.Length == 0 || !caught.Contains(UserProfileDir, StringComparison.OrdinalIgnoreCase)) && !caught.Contains('\n'),
             "Caught exceptions are logged as one LEVEL component line without the user profile path");
+        // BLE restart pacing: recycles back off 15 s -> 5 min, failed watcher/publisher starts 1 s -> 60 s.
+        Expect(WatcherRecycleIntervalSeconds(0) == 15 && WatcherRecycleIntervalSeconds(1) == 30
+               && WatcherRecycleIntervalSeconds(2) == 60 && WatcherRecycleIntervalSeconds(4) == 240
+               && WatcherRecycleIntervalSeconds(5) == 300 && WatcherRecycleIntervalSeconds(1000) == 300,
+            "Scanner recycle interval doubles from 15 s and caps at 5 min while the phone stays away");
+        Expect(BleRestartBackoffSeconds(0) == 0 && BleRestartBackoffSeconds(1) == 1 && BleRestartBackoffSeconds(3) == 4
+               && BleRestartBackoffSeconds(7) == 60 && BleRestartBackoffSeconds(int.MaxValue) == 60,
+            "Failed BLE watcher/publisher starts back off from 1 s to at most 60 s");
+        Expect(ShouldLogBleRepeat(1) && ShouldLogBleRepeat(5) && !ShouldLogBleRepeat(6) && !ShouldLogBleRepeat(11)
+               && ShouldLogBleRepeat(12) && ShouldLogBleRepeat(24),
+            "Repeated BLE recycle/failure lines are logged five times, then every 12th");
+
         string shareDir = Path.Combine(Path.GetTempPath(), "dp-share-" + Guid.NewGuid().ToString("N"));
         try
         {
@@ -3910,6 +3929,10 @@ public static class Program
         {
             _isSystemSuspended = false;
             _lastEvent = "system_wake";
+            // A wake starts BLE fresh: no inherited recycle or failure backoff.
+            _watcherRecyclesWithoutPacket = 0;
+            _watcherFailures = 0;
+            _publisherFailures = 0;
             StartPublisher(force: true);
             StartWatcher();
             if (_sm.SleepModeActive)
@@ -3965,24 +3988,55 @@ public static class Program
         uint bucket = DPProtocol.CurrentBucket();
         byte flags = CurrentWinFlags();
         if (!force && _advertisingActive && bucket == _lastAdvBucket && flags == _lastAdvFlags) return;
+        // A publisher that failed (radio off, adapter rejected the advert) is retried with backoff, not every tick.
+        if (!force && !_advertisingActive && DateTime.UtcNow < _nextPublisherRetryAt) return;
 
         StopPublisher();
         _lastAdvBucket = bucket;
         _lastAdvFlags = flags;
 
         // Try ServiceUuid + ManufacturerData first (matches PROTOCOL.md); remember fallback if adapter rejects legacy 31B size
+        bool started;
         if (_preferManufacturerOnlyAdv)
         {
-            TryStartPublisherWithOptions(flags, includeServiceUuid: false, recordError: true);
+            started = TryStartPublisherWithOptions(flags, includeServiceUuid: false, recordError: true);
         }
-        else if (!TryStartPublisherWithOptions(flags, includeServiceUuid: true, recordError: false))
+        else if (TryStartPublisherWithOptions(flags, includeServiceUuid: true, recordError: false))
         {
-            if (TryStartPublisherWithOptions(flags, includeServiceUuid: false, recordError: true))
-            {
-                _preferManufacturerOnlyAdv = true;
-            }
+            started = true;
         }
+        else
+        {
+            started = TryStartPublisherWithOptions(flags, includeServiceUuid: false, recordError: true);
+            if (started) _preferManufacturerOnlyAdv = true;
+        }
+        if (!started) NotePublisherFailureLocked();
     }
+
+    private static void NotePublisherFailureLocked()
+    {
+        _publisherFailures++;
+        _nextPublisherRetryAt = DateTime.UtcNow.AddSeconds(BleRestartBackoffSeconds(_publisherFailures));
+    }
+
+    private static void NoteWatcherFailureLocked()
+    {
+        _watcherFailures++;
+        _nextWatcherRetryAt = DateTime.UtcNow.AddSeconds(BleRestartBackoffSeconds(_watcherFailures));
+    }
+
+    /// <summary>Seconds before the next scanner recycle after <paramref name="recyclesWithoutPacket"/> recycles with no
+    /// verified packet in between: 15 s, 30 s, 60 s, ... capped at 5 min, back to 15 s on the next packet.</summary>
+    internal static double WatcherRecycleIntervalSeconds(int recyclesWithoutPacket) =>
+        Math.Min(15.0 * Math.Pow(2, Math.Clamp(recyclesWithoutPacket, 0, 5)), 300.0);
+
+    /// <summary>Seconds to wait before restarting a BLE watcher or publisher after <paramref name="failures"/>
+    /// consecutive failures: 0, then 1 s, 2 s, 4 s, ... capped at 60 s.</summary>
+    internal static double BleRestartBackoffSeconds(int failures) =>
+        failures <= 0 ? 0.0 : Math.Min(Math.Pow(2, Math.Min(failures - 1, 6)), 60.0);
+
+    /// <summary>Whether the <paramref name="n"/>th repeat of a recurring BLE event is logged: the first five, then every 12th.</summary>
+    internal static bool ShouldLogBleRepeat(int n) => n <= 5 || n % 12 == 0;
 
     private static bool TryStartPublisherWithOptions(byte flags, bool includeServiceUuid, bool recordError = true)
     {
@@ -4003,7 +4057,26 @@ public static class Program
                 lock (Sync)
                 {
                     if (!ReferenceEquals(pub, _publisher)) return;
-                    _advertisingActive = args.Status == BluetoothLEAdvertisementPublisherStatus.Started;
+                    switch (args.Status)
+                    {
+                        case BluetoothLEAdvertisementPublisherStatus.Started:
+                            _advertisingActive = true;
+                            _publisherFailures = 0;
+                            break;
+                        case BluetoothLEAdvertisementPublisherStatus.Created:
+                        case BluetoothLEAdvertisementPublisherStatus.Waiting:
+                            // Transient: Windows queues the advertisement until the radio has a free slot.
+                            break;
+                        case BluetoothLEAdvertisementPublisherStatus.Aborted:
+                        case BluetoothLEAdvertisementPublisherStatus.Stopped:
+                            // Not our own Stop (StopPublisher clears _publisher first): retry with backoff.
+                            _advertisingActive = false;
+                            NotePublisherFailureLocked();
+                            break;
+                        default:
+                            _advertisingActive = false;
+                            break;
+                    }
                     if (args.Error != Windows.Devices.Bluetooth.BluetoothError.Success)
                         _lastEvent = $"adv_error:{args.Error}";
                 }
@@ -4026,8 +4099,10 @@ public static class Program
     {
         if (_publisher != null)
         {
-            try { _publisher.Stop(); } catch { }
+            // Cleared before Stop so the StatusChanged it raises is ignored as a stale publisher's event.
+            var old = _publisher;
             _publisher = null;
+            try { old.Stop(); } catch { }
         }
         _advertisingActive = false;
     }
@@ -4055,8 +4130,9 @@ public static class Program
         catch (Exception ex)
         {
             _scanningActive = false;
+            NoteWatcherFailureLocked();
             _lastEvent = $"scan_exception:{ex.Message}";
-            AppendEventLog(_lastEvent);
+            if (ShouldLogBleRepeat(_watcherFailures)) AppendEventLog($"{_lastEvent} n={_watcherFailures}");
         }
     }
 
@@ -4082,6 +4158,7 @@ public static class Program
             // Only the current watcher's state counts; events from a replaced watcher are stale.
             if (!ReferenceEquals(sender, _watcher)) return;
             _scanningActive = false;
+            NoteWatcherFailureLocked();
             if (args.Error != Windows.Devices.Bluetooth.BluetoothError.Success)
                 _lastEvent = $"scan_stopped:{args.Error}";
         }
@@ -4106,6 +4183,8 @@ public static class Program
             lock (Sync)
             {
                 if (!ReferenceEquals(sender, _watcher)) return;
+                _watcherRecyclesWithoutPacket = 0;
+                _watcherFailures = 0;
                 var intents = new List<PresenceIntent>();
                 _sm.OnVerifiedPacket(DateTime.UtcNow, rssi, pkt.Value.Flags, _screenLocked, _isSystemSuspended, _config, Probes, intents);
                 ApplyIntentsLocked(intents);
@@ -4168,16 +4247,20 @@ public static class Program
 
             StartPublisher(force: false);
             var now = DateTime.UtcNow;
+            if (_scanningActive && _watcherFailures > 0 && (now - _lastWatcherRestartAt).TotalSeconds >= 60.0)
+                _watcherFailures = 0; // ran a minute without stopping: the next failure starts a fresh backoff
             if (!_scanningActive && _secret.Length == 32 && !_isSystemSuspended)
             {
-                StartWatcher();
+                if (now >= _nextWatcherRetryAt) StartWatcher();
             }
             else if (_scanningActive && _secret.Length == 32 && !_isSystemSuspended && _sm.LastSeen.HasValue)
             {
                 double scanAge = (now - _sm.LastSeen.Value).TotalSeconds;
-                if (scanAge >= 12.0 && (now - _lastWatcherRestartAt).TotalSeconds >= 15.0)
+                if (scanAge >= 12.0 && (now - _lastWatcherRestartAt).TotalSeconds >= WatcherRecycleIntervalSeconds(_watcherRecyclesWithoutPacket))
                 {
-                    AppendEventLog($"watcher_recycle age={scanAge:F1}s ema={_sm.EmaRssi:F1}");
+                    int n = ++_watcherRecyclesWithoutPacket;
+                    if (ShouldLogBleRepeat(n))
+                        AppendEventLog($"watcher_recycle n={n} age={scanAge:F1}s ema={_sm.EmaRssi:F1} next={WatcherRecycleIntervalSeconds(n):F0}s");
                     StartWatcher();
                 }
             }

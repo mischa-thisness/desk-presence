@@ -1388,6 +1388,8 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
     private var advertisingActive: Bool = false
     private var scanningActive: Bool = false
     private var lastScanRestartAt: Date = Date()
+    // Scanner recycles since the last verified packet; paces recycles via scannerRecycleInterval.
+    private var scanRecyclesWithoutPacket: Int = 0
 
     // Sleep Toggle Mode (Bedtime: full mute + displays off & stay off); the on/off state lives in sm.
     private var lastSleepEnforceAt: Date = .distantPast
@@ -1474,6 +1476,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
                 guard let self = self else { return }
                 self.isSleeping = false
                 self.lastEvent = "system_wake"
+                self.scanRecyclesWithoutPacket = 0
                 self.refreshAdvertising(force: true)
                 self.startScanningIfReady()
                 if self.sm.sleepModeActive {
@@ -1654,11 +1657,28 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
 
     /// Locale-independent ISO-8601 UTC timestamp used for events.log lines.
     static func formatEventTimestamp(_ date: Date) -> String {
+        return eventTimestampFormatter.string(from: date)
+    }
+
+    /// Built once: a DateFormatter is expensive to create, and events.log is written from the main loop.
+    private static let eventTimestampFormatter: DateFormatter = {
         let df = DateFormatter()
         df.locale = Locale(identifier: "en_US_POSIX")
         df.timeZone = TimeZone(secondsFromGMT: 0)
         df.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'"
-        return df.string(from: date)
+        return df
+    }()
+
+    /// Seconds before the next scanner recycle after `recyclesWithoutPacket` recycles with no verified packet in
+    /// between: 15 s, 30 s, 60 s, ... capped at 5 min, back to 15 s on the next packet.
+    static func scannerRecycleInterval(recyclesWithoutPacket: Int) -> TimeInterval {
+        let exponent = min(max(recyclesWithoutPacket, 0), 5)
+        return min(15.0 * Double(1 << exponent), 300.0)
+    }
+
+    /// Whether the `n`th recycle in a row is written to events.log: the first five, then every 12th.
+    static func shouldLogScannerRecycle(_ n: Int) -> Bool {
+        return n <= 5 || n % 12 == 0
     }
 
     /// Security gates that can only be changed by editing config.json on disk. They are never writable
@@ -2048,6 +2068,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
 
         guard pkt.nodeId == DPProtocol.nodePixel else { return }
 
+        scanRecyclesWithoutPacket = 0
         var intents: [PresenceIntent] = []
         sm.onVerifiedPacket(now: Date(), rssi: rssiVal, flags: pkt.flags, screenLocked: screenLocked, systemSuspended: isSleeping,
                             config: config, probes: probes, intents: &intents)
@@ -2078,8 +2099,14 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
 
         if !isSleeping, scanningActive, let lastSeen = sm.lastSeen {
             let scanAge = now.timeIntervalSince(lastSeen)
-            if scanAge >= 12.0 && now.timeIntervalSince(lastScanRestartAt) >= 15.0 {
-                appendEventLog(String(format: "scanner_recycle age=%.1fs ema=%.1f", scanAge, sm.emaRssi))
+            let interval = Self.scannerRecycleInterval(recyclesWithoutPacket: scanRecyclesWithoutPacket)
+            if scanAge >= 12.0 && now.timeIntervalSince(lastScanRestartAt) >= interval {
+                scanRecyclesWithoutPacket += 1
+                let n = scanRecyclesWithoutPacket
+                if Self.shouldLogScannerRecycle(n) {
+                    let next = Self.scannerRecycleInterval(recyclesWithoutPacket: n)
+                    appendEventLog(String(format: "scanner_recycle n=%d age=%.1fs ema=%.1f next=%.0fs", n, scanAge, sm.emaRssi, next))
+                }
                 startScanningIfReady()
             }
         }
@@ -3690,6 +3717,12 @@ func runSelfTest() -> Int32 {
            "Automation counts as paused when disabled or before paused_until_ms")
     let stamp: String = D.formatEventTimestamp(Date(timeIntervalSince1970: 1767323045.5))
     expect(stamp == "2026-01-02T03:04:05.500Z", "Event timestamps are locale-independent ISO-8601 UTC (\(stamp))")
+    let recycleIntervals: [TimeInterval] = [0, 1, 2, 4, 5, 1000].map { D.scannerRecycleInterval(recyclesWithoutPacket: $0) }
+    expect(recycleIntervals == [15, 30, 60, 240, 300, 300],
+           "Scanner recycle interval doubles from 15 s and caps at 5 min while the phone stays away")
+    let recycleLogs: Bool = D.shouldLogScannerRecycle(1) && D.shouldLogScannerRecycle(5) && !D.shouldLogScannerRecycle(6)
+        && !D.shouldLogScannerRecycle(11) && D.shouldLogScannerRecycle(12) && D.shouldLogScannerRecycle(24)
+    expect(recycleLogs, "Repeated scanner_recycle lines are logged five times, then every 12th")
     let fileOnlyAll: Bool = D.fileOnlyConfigKeys.allSatisfy { D.isFileOnlyConfigKey($0) }
     let fileOnlyStyles: Bool = D.isFileOnlyConfigKey("AgentAllowUnlock") && D.isFileOnlyConfigKey("agentMcpEnabled")
     let mutableOverlap: Bool = D.mutableConfigKeys.contains(where: { D.isFileOnlyConfigKey($0) })
