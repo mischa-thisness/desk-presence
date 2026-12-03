@@ -1162,7 +1162,7 @@ internal static class CredentialVault
             string? line;
             while ((line = sr.ReadLine()) != null)
             {
-                if (!string.IsNullOrWhiteSpace(line)) all.Add(line.Trim());
+                if (!string.IsNullOrWhiteSpace(line)) all.Add(RedactCpLogLine(line.Trim()));
             }
             if (all.Count <= count) return all.ToArray();
             return all.GetRange(all.Count - count, count).ToArray();
@@ -1172,6 +1172,17 @@ internal static class CredentialVault
             return Array.Empty<string>();
         }
     }
+
+    private static readonly System.Text.RegularExpressions.Regex CpLogUserField =
+        new(@"\buser=.*?(?=\s+(?:usage|sid|session)=|$)", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+    private static readonly System.Text.RegularExpressions.Regex CpLogSid =
+        new(@"\bS-1-\d+(?:-\d+)+", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>cp.log lines are served to agents (cp_last_log, cp_log_tail). Current provider builds never log the
+    /// account, but lines written by earlier builds ("user=DOMAIN\name", "sid=S-1-5-21-...") stay in the file until it
+    /// rotates, so account names and SIDs are masked on the way out.</summary>
+    internal static string RedactCpLogLine(string line)
+        => CpLogSid.Replace(CpLogUserField.Replace(line, "user=<redacted>"), "S-1-<redacted>");
 
     public static void ClearCredential()
     {
@@ -1269,46 +1280,36 @@ public static class Program
     private static AgentServer? _agentServer;
 
     /// <summary>
-    /// One daemon per account across all sessions: a second one (the logon task plus a manual run, or a restart race)
-    /// would scan BLE, lock/unlock and write the same status.json and config.json, and split agent requests.
+    /// One daemon per account: a second one (the logon task plus a manual run, or a restart race) would scan BLE,
+    /// lock/unlock and write the same status.json and config.json, and split agent requests. The guard is an exclusive
+    /// handle on daemon.lock in the user's own config directory, which other accounts cannot write; the kernel drops it
+    /// when the process exits. It is deliberately not a Global\ named mutex: any local account can create such a name
+    /// first (the user's SID is no secret) and would thereby keep this user's daemon from ever starting.
     /// </summary>
-    internal static string SingleInstanceMutexName()
-    {
-        string sid;
-        try
-        {
-            using var id = WindowsIdentity.GetCurrent();
-            sid = id.User?.Value ?? Environment.UserName;
-        }
-        catch
-        {
-            sid = Environment.UserName;
-        }
-        return @"Global\DeskPresenceService-" + sid;
-    }
+    internal static string SingleInstanceLockPath() => Path.Combine(UserConfigDir, "daemon.lock");
 
     /// <summary>
-    /// Returns the owned mutex, or null with <paramref name="alreadyRunning"/> set when another instance holds it.
-    /// Access denied means the mutex exists and was created by an elevated instance, which also counts as running.
-    /// If no mutex can be created at all the daemon still starts (null, alreadyRunning=false) rather than not run.
+    /// Returns the open lock file, or null with <paramref name="alreadyRunning"/> set when another instance holds it
+    /// (sharing violation). If the file cannot be opened for any other reason the daemon still starts
+    /// (null, alreadyRunning=false) rather than not run.
     /// </summary>
-    internal static Mutex? TryAcquireSingleInstance(string name, out bool alreadyRunning)
+    internal static FileStream? TryAcquireSingleInstance(string lockPath, out bool alreadyRunning)
     {
         alreadyRunning = false;
         try
         {
-            var m = new Mutex(initiallyOwned: true, name, out bool createdNew);
-            if (createdNew) return m;
-            m.Dispose();
-            alreadyRunning = true;
-            return null;
+            // Elevated, a daemon.lock that is itself a link is dropped rather than opened through.
+            if (ElevationGuard.IsElevated && ElevationGuard.IsReparsePoint(lockPath)) File.Delete(lockPath);
+            // Read access is enough to hold the lock, so an instance never fails on the ACL of a file another
+            // (elevated or not) instance of the same user created.
+            return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.Read, FileShare.None);
         }
-        catch (UnauthorizedAccessException)
+        catch (IOException ex) when ((ex.HResult & 0xFFFF) is 32 or 33)
         {
-            alreadyRunning = true;
+            alreadyRunning = true; // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION: another daemon holds it
             return null;
         }
-        catch (Exception ex) when (ex is IOException or WaitHandleCannotBeOpenedException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return null;
         }
@@ -1486,7 +1487,10 @@ public static class Program
         }
 
         // Daemon mode
-        using Mutex? instanceMutex = TryAcquireSingleInstance(SingleInstanceMutexName(), out bool alreadyRunning);
+        bool alreadyRunning = false;
+        using FileStream? instanceLock = StateDirProblem(UserConfigDir) == null
+            ? TryAcquireSingleInstance(SingleInstanceLockPath(), out alreadyRunning)
+            : null;
         if (alreadyRunning)
         {
             Console.Error.WriteLine("DeskPresenceService is already running for this account; this instance exits.");
@@ -2136,17 +2140,22 @@ public static class Program
             srv.Start(bindLoopbackOnly: true);
             Expect(srv.Port > 0, $"Embedded AgentServer bound loopback ephemeral port ({srv.Port})");
 
-            string testMutexName = @"Local\DeskPresenceService-selftest-" + Guid.NewGuid().ToString("N");
-            using (Mutex? firstInstance = TryAcquireSingleInstance(testMutexName, out bool firstBlocked))
+            string testLockDir = Path.Combine(Path.GetTempPath(), "desk-presence-selftest-lock-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(testLockDir);
+            try
             {
-                Mutex? secondInstance = TryAcquireSingleInstance(testMutexName, out bool secondBlocked);
-                firstInstance?.ReleaseMutex();
+                string testLock = Path.Combine(testLockDir, "daemon.lock");
+                var firstInstance = TryAcquireSingleInstance(testLock, out bool firstBlocked);
+                var secondInstance = TryAcquireSingleInstance(testLock, out bool secondBlocked);
                 firstInstance?.Dispose();
-                using Mutex? thirdInstance = TryAcquireSingleInstance(testMutexName, out bool thirdBlocked);
+                using var thirdInstance = TryAcquireSingleInstance(testLock, out bool thirdBlocked);
                 Expect(firstInstance != null && !firstBlocked && secondInstance == null && secondBlocked && thirdInstance != null && !thirdBlocked
-                       && SingleInstanceMutexName().StartsWith(@"Global\DeskPresenceService-S-1-", StringComparison.Ordinal),
-                    "Single-instance guard: a second daemon for the same account is refused; the name is freed when the first exits");
-                thirdInstance?.ReleaseMutex();
+                       && SingleInstanceLockPath().StartsWith(UserConfigDir, StringComparison.OrdinalIgnoreCase),
+                    "Single-instance guard: a second daemon for the same account is refused; the lock is freed when the first exits");
+            }
+            finally
+            {
+                try { Directory.Delete(testLockDir, recursive: true); } catch (IOException) { }
             }
 
             using (var second = new AgentServer(preferredPort: srv.Port))
@@ -2236,6 +2245,12 @@ public static class Program
                 "DNS-rebinding Host header rejected with 403 even with a valid token");
             Expect(!diagTxt.Contains("sid=") && !diagTxt.Contains("S-1-5-"),
                 "/api/v1/diagnostics does not expose the stored account name or SID");
+            string legacyCp = CredentialVault.RedactCpLogLine(@"[t] DeskCredential::GetSerialization: OK user=TESTHOST\Test User usage=2 pkg=0 bytes=10")
+                              + CredentialVault.RedactCpLogLine("[t] Pipe UNLOCK: cred ready user=TestUser sid=S-1-5-21-111-222-333-1001 session=1")
+                              + CredentialVault.RedactCpLogLine("[t] Pipe UNLOCK: ERR_SESSION_USER session=1 owner=S-1-5-21-1-2-3-500 stored=S-1-5-21-1-2-3-1001");
+            Expect(!legacyCp.Contains("TESTHOST") && !legacyCp.Contains("TestUser") && !legacyCp.Contains("Test User") && !legacyCp.Contains("S-1-5")
+                   && legacyCp.Contains("usage=2") && legacyCp.Contains("session=1") && legacyCp.Contains("user=<redacted>"),
+                "cp.log lines from earlier builds are served with account names and SIDs masked");
 
             var initBody = new StringContent("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-01-26"}}""", Encoding.UTF8, "application/json");
             var initResp = http.PostAsync($"{baseUrl}/mcp", initBody).GetAwaiter().GetResult();

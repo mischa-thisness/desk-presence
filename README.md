@@ -311,7 +311,7 @@ Both macOS and Windows daemons and `mcp/desk_presence_mcp.py` share a unified co
 
 The agent port is never swapped for another one: if it is taken (by another program or a second daemon), the agent API stays off, `events.log` records `agent_mcp_start_error` (Windows) or `agent_mcp_start_failed` (macOS), and the daemon retries every 10 s for about five minutes.
 
-Only one daemon runs per account: a second `DeskPresenceService.exe` (for example a manual run next to the logon task) exits with status `4` and logs `service_already_running` (named mutex `Global\DeskPresenceService-<SID>`), and a second macOS `DeskPresence` exits with status `3` while another instance holds `~/.config/desk-presence/daemon.lock` (the LaunchAgent restarts it once the other instance is gone).
+Only one daemon runs per account: a second `DeskPresenceService.exe` (for example a manual run next to the logon task) exits with status `4` and logs `service_already_running` while another instance holds `%USERPROFILE%\.config\desk-presence\daemon.lock`, and a second macOS `DeskPresence` exits with status `3` while another instance holds `~/.config/desk-presence/daemon.lock` (the LaunchAgent restarts it once the other instance is gone).
 
 The per-install token that local clients present is not a `config.json` key: it lives in `~/.config/desk-presence/agent_token` (created automatically, owner-only). To rotate it, delete the file and restart the daemon, then update your HTTP client configs.
 
