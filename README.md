@@ -169,7 +169,7 @@ desk-presence/
 │   ├── DeskPresenceCP/                # C++20 COM Credential Provider V2 (CPUS_UNLOCK_WORKSTATION + CPUS_LOGON)
 │   ├── build.ps1                      # Builds .NET 10 service + MSVC C++20 Credential Provider DLL
 │   ├── register-cp.ps1                # Registers CP V2, installs to %ProgramFiles% & the elevated task
-│   └── unregister-cp.ps1              # Cleanly removes CP V2, task & DPAPI credential
+│   └── unregister-cp.ps1              # Removes CP V2, task, install & ProgramData (-RemoveUserState: profile)
 ├── mcp/
 │   ├── desk_presence_mcp.py           # Universal zero-dependency Python 3.10+ stdio & HTTP MCP server
 │   └── README.md                      # MCP client setup, tool schemas & guardrails
@@ -258,7 +258,7 @@ powershell -ExecutionPolicy Bypass -File .\windows\register-cp.ps1
 # Optional: store DPAPI-encrypted unlock credential (verified via LogonUserW)
 & "$env:ProgramFiles\DeskPresence\DeskPresenceService.exe" --set-unlock-password
 ```
-Uninstall cleanly at any time with `powershell -ExecutionPolicy Bypass -File .\windows\unregister-cp.ps1`.
+Uninstall cleanly at any time with `powershell -ExecutionPolicy Bypass -File .\windows\unregister-cp.ps1` (Admin PowerShell). It removes the task, the provider, `%ProgramFiles%\DeskPresence` and all of `C:\ProgramData\DeskPresence` (DPAPI credential, system copy of the secret, `cp.log`) and reports what it removed. Your `%USERPROFILE%\.config\desk-presence` is kept unless you add `-RemoveUserState`; the same `secret.hex` lives on your other nodes, so rotate it everywhere when retiring a machine.
 
 **Install location and elevation:** the `\DeskPresence` task runs elevated, so `register-cp.ps1` copies the published service into `%ProgramFiles%\DeskPresence` (writable only by Administrators) and the task starts that exe directly under `conhost.exe --headless`, with no PowerShell host and no repo path. After every rebuild, re-run `register-cp.ps1`; the task never runs `windows\publish\service`. While elevated the service ignores the `DESK_PRESENCE_CONFIG_DIR`, `DESK_PRESENCE_MCP_PORT`, `DESK_PRESENCE_BIND_ALL` and `DESK_PRESENCE_TOKEN` environment overrides (set `agent_mcp_port` / `agent_remote_token` in `config.json` instead), does not load `DOTNET_STARTUP_HOOKS` or a runtime found through `DOTNET_ROOT`, and refuses to start when `%USERPROFILE%\.config` or `%USERPROFILE%\.config\desk-presence` is a junction, symlink or mount point (replace it with a real directory).
 
