@@ -212,7 +212,7 @@ On Windows without OpenSSL, use PowerShell 7 and write the file as ASCII (a `>` 
 ```
 
 Place the identical `secret.hex` on each participating node:
-- **macOS (`mac-workstation`):** `~/.config/desk-presence/secret.hex` (`chmod 600`)
+- **macOS (`mac-workstation`):** `~/.config/desk-presence/secret.hex` (`chmod 600`; the daemon removes group/other permissions before reading it and refuses a key file owned by another account)
 - **Windows 11 (`win-workstation`):** `%USERPROFILE%\.config\desk-presence\secret.hex` (and synced to `C:\ProgramData\DeskPresence\secret.hex` via `--sync-system-secret` with `SYSTEM` + `Administrators` ACL)
 - **Android (`phone-beacon`):** Stage temporarily to `/sdcard/Android/data/us.thisness.deskbeacon/files/.seed_secret.hex` — `DeskBeaconService` automatically ingests it into credential-encrypted private storage (`0600`) and deletes the staged file. The app is not direct-boot aware: after a reboot it starts advertising only once the phone has been unlocked.
 

@@ -279,6 +279,10 @@ final class DeskPresenceAgentServer: @unchecked Sendable {
             if !existing.isEmpty { return existing }
 
             try? FileManager.default.createDirectory(atPath: configDir, withIntermediateDirectories: true)
+            var dirSt = stat()
+            if lstat(configDir, &dirSt) == 0, (dirSt.st_mode & S_IFMT) == S_IFDIR, dirSt.st_uid == getuid(), (dirSt.st_mode & 0o077) != 0 {
+                chmod(configDir, 0o700)
+            }
             if (try? FileManager.default.attributesOfItem(atPath: path)) != nil {
                 // Another process may be writing it right now; give it a moment before replacing a bad file.
                 if attempt == 0 {

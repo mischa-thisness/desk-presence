@@ -57,7 +57,12 @@ fi
 
 rm -rf /Applications/DeskPresence.app
 cp -R "$APP" /Applications/DeskPresence.app
-mkdir -p "$HOME/.local/bin" "$HOME/.local/state/desk-presence" "$HOME/Library/LaunchAgents"
+mkdir -p "$HOME/.local/bin" "$HOME/.local/state/desk-presence" "$HOME/.config/desk-presence" "$HOME/Library/LaunchAgents"
+# Config and state hold the shared key, tokens and the presence history: owner-only.
+chmod 700 "$HOME/.local/state/desk-presence" "$HOME/.config/desk-presence"
+for f in "$HOME/.local/state/desk-presence/stdout.log" "$HOME/.local/state/desk-presence/stderr.log" "$HOME/.config/desk-presence/secret.hex"; do
+  if [ -f "$f" ]; then chmod 600 "$f"; fi
+done
 ln -sf /Applications/DeskPresence.app/Contents/MacOS/DeskPresence "$HOME/.local/bin/desk-presence"
 
 echo "==> Installing LaunchAgent"
@@ -82,6 +87,9 @@ cat > "$PLIST" <<EOF
     </dict>
     <key>ProcessType</key>
     <string>Interactive</string>
+    <!-- 63 = octal 077: files the daemon and launchd create (including the logs below) are owner-only. -->
+    <key>Umask</key>
+    <integer>63</integer>
     <key>StandardOutPath</key>
     <string>$HOME/.local/state/desk-presence/stdout.log</string>
     <key>StandardErrorPath</key>

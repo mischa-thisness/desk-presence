@@ -35,11 +35,74 @@ enum DPStateFiles {
         return enc
     }
 
-    /// Writes `data` plus a trailing newline atomically.
+    /// Writes `data` plus a trailing newline atomically, owner-only (0600).
     static func writeAtomic(_ data: Data, toPath path: String) throws {
         var out = data
         if out.last != 0x0A { out.append(0x0A) }
-        try out.write(to: URL(fileURLWithPath: path), options: .atomic)
+        try writePrivate(out, toPath: path)
+    }
+
+    /// Atomically replaces `path` with `data` through a fresh temp file created 0600 (O_EXCL, O_NOFOLLOW)
+    /// in the same directory, so the new file is never readable by other accounts, whatever the umask.
+    static func writePrivate(_ data: Data, toPath path: String) throws {
+        let tmp = path + ".tmp.\(getpid()).\(UInt32.random(in: 0...UInt32.max))"
+        let fd = Darwin.open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw CocoaError(.fileWriteNoPermission) }
+        var ok = Darwin.fchmod(fd, 0o600) == 0
+        data.withUnsafeBytes { (buf: UnsafeRawBufferPointer) in
+            guard let base = buf.baseAddress else { return }
+            var off = 0
+            while ok && off < buf.count {
+                let n = Darwin.write(fd, base + off, buf.count - off)
+                if n > 0 {
+                    off += n
+                } else if !(n < 0 && errno == EINTR) {
+                    ok = false
+                }
+            }
+        }
+        if Darwin.fsync(fd) != 0 { ok = false }
+        Darwin.close(fd)
+        guard ok, Darwin.rename(tmp, path) == 0 else {
+            Darwin.unlink(tmp)
+            throw CocoaError(.fileWriteUnknown)
+        }
+    }
+
+    /// Creates `path` (and missing parents) and makes the leaf directory owner-only (0700) when the current
+    /// user owns it. The config and state directories hold the shared key, tokens and the presence history.
+    static func ensurePrivateDirectory(_ path: String) {
+        try? FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+        var st = stat()
+        guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == getuid() else { return }
+        if (st.st_mode & 0o077) != 0 {
+            Darwin.chmod(path, 0o700)
+        }
+    }
+
+    /// Removes group/other permission bits from an existing regular file the current user owns (files that
+    /// older builds created with the umask default). Missing files and other owners are left alone.
+    static func restrictToOwner(_ path: String) {
+        var st = stat()
+        guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_uid == getuid() else { return }
+        if (st.st_mode & 0o077) != 0 {
+            Darwin.chmod(path, 0o600)
+        }
+    }
+
+    /// Why `secret.hex` must not be used, or nil when it may be read (or is missing, which callers report
+    /// separately). Following a symlink is allowed, but the file itself must be a regular file owned by the
+    /// current user; group/other bits are removed first and the key is refused if that fails.
+    /// `tightened` is set when the file had been readable by other accounts.
+    static func secretFileProblem(atPath path: String, tightened: inout Bool) -> String? {
+        var st = stat()
+        guard stat(path, &st) == 0 else { return nil }
+        guard (st.st_mode & S_IFMT) == S_IFREG, st.st_uid == getuid() else { return "secret_hex_not_owned_regular_file" }
+        if (st.st_mode & 0o077) != 0 {
+            guard Darwin.chmod(path, 0o600) == 0 else { return "secret_hex_permissions" }
+            tightened = true
+        }
+        return nil
     }
 
     /// nil when the file is missing or parses as a JSON object; otherwise why it cannot be used.
@@ -1093,6 +1156,8 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
     private let configDir = DPStateFiles.configDir
     private let stateDir = DPStateFiles.stateDir
     private var secret: Data = Data()
+    /// Why secret.hex was refused (ownership or permissions), reported by diagnostics.
+    private var secretFileProblem: String?
     private var config = DeskConfig()
     private var configLastMtime: Date? = nil
     // Set while config.json on disk cannot be parsed; the daemon keeps running on the last good config.
@@ -1137,8 +1202,13 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
     private var lastKcCheckAt: Date = .distantPast
 
     func start() {
-        try? FileManager.default.createDirectory(atPath: configDir, withIntermediateDirectories: true)
-        try? FileManager.default.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
+        DPStateFiles.ensurePrivateDirectory(configDir)
+        DPStateFiles.ensurePrivateDirectory(stateDir)
+        // Files older builds created with the umask default (typically 0644).
+        for name in ["config.json", "agent_token"] { DPStateFiles.restrictToOwner(configDir + "/" + name) }
+        for name in ["status.json", "sleep_mode.json", "events.log", "events.log.1", "stdout.log", "stderr.log"] {
+            DPStateFiles.restrictToOwner(stateDir + "/" + name)
+        }
 
         activityToken = ProcessInfo.processInfo.beginActivity(
             options: .userInitiatedAllowingIdleSystemSleep,
@@ -1430,6 +1500,15 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
 
     private func loadSecret() {
         let p = configDir + "/secret.hex"
+        var tightened = false
+        secretFileProblem = DPStateFiles.secretFileProblem(atPath: p, tightened: &tightened)
+        if let problem = secretFileProblem {
+            appendEventLog("secret_rejected: \(problem) (secret.hex must be a regular file owned by the current user with mode 0600)")
+            return
+        }
+        if tightened {
+            appendEventLog("secret_permissions_tightened: secret.hex was readable by other accounts and is now 0600; rotate the key on every node if other accounts use this Mac")
+        }
         if let txt = try? String(contentsOfFile: p, encoding: .utf8),
            let d = DPProtocol.hexToData(txt) {
             secret = d
@@ -1887,7 +1966,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             try? fh.write(contentsOf: data)
             try? fh.close()
         } else {
-            try? data.write(to: URL(fileURLWithPath: logPath), options: .atomic)
+            try? DPStateFiles.writePrivate(data, toPath: logPath)
         }
     }
 
@@ -2539,7 +2618,11 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             let kc = KeychainStore.canReadSilently()
             let plistPath = NSHomeDirectory() + "/Library/LaunchAgents/us.thisness.deskpresence.plist"
             var issues: [String] = []
-            if secret.count != 32 { issues.append("missing_or_invalid_secret_hex") }
+            if let problem = secretFileProblem {
+                issues.append(problem)
+            } else if secret.count != 32 {
+                issues.append("missing_or_invalid_secret_hex")
+            }
             if !ax && !selfTestMode { issues.append("accessibility_not_trusted") }
             if !advertisingActive && !selfTestMode { issues.append("ble_advertiser_inactive") }
             if !scanningActive && !selfTestMode { issues.append("ble_scanner_inactive") }
@@ -2647,7 +2730,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         ]
 
         if let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys]) {
-            try? data.write(to: URL(fileURLWithPath: stateDir + "/status.json"), options: .atomic)
+            try? DPStateFiles.writePrivate(data, toPath: stateDir + "/status.json")
         }
         let fp = "\(config.enabled)|\(config.pausedUntilMs)|\(screenLocked)|\(displaysAsleep)|\(sm.sleepModeActive)|\(sm.wasPresentAtDesk)|\(lastEvent)|\(sm.flags)"
         if fp != lastSseFingerprint {
@@ -2718,7 +2801,7 @@ func storeVerifiedUnlockPassword(_ pw: String) {
 
 func sendLocalSleepCommand(_ cmd: String) {
     let stateDir = DPStateFiles.stateDir
-    try? FileManager.default.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
+    DPStateFiles.ensurePrivateDirectory(stateDir)
     let path = stateDir + "/sleep_mode.json"
     var st = (FileManager.default.contents(atPath: path).flatMap { try? JSONDecoder().decode(PersistedSleepState.self, from: DPStateFiles.stripBOM($0)) }) ?? PersistedSleepState()
     st.pendingLocalCommand = cmd
@@ -2925,6 +3008,32 @@ func runSelfTest() -> Int32 {
     let refusedSave: String? = DPStateFiles.saveConfigMerged(DeskConfig(), atPath: mergePath)
     let brokenUntouched: Bool = (try? String(contentsOfFile: mergePath, encoding: .utf8)) == brokenOnDisk
     expect(refusedSave != nil && brokenUntouched, "A config save never overwrites an unparseable config.json")
+    func posixMode(_ path: String) -> Int {
+        ((try? FileManager.default.attributesOfItem(atPath: path))?[.posixPermissions] as? NSNumber)?.intValue ?? -1
+    }
+    let privPath: String = mergeDir + "/private-probe.json"
+    try? DPStateFiles.writeAtomic(Data("{}".utf8), toPath: privPath)
+    let privLeftovers: [String] = ((try? FileManager.default.contentsOfDirectory(atPath: mergeDir)) ?? []).filter { $0.contains(".tmp.") }
+    expect(posixMode(privPath) == 0o600 && (try? String(contentsOfFile: privPath, encoding: .utf8)) == "{}\n" && privLeftovers.isEmpty,
+           "State and config files are written atomically with mode 0600 and leave no temp file")
+    chmod(mergeDir, 0o755)
+    DPStateFiles.ensurePrivateDirectory(mergeDir)
+    try? "legacy\n".write(toFile: mergeDir + "/events.log", atomically: false, encoding: .utf8)
+    chmod(mergeDir + "/events.log", 0o644)
+    DPStateFiles.restrictToOwner(mergeDir + "/events.log")
+    expect(posixMode(mergeDir) == 0o700 && posixMode(mergeDir + "/events.log") == 0o600,
+           "Config/state directories are tightened to 0700 and legacy files to 0600")
+    let secretProbe: String = mergeDir + "/secret.hex"
+    try? (secretHex + "\n").write(toFile: secretProbe, atomically: false, encoding: .utf8)
+    chmod(secretProbe, 0o644)
+    var secretTightened = false
+    let secretProblemLoose: String? = DPStateFiles.secretFileProblem(atPath: secretProbe, tightened: &secretTightened)
+    var secretTightenedAgain = false
+    let secretProblemOk: String? = DPStateFiles.secretFileProblem(atPath: secretProbe, tightened: &secretTightenedAgain)
+    let secretDirProblem: String? = DPStateFiles.secretFileProblem(atPath: mergeDir, tightened: &secretTightenedAgain)
+    expect(secretProblemLoose == nil && secretTightened && posixMode(secretProbe) == 0o600
+           && secretProblemOk == nil && !secretTightenedAgain && secretDirProblem != nil,
+           "A group/world-readable secret.hex is tightened to 0600 before use; a non-regular file is refused")
 
     // 2b) Guardrails: never walk-away lock already-off displays, never re-arm on brief jitter, never wake lit wake-only displays
     expect(DeskPresenceDaemon.shouldSkipWalkAway(skipWhenDisplaysOff: true, displaysAsleep: true),
@@ -3543,7 +3652,7 @@ func runCLIOrDaemon() {
             }
             cfg = decoded
         } else {
-            try? FileManager.default.createDirectory(atPath: DPStateFiles.configDir, withIntermediateDirectories: true)
+            DPStateFiles.ensurePrivateDirectory(DPStateFiles.configDir)
         }
         cfg.enabled = enable
         if enable { cfg.pausedUntilMs = 0 }
@@ -3562,7 +3671,7 @@ func runCLIOrDaemon() {
     // when the process exits, so a crashed daemon never leaves a stale lock behind. The descriptor stays open for the
     // lifetime of the process.
     let lockDir = DPStateFiles.configDir
-    try? FileManager.default.createDirectory(atPath: lockDir, withIntermediateDirectories: true)
+    DPStateFiles.ensurePrivateDirectory(lockDir)
     let lockFD: Int32 = open(lockDir + "/daemon.lock", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
     if lockFD < 0 {
         fputs("Warning: cannot open \(lockDir)/daemon.lock; continuing without the single-instance guard.\n", stderr)
