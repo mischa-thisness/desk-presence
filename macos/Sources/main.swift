@@ -2538,11 +2538,19 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         let hasUpdates = args.keys.contains { $0 != "action" }
         let act = rawAct.isEmpty ? (hasUpdates ? "set" : "get") : rawAct
         func dblArg(_ k: String) -> Double? {
+            if DeskPresenceDaemon.jsonBool(args[k]) != nil { return nil }
             if let d = args[k] as? Double { return d }
             if let i = args[k] as? Int { return Double(i) }
             if let n = args[k] as? NSNumber { return n.doubleValue }
             return nil
         }
+        // Every value must have its JSON type before anything changes (same contract as Windows).
+        let numericKeys = ["lock_rssi_dbm", "unlock_rssi_dbm", "desk_present_rssi_dbm", "lock_weak_hold_sec", "absent_lock_sec",
+                           "docked_absent_lock_sec", "local_input_grace_sec", "weak_rssi_input_grace_sec", "unlock_hold_sec",
+                           "cooldown_sec", "rearm_absent_sec", "rearm_weak_hold_sec"]
+        let badField: String? = numericKeys.first(where: { args[$0] != nil && !(args[$0] is NSNull) && dblArg($0) == nil })
+            ?? ((args["skip_walk_away_when_displays_off"].map { !($0 is NSNull) && DeskPresenceDaemon.jsonBool($0) == nil } ?? false)
+                ? "skip_walk_away_when_displays_off" : nil)
 
         return bleQueue.sync {
             if act == "get" {
@@ -2550,6 +2558,9 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             }
             guard act == "set" else {
                 return (false, ["ok": false, "error": "invalid_action", "allowed": ["get", "set"]])
+            }
+            if let field = badField {
+                return (false, ["ok": false, "error": "invalid_arguments", "tool": "presence_thresholds", "field": field])
             }
             let newLock = dblArg("lock_rssi_dbm") ?? config.lockRssiDbm
             let newUnlock = dblArg("unlock_rssi_dbm") ?? config.unlockRssiDbm
@@ -2562,21 +2573,23 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             }
             if let refusal = refuseIfConfigUnparseableLocked() { return (false, refusal) }
 
-            config.lockRssiDbm = newLock
-            config.unlockRssiDbm = newUnlock
-            config.deskPresentRssiDbm = newDesk
-            if let v = dblArg("lock_weak_hold_sec") { config.lockWeakHoldSec = max(1.0, min(120.0, v)) }
-            if let v = dblArg("absent_lock_sec") { config.absentLockSec = max(3.0, min(600.0, v)) }
-            if let v = dblArg("docked_absent_lock_sec") { config.dockedAbsentLockSec = max(10.0, min(1800.0, v)) }
-            if let v = dblArg("local_input_grace_sec") { config.localInputGraceSec = max(0.0, min(600.0, v)) }
-            if let v = dblArg("weak_rssi_input_grace_sec") { config.weakRssiInputGraceSec = max(0.0, min(300.0, v)) }
-            if let v = dblArg("unlock_hold_sec") { config.unlockHoldSec = max(0.2, min(30.0, v)) }
-            if let v = dblArg("cooldown_sec") { config.cooldownSec = max(1.0, min(300.0, v)) }
-            if let b = args["skip_walk_away_when_displays_off"] as? Bool { config.skipWalkAwayWhenDisplaysOff = b }
-            if let v = dblArg("rearm_absent_sec") { config.rearmAbsentSec = max(5.0, min(600.0, v)) }
-            if let v = dblArg("rearm_weak_hold_sec") { config.rearmWeakHoldSec = max(2.0, min(300.0, v)) }
+            // All-or-nothing: changes go into a copy that becomes live only once it was saved.
+            var next = config
+            next.lockRssiDbm = newLock
+            next.unlockRssiDbm = newUnlock
+            next.deskPresentRssiDbm = newDesk
+            if let v = dblArg("lock_weak_hold_sec") { next.lockWeakHoldSec = max(1.0, min(120.0, v)) }
+            if let v = dblArg("absent_lock_sec") { next.absentLockSec = max(3.0, min(600.0, v)) }
+            if let v = dblArg("docked_absent_lock_sec") { next.dockedAbsentLockSec = max(10.0, min(1800.0, v)) }
+            if let v = dblArg("local_input_grace_sec") { next.localInputGraceSec = max(0.0, min(600.0, v)) }
+            if let v = dblArg("weak_rssi_input_grace_sec") { next.weakRssiInputGraceSec = max(0.0, min(300.0, v)) }
+            if let v = dblArg("unlock_hold_sec") { next.unlockHoldSec = max(0.2, min(30.0, v)) }
+            if let v = dblArg("cooldown_sec") { next.cooldownSec = max(1.0, min(300.0, v)) }
+            if let b = DeskPresenceDaemon.jsonBool(args["skip_walk_away_when_displays_off"]) { next.skipWalkAwayWhenDisplaysOff = b }
+            if let v = dblArg("rearm_absent_sec") { next.rearmAbsentSec = max(5.0, min(600.0, v)) }
+            if let v = dblArg("rearm_weak_hold_sec") { next.rearmWeakHoldSec = max(2.0, min(300.0, v)) }
 
-            saveConfigLocked()
+            if let saveError = commitConfigLocked(next) { return (false, saveError) }
             lastEvent = "agent_thresholds_updated"
             appendEventLog(lastEvent)
             writeStatus()
@@ -2820,6 +2833,22 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         ]
     }
 
+    /// A JSON boolean. JSONSerialization returns NSNumber for both numbers and booleans; only a CFBoolean is true/false.
+    static func jsonBool(_ value: Any?) -> Bool? {
+        guard let n = value as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
+        return n.boolValue
+    }
+
+    /// Makes `next` the live config if it can be saved; otherwise the previous config stays live and the error to
+    /// return is given.
+    private func commitConfigLocked(_ next: DeskConfig) -> [String: Any]? {
+        let previous = config
+        config = next
+        if saveConfigLocked() { return nil }
+        config = previous
+        return ["ok": false, "error": "config_save_failed", "hint": "config.json could not be written (see events.log); nothing was changed."]
+    }
+
     func handleConfigAction(_ action: String, updates: [String: Any]?) -> (Bool, [String: Any]) {
         let act = action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if act == "get" { return (true, getSanitizedConfigDict()) }
@@ -2856,20 +2885,37 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
                 }
             }
             if let refusal = refuseIfConfigUnparseableLocked() { return (false, refusal) }
-            for (k, v) in upd {
+            // All-or-nothing, in a fixed key order: every value must have its JSON type, the changes go into a copy,
+            // and the copy becomes live only once it was saved.
+            var next = config
+            for k in upd.keys.sorted() {
+                let v = upd[k]
+                if v == nil || v is NSNull { continue }
                 let nk = DeskPresenceDaemon.normalizeConfigKey(k)
+                let jsonBoolValue = DeskPresenceDaemon.jsonBool(v)
                 switch nk {
-                case "nodename": if let s = v as? String { config.nodeName = DeskPresenceDaemon.sanitizeFreeText(s, maxLen: DeskPresenceDaemon.maxNameLen); applied.append(k) }
-                case "enabled": if let b = v as? Bool { config.enabled = b; applied.append(k) }
-                case "walkawaylockenabled": if let b = v as? Bool { config.walkAwayLockEnabled = b; applied.append(k) }
-                case "walkbackwakeenabled": if let b = v as? Bool { config.walkBackWakeEnabled = b; applied.append(k) }
-                case "sleepmodekeepbleawake": if let b = v as? Bool { config.sleepModeKeepBleAwake = b; applied.append(k) }
-                case "sleepmodelocksscreen": if let b = v as? Bool { config.sleepModeLocksScreen = b; applied.append(k) }
+                case "nodename":
+                    guard let s = v as? String else {
+                        return (false, ["ok": false, "error": "invalid_value_type", "field": k, "expected": "string"])
+                    }
+                    next.nodeName = DeskPresenceDaemon.sanitizeFreeText(s, maxLen: DeskPresenceDaemon.maxNameLen)
+                case "enabled", "walkawaylockenabled", "walkbackwakeenabled", "sleepmodekeepbleawake", "sleepmodelocksscreen":
+                    guard let b = jsonBoolValue else {
+                        return (false, ["ok": false, "error": "invalid_value_type", "field": k, "expected": "boolean"])
+                    }
+                    switch nk {
+                    case "enabled": next.enabled = b
+                    case "walkawaylockenabled": next.walkAwayLockEnabled = b
+                    case "walkbackwakeenabled": next.walkBackWakeEnabled = b
+                    case "sleepmodekeepbleawake": next.sleepModeKeepBleAwake = b
+                    default: next.sleepModeLocksScreen = b
+                    }
                 default:
                     return (false, ["ok": false, "error": "unsupported_config_field", "field": k])
                 }
+                applied.append(k)
             }
-            saveConfigLocked()
+            if let saveError = commitConfigLocked(next) { return (false, saveError) }
             lastEvent = "agent_config_updated"
             appendEventLog(lastEvent)
             writeStatus()
@@ -3916,6 +3962,13 @@ func runSelfTest() -> Int32 {
         let tunableTxt = callTool("presence_config", #"{"action":"set","updates":{"walk_back_wake_enabled":true}}"#)
         expect(tunableTxt.contains("applied") && !tunableTxt.contains("guardrail_file_only"),
                "presence_config(set) still accepts allow-listed tunables")
+        let badCfgTxt = callTool("presence_config", #"{"action":"set","updates":{"walk_back_wake_enabled":false,"enabled":"yes"}}"#)
+        let badThrTxt = callTool("presence_thresholds", #"{"action":"set","lock_rssi_dbm":-95,"cooldown_sec":"x"}"#)
+        let afterBad = testDaemon.getSanitizedConfigDict()
+        let wakeKept: Bool = afterBad["walk_back_wake_enabled"] as? Bool ?? false
+        let lockKept: Bool = ((testDaemon.handleThresholdsAction(["action": "get"]).1["thresholds"] as? [String: Any])?["lock_rssi_dbm"] as? Double) != -95
+        expect(badCfgTxt.contains("invalid_value_type") && wakeKept && badThrTxt.contains("invalid_arguments") && lockKept,
+               "presence_config/presence_thresholds(set) with one bad value leave the live config unchanged")
 
         // Agent unlock stays gated by proximity even after the on-disk opt-in.
         var optInCfg = testCfg

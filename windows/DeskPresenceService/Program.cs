@@ -64,6 +64,10 @@ public sealed class DeskConfig
     public int EventRetentionDays { get; set; } = 14;
     /// <summary>File-only guardrail: lets presence_clear_history(confirm=true) delete the presence history.</summary>
     public bool AgentAllowClearHistory { get; set; } = false;
+
+    /// <summary>Copy for an all-or-nothing update: changes go to the copy, which replaces the live config only once
+    /// every value is valid and saved. Peers is shared (config updates never change it).</summary>
+    public DeskConfig Clone() => (DeskConfig)MemberwiseClone();
 }
 
 public sealed class PersistedSleepState
@@ -2643,6 +2647,15 @@ public static class Program
                 "REST tool call with a mistyped argument answers 400 invalid_arguments");
             Expect(PostTool("presence_pause", """{"action":"pause","duration_minutes":"5"}""").Contains("invalid_arguments"),
                 "MCP tools/call with a mistyped argument reports invalid_arguments");
+
+            // A rejected update changes nothing: no key is applied before every key and value passed.
+            bool wakeBefore = _config.WalkBackWakeEnabled;
+            double lockBefore = _config.LockRssiDbm;
+            string badCfg = PostTool("presence_config", "{\"action\":\"set\",\"updates\":{\"walk_back_wake_enabled\":" + (wakeBefore ? "false" : "true") + ",\"enabled\":\"yes\"}}");
+            string badThr = PostTool("presence_thresholds", """{"action":"set","lock_rssi_dbm":-95,"cooldown_sec":"x"}""");
+            Expect(badCfg.Contains("invalid_value_type") && _config.WalkBackWakeEnabled == wakeBefore
+                   && badThr.Contains("invalid_arguments") && _config.LockRssiDbm == lockBefore,
+                "presence_config/presence_thresholds(set) with one bad value leave the live config unchanged");
         }
         finally
         {
@@ -4928,21 +4941,24 @@ public static class Program
                 return (false, new JsonObject { ["ok"] = false, ["error"] = "invalid_hysteresis", ["detail"] = "lock_rssi_dbm must be strictly less than unlock_rssi_dbm" });
             if (RefuseIfConfigUnparseable() is { } refusal) return (false, refusal);
 
-            _config.LockRssiDbm = newLock;
-            _config.UnlockRssiDbm = newUnlock;
-            _config.DeskPresentRssiDbm = newDesk;
-            if (args["lock_weak_hold_sec"] != null) _config.LockWeakHoldSec = Math.Clamp(args["lock_weak_hold_sec"]!.GetValue<double>(), 1.0, 120.0);
-            if (args["absent_lock_sec"] != null) _config.AbsentLockSec = Math.Clamp(args["absent_lock_sec"]!.GetValue<double>(), 3.0, 600.0);
-            if (args["docked_absent_lock_sec"] != null) _config.DockedAbsentLockSec = Math.Clamp(args["docked_absent_lock_sec"]!.GetValue<double>(), 10.0, 1800.0);
-            if (args["local_input_grace_sec"] != null) _config.LocalInputGraceSec = Math.Clamp(args["local_input_grace_sec"]!.GetValue<double>(), 0.0, 600.0);
-            if (args["weak_rssi_input_grace_sec"] != null) _config.WeakRssiInputGraceSec = Math.Clamp(args["weak_rssi_input_grace_sec"]!.GetValue<double>(), 0.0, 300.0);
-            if (args["unlock_hold_sec"] != null) _config.UnlockHoldSec = Math.Clamp(args["unlock_hold_sec"]!.GetValue<double>(), 0.2, 30.0);
-            if (args["cooldown_sec"] != null) _config.CooldownSec = Math.Clamp(args["cooldown_sec"]!.GetValue<double>(), 1.0, 300.0);
-            if (args["skip_walk_away_when_displays_off"] != null) _config.SkipWalkAwayWhenDisplaysOff = args["skip_walk_away_when_displays_off"]!.GetValue<bool>();
-            if (args["rearm_absent_sec"] != null) _config.RearmAbsentSec = Math.Clamp(args["rearm_absent_sec"]!.GetValue<double>(), 5.0, 600.0);
-            if (args["rearm_weak_hold_sec"] != null) _config.RearmWeakHoldSec = Math.Clamp(args["rearm_weak_hold_sec"]!.GetValue<double>(), 2.0, 300.0);
+            // All-or-nothing: every value is read (a mistyped one throws before anything changed) into a copy,
+            // which replaces the live config only after it was saved.
+            var next = _config.Clone();
+            next.LockRssiDbm = newLock;
+            next.UnlockRssiDbm = newUnlock;
+            next.DeskPresentRssiDbm = newDesk;
+            if (args["lock_weak_hold_sec"] != null) next.LockWeakHoldSec = Math.Clamp(args["lock_weak_hold_sec"]!.GetValue<double>(), 1.0, 120.0);
+            if (args["absent_lock_sec"] != null) next.AbsentLockSec = Math.Clamp(args["absent_lock_sec"]!.GetValue<double>(), 3.0, 600.0);
+            if (args["docked_absent_lock_sec"] != null) next.DockedAbsentLockSec = Math.Clamp(args["docked_absent_lock_sec"]!.GetValue<double>(), 10.0, 1800.0);
+            if (args["local_input_grace_sec"] != null) next.LocalInputGraceSec = Math.Clamp(args["local_input_grace_sec"]!.GetValue<double>(), 0.0, 600.0);
+            if (args["weak_rssi_input_grace_sec"] != null) next.WeakRssiInputGraceSec = Math.Clamp(args["weak_rssi_input_grace_sec"]!.GetValue<double>(), 0.0, 300.0);
+            if (args["unlock_hold_sec"] != null) next.UnlockHoldSec = Math.Clamp(args["unlock_hold_sec"]!.GetValue<double>(), 0.2, 30.0);
+            if (args["cooldown_sec"] != null) next.CooldownSec = Math.Clamp(args["cooldown_sec"]!.GetValue<double>(), 1.0, 300.0);
+            if (args["skip_walk_away_when_displays_off"] != null) next.SkipWalkAwayWhenDisplaysOff = args["skip_walk_away_when_displays_off"]!.GetValue<bool>();
+            if (args["rearm_absent_sec"] != null) next.RearmAbsentSec = Math.Clamp(args["rearm_absent_sec"]!.GetValue<double>(), 5.0, 600.0);
+            if (args["rearm_weak_hold_sec"] != null) next.RearmWeakHoldSec = Math.Clamp(args["rearm_weak_hold_sec"]!.GetValue<double>(), 2.0, 300.0);
 
-            SaveConfig();
+            if (CommitConfigLocked(next) is { } saveError) return (false, saveError);
             _lastEvent = "agent_thresholds_updated";
             AppendEventLog(_lastEvent);
             WriteStatus();
@@ -5271,6 +5287,22 @@ public static class Program
         return FileOnlyConfigKeys.Any(k => NormalizeConfigKey(k) == nk);
     }
 
+    /// <summary>Makes <paramref name="next"/> the live config if it can be saved; otherwise the previous config stays
+    /// live and the error to return is given.</summary>
+    private static JsonObject? CommitConfigLocked(DeskConfig next)
+    {
+        var previous = _config;
+        _config = next;
+        if (SaveConfig()) return null;
+        _config = previous;
+        return new JsonObject
+        {
+            ["ok"] = false,
+            ["error"] = "config_save_failed",
+            ["hint"] = "config.json could not be written (see events.log); nothing was changed."
+        };
+    }
+
     internal static (bool Ok, JsonObject Result) HandleConfigAction(string action, JsonObject? updates)
     {
         string act = (action ?? "get").Trim().ToLowerInvariant();
@@ -5312,23 +5344,37 @@ public static class Program
                     return (false, new JsonObject { ["ok"] = false, ["error"] = "unsupported_config_field", ["field"] = kv.Key });
             }
             if (RefuseIfConfigUnparseable() is { } refusal) return (false, refusal);
+            // All-or-nothing: values go into a copy, which replaces the live config only when every value has the
+            // right JSON type and the file was saved.
+            var next = _config.Clone();
             foreach (var kv in updates)
             {
                 string nk = NormalizeConfigKey(kv.Key);
                 if (kv.Value == null) continue;
+                JsonValueKind kind = kv.Value.GetValueKind();
+                bool isBool = kind is JsonValueKind.True or JsonValueKind.False;
+                if (nk == "nodename" ? kind != JsonValueKind.String : !isBool)
+                {
+                    return (false, new JsonObject
+                    {
+                        ["ok"] = false, ["error"] = "invalid_value_type", ["field"] = kv.Key,
+                        ["expected"] = nk == "nodename" ? "string" : "boolean"
+                    });
+                }
                 switch (nk)
                 {
-                    case "nodename": _config.NodeName = SanitizeFreeText(kv.Value.GetValue<string>(), MaxNameLen); applied.Add(kv.Key); break;
-                    case "enabled": _config.Enabled = kv.Value.GetValue<bool>(); applied.Add(kv.Key); break;
-                    case "walkawaylockenabled": _config.WalkAwayLockEnabled = kv.Value.GetValue<bool>(); applied.Add(kv.Key); break;
-                    case "walkbackwakeenabled": _config.WalkBackWakeEnabled = kv.Value.GetValue<bool>(); applied.Add(kv.Key); break;
-                    case "sleepmodekeepbleawake": _config.SleepModeKeepBleAwake = kv.Value.GetValue<bool>(); applied.Add(kv.Key); break;
-                    case "sleepmodelocksscreen": _config.SleepModeLocksScreen = kv.Value.GetValue<bool>(); applied.Add(kv.Key); break;
+                    case "nodename": next.NodeName = SanitizeFreeText(kv.Value.GetValue<string>(), MaxNameLen); break;
+                    case "enabled": next.Enabled = kv.Value.GetValue<bool>(); break;
+                    case "walkawaylockenabled": next.WalkAwayLockEnabled = kv.Value.GetValue<bool>(); break;
+                    case "walkbackwakeenabled": next.WalkBackWakeEnabled = kv.Value.GetValue<bool>(); break;
+                    case "sleepmodekeepbleawake": next.SleepModeKeepBleAwake = kv.Value.GetValue<bool>(); break;
+                    case "sleepmodelocksscreen": next.SleepModeLocksScreen = kv.Value.GetValue<bool>(); break;
                     default:
                         return (false, new JsonObject { ["ok"] = false, ["error"] = "unsupported_config_field", ["field"] = kv.Key });
                 }
+                applied.Add(kv.Key);
             }
-            SaveConfig();
+            if (CommitConfigLocked(next) is { } saveError) return (false, saveError);
             _lastEvent = "agent_config_updated";
             AppendEventLog(_lastEvent);
             WriteStatus();
