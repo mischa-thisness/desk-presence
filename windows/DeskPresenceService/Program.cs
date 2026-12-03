@@ -5693,7 +5693,19 @@ public static class Program
                 _lastSseFingerprint = fp;
                 _agentServer?.BroadcastSseEvent("status", JsonSerializer.Serialize(obj));
             }
+            _lastStatusWriteError = "";
         }
-        catch { }
+        catch (Exception ex)
+        {
+            // Written every second: log a failure once, not once per tick.
+            string line = FormatCaught("WARN", "status_write", ex);
+            if (line != _lastStatusWriteError)
+            {
+                _lastStatusWriteError = line;
+                AppendEventLog(line);
+            }
+        }
     }
+
+    private static string _lastStatusWriteError = "";
 }
