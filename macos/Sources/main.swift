@@ -630,7 +630,82 @@ enum StoredPasswordRejection {
 
 enum MacAudioControl {
     private static let lock = NSLock()
-    private static var savedVolumes: [AudioDeviceID: Float32] = [:]
+    /// Volumes zeroed by Sleep Mode on outputs without a hardware mute, keyed by the device UID (an
+    /// AudioDeviceID is not stable across reboots). Mirrored to saved_volumes.json in the state dir so a daemon
+    /// restart during Sleep Mode can still restore them on wake. Guarded by `lock`.
+    private static var savedVolumes: [String: Float32] = [:]
+    private static var savedVolumesLoaded = false
+    static let savedVolumesFileName = "saved_volumes.json"
+    private static var savedVolumesPath: String { DPStateFiles.stateDir + "/" + savedVolumesFileName }
+
+    /// Parses saved_volumes.json (`{"<device uid>": <0...1 volume>}`), dropping anything that is not a
+    /// usable volume. Pure so the self-test can cover it.
+    static func decodeSavedVolumes(_ data: Data) -> [String: Float32] {
+        guard let obj = try? JSONSerialization.jsonObject(with: DPStateFiles.stripBOM(data)) as? [String: Any] else { return [:] }
+        var out: [String: Float32] = [:]
+        for (uid, raw) in obj {
+            guard !uid.isEmpty, let num = raw as? NSNumber else { continue }
+            let v = num.floatValue
+            if v.isFinite && v > 0.001 && v <= 1.0 { out[uid] = v }
+        }
+        return out
+    }
+
+    static func encodeSavedVolumes(_ volumes: [String: Float32]) -> Data? {
+        let obj: [String: Double] = volumes.mapValues { Double($0) }
+        return try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys])
+    }
+
+    /// Caller holds `lock`.
+    private static func loadSavedVolumesLocked() {
+        guard !savedVolumesLoaded else { return }
+        savedVolumesLoaded = true
+        if let data = FileManager.default.contents(atPath: savedVolumesPath) {
+            savedVolumes = decodeSavedVolumes(data)
+        }
+    }
+
+    /// Caller holds `lock`. An empty map removes the file.
+    private static func persistSavedVolumesLocked() {
+        if savedVolumes.isEmpty {
+            if FileManager.default.fileExists(atPath: savedVolumesPath) {
+                do {
+                    try FileManager.default.removeItem(atPath: savedVolumesPath)
+                } catch {
+                    let line = DPDiagnostics.formatCaught(level: "WARN", component: "saved_volumes_remove", error: error)
+                    DPDiagnostics.logger.warning("\(line, privacy: .public)")
+                }
+            }
+            return
+        }
+        guard let data = encodeSavedVolumes(savedVolumes) else { return }
+        do {
+            DPStateFiles.ensurePrivateDirectory(DPStateFiles.stateDir)
+            try DPStateFiles.writeAtomic(data, toPath: savedVolumesPath)
+        } catch {
+            let line = DPDiagnostics.formatCaught(level: "WARN", component: "saved_volumes_save", error: error)
+            DPDiagnostics.logger.warning("\(line, privacy: .public)")
+        }
+    }
+
+    /// Stable key for a device: its kAudioDevicePropertyDeviceUID, or the numeric ID when there is none.
+    private static func deviceKey(_ devId: AudioDeviceID) -> String {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceUID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var uid: Unmanaged<CFString>? = nil
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        let status: OSStatus = withUnsafeMutablePointer(to: &uid) { ptr in
+            AudioObjectGetPropertyData(devId, &addr, 0, nil, &size, ptr)
+        }
+        if status == noErr, let u = uid {
+            let str = u.takeRetainedValue() as String
+            if !str.isEmpty { return str }
+        }
+        return "audio-device-id:\(devId)"
+    }
 
     private static func allOutputDeviceIDs() -> [AudioDeviceID] {
         var addr = AudioObjectPropertyAddress(
@@ -707,6 +782,10 @@ enum MacAudioControl {
             elems = [1, 2]
         }
 
+        let key = deviceKey(devId)
+        lock.lock()
+        loadSavedVolumesLocked()
+        lock.unlock()
         var anyVolApplied = false
         for elem in elems {
             var volAddr = AudioObjectPropertyAddress(
@@ -724,7 +803,10 @@ enum MacAudioControl {
             if muted {
                 if AudioObjectGetPropertyData(devId, &volAddr, 0, nil, &fSize, &curVol) == noErr, curVol > 0.001 {
                     lock.lock()
-                    if savedVolumes[devId] == nil { savedVolumes[devId] = curVol }
+                    if savedVolumes[key] == nil {
+                        savedVolumes[key] = curVol
+                        persistSavedVolumesLocked()
+                    }
                     lock.unlock()
                 }
                 var zero: Float32 = 0.0
@@ -733,7 +815,7 @@ enum MacAudioControl {
                 }
             } else {
                 lock.lock()
-                let restore = savedVolumes[devId]
+                let restore = savedVolumes[key]
                 lock.unlock()
                 if var v = restore, v > 0.001 {
                     if AudioObjectSetPropertyData(devId, &volAddr, 0, nil, fSize, &v) == noErr {
@@ -746,7 +828,7 @@ enum MacAudioControl {
         }
         if !muted {
             lock.lock()
-            savedVolumes.removeValue(forKey: devId)
+            if savedVolumes.removeValue(forKey: key) != nil { persistSavedVolumesLocked() }
             lock.unlock()
         }
         return anyVolApplied
@@ -1405,7 +1487,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         DPStateFiles.ensurePrivateDirectory(stateDir)
         // Files older builds created with the umask default (typically 0644).
         for name in ["config.json", "agent_token"] { DPStateFiles.restrictToOwner(configDir + "/" + name) }
-        for name in ["status.json", "sleep_mode.json", "events.log", "events.log.1", "stdout.log", "stderr.log"] {
+        for name in ["status.json", "sleep_mode.json", MacAudioControl.savedVolumesFileName, "events.log", "events.log.1", "stdout.log", "stderr.log"] {
             DPStateFiles.restrictToOwner(stateDir + "/" + name)
         }
 
@@ -3530,6 +3612,13 @@ func runSelfTest() -> Int32 {
            && sleepRoundTrip?.sleepModeActive == true && sleepRoundTrip?.pendingLocalCommand == "on"
            && sleepPascal?.pendingLocalCommand == "off" && sleepCamel?.pendingLocalCommand == "toggle",
            "sleep_mode.json is written in snake_case and read in every key style")
+    let savedVolJson: String = #"{"BuiltInSpeakerDevice":0.62,"usb-dac-uid":0.25,"zeroed":0,"loud":7,"bad":"x","":0.5}"#
+    let savedVolDecoded: [String: Float32] = MacAudioControl.decodeSavedVolumes(Data(savedVolJson.utf8))
+    let savedVolRoundTrip: [String: Float32] = MacAudioControl.encodeSavedVolumes(savedVolDecoded).map { MacAudioControl.decodeSavedVolumes($0) } ?? [:]
+    let savedVolExpected: [String: Float32] = ["BuiltInSpeakerDevice": 0.62, "usb-dac-uid": 0.25]
+    let savedVolGarbage: Bool = MacAudioControl.decodeSavedVolumes(Data("not json".utf8)).isEmpty
+    expect(savedVolDecoded == savedVolExpected && savedVolRoundTrip == savedVolExpected && savedVolGarbage,
+           "saved_volumes.json keeps only usable volumes by device UID and round-trips")
     let cfgEncoded: String = (try? DPStateFiles.encoder().encode(DeskConfig())).flatMap { String(data: $0, encoding: .utf8) } ?? ""
     expect(cfgEncoded.contains("\"walk_back_phone_unlocked_within_sec\"") && cfgEncoded.contains("\"agent_mcp_port\"") && !cfgEncoded.contains("lockRssiDbm"),
            "config.json is written with canonical snake_case keys (protocol/config.schema.json)")

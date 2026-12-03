@@ -29,6 +29,7 @@ run commands that must act on the daemon's files without the override.
 | `status.json` | state | the running daemon only | CLI `--status`/`--diagnose`, Python fallback |
 | `sleep_mode.json` | state | daemons, CLI `--sleep-*`, Python fallback | daemons, Python fallback |
 | `events.log` | state | daemons, Python fallback (append) | Python fallback, `presence_events` |
+| `saved_volumes.json` | state (macOS only) | the macOS daemon, while Sleep Mode has zeroed an output that has no hardware mute (`{"<CoreAudio device UID>": <volume 0-1>}`); deleted once every saved volume is restored | the macOS daemon on wake, also after a restart during Sleep Mode |
 | `credential_rejected` | state (macOS only) | the macOS daemon, when the login window rejected the stored Keychain password; deleted by `--set-unlock-password` / `--clear-unlock-password` | the macOS daemon (no password is typed while it exists) |
 
 Windows keeps the matching marker next to the DPAPI credential, as `C:\ProgramData\DeskPresence\cred.rejected`
