@@ -773,6 +773,8 @@ public:
         m_pEvents = pcpe;
         if (m_pEvents) m_pEvents->AddRef();
         m_upAdviseContext = upAdviseContext;
+        // A new Advise starts with no tile: only a command received while advised may create one.
+        ReleasePendingCredLocked();
         StartPipeThreadLocked();
         LogCp("Advise: pipe listener started");
         return S_OK;
@@ -1150,11 +1152,16 @@ private:
                         ICredentialProviderEvents* events = nullptr;
                         UINT_PTR ctx = 0;
                         std::wstring targetSid;
+                        bool stopping = false;
                         {
                             std::lock_guard<std::mutex> lk(m_mtx);
+                            // UnAdvise signals the stop event before it takes m_mtx to drop the pending
+                            // credential, so checking it here (under the lock) means no credential is
+                            // left behind for a later Advise() once UnAdvise has started.
+                            stopping = WaitForSingleObject(m_hStopEvent, 0) == WAIT_OBJECT_0;
                             targetSid = ResolveTargetSidLocked(credSid);
                             ReleasePendingCredLocked();
-                            if (!targetSid.empty()) {
+                            if (!targetSid.empty() && !stopping) {
                                 m_pendingCred = new DeskCredential(cred, targetSid, m_usage);
                                 events = m_pEvents;
                                 if (events) events->AddRef();
@@ -1163,7 +1170,10 @@ private:
                         }
                         LogCp("Pipe UNLOCK: cred ready user=%s sid=%s session=%lu",
                             WideToUtf8(cred.username).c_str(), WideToUtf8(targetSid).c_str(), ownSession);
-                        if (targetSid.empty()) {
+                        if (stopping) {
+                            LogCp("Pipe UNLOCK: ERR_STOPPING (UnAdvise in progress)");
+                            reply = "ERR_STOPPING\n";
+                        } else if (targetSid.empty()) {
                             reply = "ERR_NO_TILE_USER\n";
                         } else if (events) {
                             HRESULT hr = events->CredentialsChanged(ctx);
