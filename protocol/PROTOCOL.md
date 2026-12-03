@@ -120,7 +120,7 @@ Used locally between `DeskPresenceService.exe` and `DeskPresenceCP.dll` inside `
   - Canonical 15-byte hex payload: `02b68603917280f728d159d72bfcd1`
   - macOS LocalName encoding: `DPAraGA5FygPco0VnXK_zR`
   - Same inputs with `flags = 0x17` (`device_unlocked` added): `02b4da0391728005de49f4a43d4697`; both bytes and the tag change.
-- **Derived keys** (HKDF-SHA256, same `secret`; asserted by the Windows, macOS, Python and Android-protocol checks):
+- **Derived keys** (HKDF-SHA256, same `secret`; asserted by the Windows, macOS and Python self-tests; the Android app has no automated vector check, so verify `Protocol.java` against these by hand when it changes):
   - `K_tag[01]`: `f57328e4df6438ea155ee4e9fa7a0b8002ff73eae033f970b30813728b27ea6c`
   - `K_enc`: `21393fd62cae51eb8eb236ab9fc19a77b3707f5e2dfbe160eda10ec52a6286e7`
   - `K_pipe`: `71ff460073da3ed5947d18e9295d555b5294ebf772af6c4f420ab148b3464b65`
