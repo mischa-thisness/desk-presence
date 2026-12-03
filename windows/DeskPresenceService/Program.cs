@@ -1263,6 +1263,52 @@ public static class Program
     private static bool _configLoadedOnce;
     private static DateTime _sleepStateLastWriteUtc = DateTime.MinValue;
     private static AgentServer? _agentServer;
+
+    /// <summary>
+    /// One daemon per account across all sessions: a second one (the logon task plus a manual run, or a restart race)
+    /// would scan BLE, lock/unlock and write the same status.json and config.json, and split agent requests.
+    /// </summary>
+    internal static string SingleInstanceMutexName()
+    {
+        string sid;
+        try
+        {
+            using var id = WindowsIdentity.GetCurrent();
+            sid = id.User?.Value ?? Environment.UserName;
+        }
+        catch
+        {
+            sid = Environment.UserName;
+        }
+        return @"Global\DeskPresenceService-" + sid;
+    }
+
+    /// <summary>
+    /// Returns the owned mutex, or null with <paramref name="alreadyRunning"/> set when another instance holds it.
+    /// Access denied means the mutex exists and was created by an elevated instance, which also counts as running.
+    /// If no mutex can be created at all the daemon still starts (null, alreadyRunning=false) rather than not run.
+    /// </summary>
+    internal static Mutex? TryAcquireSingleInstance(string name, out bool alreadyRunning)
+    {
+        alreadyRunning = false;
+        try
+        {
+            var m = new Mutex(initiallyOwned: true, name, out bool createdNew);
+            if (createdNew) return m;
+            m.Dispose();
+            alreadyRunning = true;
+            return null;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            alreadyRunning = true;
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or WaitHandleCannotBeOpenedException)
+        {
+            return null;
+        }
+    }
     private static string _lastSseFingerprint = "";
     private static bool _selfTestMode;
     // Per-install control-plane token (agent_token file). Never logged, never returned by any tool or route.
@@ -1427,6 +1473,13 @@ public static class Program
         }
 
         // Daemon mode
+        using Mutex? instanceMutex = TryAcquireSingleInstance(SingleInstanceMutexName(), out bool alreadyRunning);
+        if (alreadyRunning)
+        {
+            Console.Error.WriteLine("DeskPresenceService is already running for this account; this instance exits.");
+            AppendEventLog($"service_already_running pid={Environment.ProcessId}: exiting, another daemon owns this account");
+            return 4;
+        }
         if (ignoredEnv.Length > 0)
             AppendEventLog($"elevated_env_overrides_ignored names={string.Join(",", ignoredEnv)}");
         try
@@ -2030,6 +2083,19 @@ public static class Program
             using var srv = new AgentServer(preferredPort: 0);
             srv.Start(bindLoopbackOnly: true);
             Expect(srv.Port > 0, $"Embedded AgentServer bound loopback ephemeral port ({srv.Port})");
+
+            string testMutexName = @"Local\DeskPresenceService-selftest-" + Guid.NewGuid().ToString("N");
+            using (Mutex? firstInstance = TryAcquireSingleInstance(testMutexName, out bool firstBlocked))
+            {
+                Mutex? secondInstance = TryAcquireSingleInstance(testMutexName, out bool secondBlocked);
+                firstInstance?.ReleaseMutex();
+                firstInstance?.Dispose();
+                using Mutex? thirdInstance = TryAcquireSingleInstance(testMutexName, out bool thirdBlocked);
+                Expect(firstInstance != null && !firstBlocked && secondInstance == null && secondBlocked && thirdInstance != null && !thirdBlocked
+                       && SingleInstanceMutexName().StartsWith(@"Global\DeskPresenceService-S-1-", StringComparison.Ordinal),
+                    "Single-instance guard: a second daemon for the same account is refused; the name is freed when the first exits");
+                thirdInstance?.ReleaseMutex();
+            }
 
             using (var second = new AgentServer(preferredPort: srv.Port))
             {

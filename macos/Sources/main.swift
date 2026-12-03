@@ -3510,6 +3510,20 @@ func runCLIOrDaemon() {
         return
     }
 
+    // One daemon per config directory: a second instance (the LaunchAgent plus a manual run, or a restart race) would
+    // scan BLE, lock/unlock and write the same state files, and fight over the agent port. The kernel drops the flock
+    // when the process exits, so a crashed daemon never leaves a stale lock behind. The descriptor stays open for the
+    // lifetime of the process.
+    let lockDir = DPStateFiles.configDir
+    try? FileManager.default.createDirectory(atPath: lockDir, withIntermediateDirectories: true)
+    let lockFD: Int32 = open(lockDir + "/daemon.lock", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
+    if lockFD < 0 {
+        fputs("Warning: cannot open \(lockDir)/daemon.lock; continuing without the single-instance guard.\n", stderr)
+    } else if flock(lockFD, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK {
+        fputs("DeskPresence is already running for \(lockDir); this instance exits.\n", stderr)
+        exit(3)
+    }
+
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     let daemon = DeskPresenceDaemon()
