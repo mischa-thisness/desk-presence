@@ -583,7 +583,17 @@ internal static class Win32
 
     private static readonly IntPtr InvalidHandle = new(-1);
 
+    /// <summary>
+    /// True when this session is locked. Windows' own session lock flag (WTSSessionInfoEx) decides whenever it can be
+    /// read, so a UAC secure desktop (or any other non-Default input desktop) on an unlocked session is not mistaken
+    /// for the lock screen; the input-desktop check is only the fallback when the flag is unavailable.
+    /// </summary>
     public static bool IsWorkstationLocked()
+        => Program.IsLockedFromSessionState(GetSessionLockState(System.Diagnostics.Process.GetCurrentProcess().SessionId),
+            InputDesktopIsNotDefault);
+
+    /// <summary>True when the input desktop cannot be opened or is not "Default" (Winlogon, the secure desktop).</summary>
+    private static bool InputDesktopIsNotDefault()
     {
         IntPtr desk = OpenInputDesktop(0, false, 0x0001 /* DESKTOP_READOBJECTS */);
         if (desk == IntPtr.Zero) return true;
@@ -1967,7 +1977,16 @@ public static class Program
             int ownLockState = Win32.GetSessionLockState(System.Diagnostics.Process.GetCurrentProcess().SessionId);
             Expect(ownLockState is Win32.WTS_SESSIONSTATE_UNKNOWN or Win32.WTS_SESSIONSTATE_LOCK or Win32.WTS_SESSIONSTATE_UNLOCK,
                 $"WTSSessionInfoEx lock state of this session reads as a known value ({ownLockState})");
+            Expect(ownLockState != Win32.WTS_SESSIONSTATE_UNLOCK || !Win32.IsWorkstationLocked(),
+                "IsWorkstationLocked agrees with an unlocked WTS session state");
         }
+        int desktopProbes = 0;
+        Expect(!IsLockedFromSessionState(Win32.WTS_SESSIONSTATE_UNLOCK, () => { desktopProbes++; return true; })
+               && IsLockedFromSessionState(Win32.WTS_SESSIONSTATE_LOCK, () => { desktopProbes++; return false; })
+               && desktopProbes == 0
+               && IsLockedFromSessionState(Win32.WTS_SESSIONSTATE_UNKNOWN, () => true)
+               && !IsLockedFromSessionState(Win32.WTS_SESSIONSTATE_UNKNOWN, () => false),
+            "A UAC secure desktop on an unlocked session is not 'locked'; the input desktop decides only when WTS cannot");
         {
             var fusSm = new PresenceStateMachine();
             var fusCfg = new DeskConfig { AgentAllowUnlock = true, AgentUnlockRequiresProximity = false };
@@ -3712,6 +3731,15 @@ public static class Program
     /// </summary>
     internal static bool SessionMayAutoUnlock(int ownSession, uint consoleSession, int wtsLockState)
         => consoleSession != 0xFFFFFFFF && ownSession == (int)consoleSession && wtsLockState != Win32.WTS_SESSIONSTATE_UNLOCK;
+
+    /// <summary>COR-15: the session's WTS lock flag is the source of truth for "locked"; only when Windows cannot
+    /// report it does a non-Default input desktop count as locked.</summary>
+    internal static bool IsLockedFromSessionState(int wtsLockState, Func<bool> inputDesktopNotDefault) => wtsLockState switch
+    {
+        Win32.WTS_SESSIONSTATE_LOCK => true,
+        Win32.WTS_SESSIONSTATE_UNLOCK => false,
+        _ => inputDesktopNotDefault()
+    };
 
     /// <summary>Proximity predicate shared by every unlock path: a fresh verified phone beacon at unlock strength (or docked at desk strength).</summary>
     internal static bool IsPhoneInUnlockRange(double ageSec, bool hasRssi, double emaRssi, bool docked, double unlockRssiDbm, double deskPresentRssiDbm)
