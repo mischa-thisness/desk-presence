@@ -952,11 +952,32 @@ def verify_ble_packet(
 # Fast-Path Proxy to Live Embedded Desktop MCP Server
 # ---------------------------------------------------------------------------
 
+STATUS_FRESH_SEC = 15.0
+
+
+def daemon_port() -> int:
+    """Port of the local daemon's agent HTTP plane, in the order DESK_PRESENCE_MCP_PORT, then the mcp_port a running
+    daemon reports in a fresh status.json (the elevated Windows service ignores the env var), then config.json's
+    agent_mcp_port, then 18431."""
+    env_port = os.environ.get("DESK_PRESENCE_MCP_PORT", "").strip()
+    if env_port.isdigit() and 1024 <= int(env_port) <= 65535:
+        return int(env_port)
+    live, age = _read_status_file()
+    if live and 0.0 <= age <= STATUS_FRESH_SEC:
+        p = live.get("mcp_port")
+        if isinstance(p, int) and not isinstance(p, bool) and 1024 <= p <= 65535:
+            return p
+    try:
+        return effective_port(load_config())
+    except Exception:
+        return DEFAULT_PORT
+
+
 def desktop_mcp_base_url() -> str:
     env_url = os.environ.get("DESK_PRESENCE_URL", "").strip()
     if env_url:
         return env_url.rstrip("/")
-    return f"http://127.0.0.1:{effective_port()}"
+    return f"http://127.0.0.1:{daemon_port()}"
 
 
 INSECURE_REMOTE_MESSAGE = (
@@ -2306,7 +2327,7 @@ def build_client_config(client: str, token: Optional[str] = None) -> Dict[str, A
     """MCP client snippet. HTTP clients must send the per-install token; it is embedded only when `token` is
     given (--include-token), otherwise a placeholder is printed so the secret stays out of scrollback and logs."""
     script_path = str(Path(__file__).resolve())
-    port = effective_port()
+    port = daemon_port()
     c = client.lower()
     headers = {"Authorization": "Bearer " + (token or AGENT_TOKEN_PLACEHOLDER)}
     if c == "vscode":
@@ -2773,6 +2794,43 @@ def run_self_test() -> int:
                    and authorize_bearer(False, "remote-secret-token", agent_token, "remote-secret-token")
                    and authorize_bearer(True, "remote-secret-token", agent_token, "remote-secret-token"),
                    "Non-loopback requests need agent_remote_token; the per-install token is not accepted remotely")
+            # Daemon port: DESK_PRESENCE_MCP_PORT, then a fresh status.json mcp_port, then agent_mcp_port, then 18431.
+            saved_port_env = {k: os.environ.get(k) for k in ("DESK_PRESENCE_MCP_PORT", "DESK_PRESENCE_URL")}
+            try:
+                for k in saved_port_env:
+                    os.environ.pop(k, None)
+                cfg_raw_before = (td_path / "config.json").read_text(encoding="utf-8")
+                status_before = status_path().read_bytes() if status_path().exists() else None
+                if status_before is not None:
+                    status_path().unlink()
+                port_default = daemon_port()
+                _edit_config_on_disk(agent_mcp_port=18600)
+                port_cfg = daemon_port()
+                status_path().write_text(json.dumps({"timestamp_ms": int(time.time() * 1000), "mcp_port": 18555}), encoding="utf-8")
+                port_status = daemon_port()
+                url_status = desktop_mcp_base_url()
+                http_cfg_url = build_client_config("http")["mcpServers"]["desk-presence"]["url"]
+                status_path().write_text(json.dumps({"timestamp_ms": int(time.time() * 1000) - 60_000, "mcp_port": 18555}), encoding="utf-8")
+                port_stale = daemon_port()
+                status_path().write_text(json.dumps({"timestamp_ms": int(time.time() * 1000), "mcp_port": "18555"}), encoding="utf-8")
+                port_bad_type = daemon_port()
+                os.environ["DESK_PRESENCE_MCP_PORT"] = "18700"
+                port_env = daemon_port()
+            finally:
+                for k, v in saved_port_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+                if status_before is not None:
+                    status_path().write_bytes(status_before)
+                elif status_path().exists():
+                    status_path().unlink()
+                (td_path / "config.json").write_text(cfg_raw_before, encoding="utf-8")
+            expect(port_default == DEFAULT_PORT and port_cfg == 18600 and port_status == 18555
+                   and url_status == "http://127.0.0.1:18555" and http_cfg_url == "http://127.0.0.1:18555/mcp"
+                   and port_stale == 18600 and port_bad_type == 18600 and port_env == 18700,
+                   "Proxy and --print-config use DESK_PRESENCE_MCP_PORT, then a fresh status.json mcp_port, then agent_mcp_port")
             cfg_placeholder = json.dumps(build_client_config("http"))
             expect("Authorization" in cfg_placeholder and agent_token not in cfg_placeholder
                    and ("Bearer " + agent_token) in json.dumps(build_client_config("vscode", agent_token))
@@ -3075,7 +3133,7 @@ def main() -> None:
               else f"No presence history to clear in {state_dir()}.")
         sys.exit(0)
     if args.http:
-        port = args.port if args.port > 0 else effective_port()
+        port = args.port if args.port > 0 else effective_port(load_config())
         sys.exit(serve_http(args.host, port))
     sys.exit(serve_stdio())
 

@@ -10,6 +10,8 @@
 
 Override the port or auth token via environment variables `DESK_PRESENCE_MCP_PORT`, `DESK_PRESENCE_URL`, and `DESK_PRESENCE_TOKEN` (all variables are listed under [Environment Variables](../README.md#environment-variables)). The proxy sends `DESK_PRESENCE_TOKEN` to a non-loopback `DESK_PRESENCE_URL` only over `https://`, or over plain `http://` when `DESK_PRESENCE_ALLOW_INSECURE_REMOTE=1` is set; otherwise it answers with a JSON-RPC error and makes no request.
 
+Without `DESK_PRESENCE_URL`, the stdio proxy and `--print-config` pick the daemon port in this order: `DESK_PRESENCE_MCP_PORT`, the `mcp_port` a running daemon reports in a fresh (under 15 s old) `status.json`, `agent_mcp_port` from `config.json`, then `18431`. `--http` without `--port` listens on `DESK_PRESENCE_MCP_PORT` or `agent_mcp_port`.
+
 ---
 
 ## 1-Step Client Setup

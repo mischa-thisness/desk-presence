@@ -330,7 +330,7 @@ Both macOS and Windows daemons and `mcp/desk_presence_mcp.py` share a unified co
 | `DESK_PRESENCE_MCP_PORT` | Windows, macOS, Python | Agent HTTP port instead of `agent_mcp_port` (ignored by the elevated Windows task) |
 | `DESK_PRESENCE_TOKEN` | Windows, macOS, Python | Remote bearer token instead of `agent_remote_token`; the stdio proxy also sends it to `DESK_PRESENCE_URL` (ignored by the elevated Windows task) |
 | `DESK_PRESENCE_BIND_ALL` | Windows, macOS | `1` listens on all interfaces when a remote token is set. **Plain HTTP, no TLS**: see `SECURITY.md` before using it (ignored by the elevated Windows task) |
-| `DESK_PRESENCE_URL` | Python stdio proxy | Daemon base URL (default `http://127.0.0.1:<port>`) |
+| `DESK_PRESENCE_URL` | Python stdio proxy | Daemon base URL (default `http://127.0.0.1:<port>`, where the port is `DESK_PRESENCE_MCP_PORT`, else `mcp_port` from a fresh `status.json`, else `agent_mcp_port`) |
 | `DESK_PRESENCE_ALLOW_INSECURE_REMOTE` | Python stdio proxy | `1` lets the proxy send `DESK_PRESENCE_TOKEN` over plain `http://` to a non-loopback `DESK_PRESENCE_URL`; only for links that are already encrypted (WireGuard/Tailscale). Without it such a URL must use `https://` or an SSH tunnel to `127.0.0.1` |
 | `DESK_PRESENCE_STANDALONE` | Python | `1` never proxies to the daemon and always uses the offline implementation |
 | `DESK_PRESENCE_DRY_RUN` | Python | `1` reports OS power actions instead of performing them (used by `--self-test`) |
