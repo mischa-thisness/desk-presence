@@ -8,6 +8,7 @@ import CoreGraphics
 import IOKit
 import IOKit.pwr_mgt
 import LocalAuthentication
+import OpenDirectory
 import Security
 import Darwin
 
@@ -2673,16 +2674,15 @@ func isHardenedRuntimeEnabled() -> Bool {
     return SecCodeSignatureFlags(rawValue: flags.uint32Value).contains(.runtime)
 }
 
+/// Checks the password against the current user's record in the local directory node, in-process through
+/// OpenDirectory. Earlier builds ran `dscl /Local/Default -authonly <user> <password>`, which put the
+/// password on a command line visible to process listings and exec telemetry.
 func verifyMacPassword(_ password: String) -> Bool {
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/usr/bin/dscl")
-    p.arguments = ["/Local/Default", "-authonly", NSUserName(), password]
-    p.standardOutput = FileHandle.nullDevice
-    p.standardError = FileHandle.nullDevice
     do {
-        try p.run()
-        p.waitUntilExit()
-        return p.terminationStatus == 0
+        let node = try ODNode(session: ODSession.default(), type: ODNodeType(kODNodeTypeLocalNodes))
+        let record = try node.record(withRecordType: kODRecordTypeUsers, name: NSUserName(), attributes: nil)
+        try record.verifyPassword(password)
+        return true
     } catch {
         return false
     }
@@ -2690,8 +2690,30 @@ func verifyMacPassword(_ password: String) -> Bool {
 
 func readMaskedPassword(prompt: String) -> String? {
     var buf = [CChar](repeating: 0, count: 256)
+    defer { buf.withUnsafeMutableBytes { _ = memset_s($0.baseAddress, $0.count, 0, $0.count) } }
     guard readpassphrase(prompt, &buf, buf.count, RPP_ECHO_OFF) != nil else { return nil }
     return String(cString: buf)
+}
+
+/// Shared tail of --set-unlock-password and --set-unlock-password-stdin: verify, then store in Keychain.
+func storeVerifiedUnlockPassword(_ pw: String) {
+    guard verifyMacPassword(pw) else {
+        fputs("macOS password verification failed (OpenDirectory rejected the password for \(NSUserName())). Credential NOT saved.\n", stderr)
+        exit(1)
+    }
+    if !isHardenedRuntimeEnabled() {
+        fputs("WARNING: this binary is not signed with Hardened Runtime, so another process running as you could load code into it and read the stored password. Rebuild with ./macos/build.sh.\n", stderr)
+    }
+    let st = KeychainStore.savePassword(pw)
+    if st == errSecSuccess {
+        let kc = KeychainStore.canReadSilently()
+        print("Verified via OpenDirectory & saved unlock password in macOS login Keychain (service: \(KeychainStore.service)).")
+        print("Keychain silent read check: \(kc.ok) (status \(kc.status))")
+        print("Accessibility trusted: \(AXIsProcessTrusted())")
+    } else {
+        fputs("Keychain save failed (OSStatus \(st)).\n", stderr)
+        exit(1)
+    }
 }
 
 func sendLocalSleepCommand(_ cmd: String) {
@@ -3425,7 +3447,8 @@ func runCLIOrDaemon() {
         return
     }
     if args.contains("--set-unlock-password-stdin") {
-        let raw = FileHandle.standardInput.readDataToEndOfFile()
+        var raw = FileHandle.standardInput.readDataToEndOfFile()
+        defer { raw.resetBytes(in: 0..<raw.count) }
         guard let str = String(data: raw, encoding: .utf8) else {
             fputs("Invalid UTF-8 on stdin.\n", stderr)
             exit(1)
@@ -3435,23 +3458,7 @@ func runCLIOrDaemon() {
             fputs("Aborted (empty password on stdin).\n", stderr)
             exit(1)
         }
-        guard verifyMacPassword(pw) else {
-            fputs("macOS password verification failed (dscl -authonly mismatch for \(NSUserName())). Credential NOT saved.\n", stderr)
-            exit(1)
-        }
-        if !isHardenedRuntimeEnabled() {
-            fputs("WARNING: this binary is not signed with Hardened Runtime, so another process running as you could load code into it and read the stored password. Rebuild with ./macos/build.sh.\n", stderr)
-        }
-        let st = KeychainStore.savePassword(pw)
-        if st == errSecSuccess {
-            let kc = KeychainStore.canReadSilently()
-            print("Verified via dscl & saved unlock password in macOS login Keychain (service: \(KeychainStore.service)).")
-            print("Keychain silent read check: \(kc.ok) (status \(kc.status))")
-            print("Accessibility trusted: \(AXIsProcessTrusted())")
-        } else {
-            fputs("Keychain save failed (OSStatus \(st)).\n", stderr)
-            exit(1)
-        }
+        storeVerifiedUnlockPassword(pw)
         return
     }
     if args.contains("--request-accessibility") {
@@ -3466,23 +3473,7 @@ func runCLIOrDaemon() {
             fputs("Aborted (empty password).\n", stderr)
             exit(1)
         }
-        guard verifyMacPassword(pw) else {
-            fputs("macOS password verification failed (dscl -authonly mismatch for \(NSUserName())). Credential NOT saved.\n", stderr)
-            exit(1)
-        }
-        if !isHardenedRuntimeEnabled() {
-            fputs("WARNING: this binary is not signed with Hardened Runtime, so another process running as you could load code into it and read the stored password. Rebuild with ./macos/build.sh.\n", stderr)
-        }
-        let st = KeychainStore.savePassword(pw)
-        if st == errSecSuccess {
-            let kc = KeychainStore.canReadSilently()
-            print("Verified via dscl & saved unlock password in macOS login Keychain (service: \(KeychainStore.service)).")
-            print("Keychain silent read check: \(kc.ok) (status \(kc.status))")
-            print("Accessibility trusted: \(AXIsProcessTrusted())")
-        } else {
-            fputs("Keychain save failed (OSStatus \(st)).\n", stderr)
-            exit(1)
-        }
+        storeVerifiedUnlockPassword(pw)
         return
     }
     if args.contains("--clear-unlock-password") {

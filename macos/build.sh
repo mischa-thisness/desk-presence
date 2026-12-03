@@ -24,6 +24,7 @@ swiftc -O -target "$TARGET" \
   -framework CryptoKit \
   -framework IOKit \
   -framework LocalAuthentication \
+  -framework OpenDirectory \
   -framework Security \
   -o "$APP/Contents/MacOS/DeskPresence" \
   "$ROOT/Sources/Protocol.swift" \

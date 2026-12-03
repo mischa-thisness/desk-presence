@@ -87,6 +87,7 @@ jobs:
             -framework CryptoKit \
             -framework IOKit \
             -framework LocalAuthentication \
+            -framework OpenDirectory \
             -framework Security \
             -o macos/dist/DeskPresence.app/Contents/MacOS/DeskPresence \
             macos/Sources/Protocol.swift \
