@@ -154,6 +154,13 @@ public class DeskBeaconService extends Service {
     private boolean forceLockOnUndock = false;   // Opt-in only: dpm.lockNow() enforces PIN & disables biometrics/Extend Unlock
     private String macNodeName = "mac-workstation";
     private String windowsNodeName = "win-workstation";
+    private boolean bridgeEnabled = true;
+    private int bridgePort = 1822;
+    private boolean bridgeBindLan = false;
+    private String airpodsMac = "";
+    private String airpodsName = "AirPods";
+    private String bridgeToken = null;
+    private DeskBridgeServer bridgeServer;
 
     // Live device state
     private boolean sleepMode = false;
@@ -295,7 +302,9 @@ public class DeskBeaconService extends Service {
         public void run() {
             try {
                 ingestSeedSecretIfPresent();
+                ingestSeedBridgeTokenIfPresent();
                 loadConfig();
+                ensureBridgeRunning();
                 pollBatterySticky();
                 updateScreenAndLockState();
                 evaluateState("tick");
@@ -331,8 +340,12 @@ public class DeskBeaconService extends Service {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
 
         ingestSeedSecretIfPresent();
+        ingestSeedBridgeTokenIfPresent();
         loadSecret();
+        loadBridgeToken();
         loadConfig();
+        initBridgeServer();
+        ensureBridgeRunning();
         registerReceivers();
         pollBatterySticky();
         updateScreenAndLockState();
@@ -364,8 +377,11 @@ public class DeskBeaconService extends Service {
                 applySleepModeChange(target, "set");
             } else if (ACTION_RELOAD_CONFIG.equals(action)) {
                 ingestSeedSecretIfPresent();
+                ingestSeedBridgeTokenIfPresent();
                 loadSecret();
+                loadBridgeToken();
                 loadConfig();
+                ensureBridgeRunning();
                 if (!advertisingActive) startAdvertising();
                 if (!scanningActive) ensureScanning(true);
                 refreshAdvertisement(true);
@@ -400,6 +416,10 @@ public class DeskBeaconService extends Service {
     @Override
     public void onDestroy() {
         handler.removeCallbacks(periodicTick);
+        if (bridgeServer != null) {
+            bridgeServer.destroy();
+            bridgeServer = null;
+        }
         try { unregisterReceiver(systemReceiver); } catch (Exception ignored) {}
         stopAdvertising();
         stopScanning();
@@ -429,6 +449,104 @@ public class DeskBeaconService extends Service {
     private File privateSecretFile() {
         Context dpCtx = createDeviceProtectedStorageContext();
         return new File(dpCtx.getFilesDir(), "secret.hex");
+    }
+
+    private File privateBridgeTokenFile() {
+        Context dpCtx = createDeviceProtectedStorageContext();
+        return new File(dpCtx.getFilesDir(), "bridge_token");
+    }
+
+    private void ingestSeedBridgeTokenIfPresent() {
+        File extDir = getExternalFilesDir(null);
+        if (extDir == null) return;
+        File seed = new File(extDir, ".seed_bridge_token");
+        if (!seed.exists()) return;
+        try {
+            String tok = new String(Files.readAllBytes(seed.toPath()), StandardCharsets.UTF_8).trim();
+            if (tok.length() >= 16) {
+                File dest = privateBridgeTokenFile();
+                try (FileOutputStream fos = new FileOutputStream(dest)) {
+                    fos.write((tok + "\n").getBytes(StandardCharsets.UTF_8));
+                }
+                dest.setReadable(false, false);
+                dest.setReadable(true, true);
+                dest.setWritable(false, false);
+                dest.setWritable(true, true);
+                bridgeToken = tok;
+                Log.i(TAG, "Ingested bridge bearer token into device-protected storage");
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to ingest seed bridge token", e);
+        } finally {
+            if (!seed.delete()) {
+                Log.w(TAG, "Could not delete seed bridge token file");
+            }
+        }
+    }
+
+    private void loadBridgeToken() {
+        File f = privateBridgeTokenFile();
+        if (!f.exists()) return;
+        try {
+            String tok = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8).trim();
+            if (tok.length() >= 16) {
+                bridgeToken = tok;
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Bridge token read error: " + e.getMessage());
+        }
+    }
+
+    private void initBridgeServer() {
+        if (bridgeServer != null) return;
+        bridgeServer = new DeskBridgeServer(this, btAdapter, new DeskBridgeServer.ServiceCallbacks() {
+            @Override
+            public JSONObject buildBridgeStatus() {
+                JSONObject o = new JSONObject();
+                try {
+                    o.put("enabled", enabled);
+                    o.put("sleep_mode", sleepMode);
+                    o.put("battery_level", batteryLevel);
+                    o.put("wireless_docked", wirelessDocked);
+                    o.put("device_unlocked", deviceUnlocked);
+                    o.put("screen_on", screenOn);
+                    o.put("dock_unlock_active", dockUnlockActive);
+                    o.put("has_write_secure_settings", hasWriteSecureSettings());
+                } catch (Exception ignored) {}
+                return o;
+            }
+
+            @Override
+            public void setSleepModeFromBridge(boolean active, String reason) {
+                handler.post(() -> applySleepModeChange(active, reason));
+            }
+
+            @Override
+            public void toggleSleepModeFromBridge(String reason) {
+                handler.post(() -> applySleepModeChange(!sleepMode, reason));
+            }
+
+            @Override
+            public boolean isSleepModeActive() {
+                return sleepMode;
+            }
+
+            @Override
+            public String getConfiguredAirpodsMac() {
+                return airpodsMac;
+            }
+
+            @Override
+            public String getConfiguredAirpodsName() {
+                return airpodsName;
+            }
+        });
+    }
+
+    private void ensureBridgeRunning() {
+        if (bridgeServer == null) initBridgeServer();
+        bridgeServer.configure(bridgeToken, bridgePort, bridgeBindLan);
+        bridgeServer.ensureRunningAsync(bridgeEnabled);
     }
 
     private void ingestSeedSecretIfPresent() {
@@ -498,6 +616,11 @@ public class DeskBeaconService extends Service {
             if (obj.has("forceLockOnUndock")) forceLockOnUndock = obj.getBoolean("forceLockOnUndock");
             if (obj.has("macNodeName")) macNodeName = obj.optString("macNodeName", macNodeName);
             if (obj.has("windowsNodeName")) windowsNodeName = obj.optString("windowsNodeName", windowsNodeName);
+            if (obj.has("bridgeEnabled")) bridgeEnabled = obj.getBoolean("bridgeEnabled");
+            if (obj.has("bridgePort")) bridgePort = obj.getInt("bridgePort");
+            if (obj.has("bridgeBindLan")) bridgeBindLan = obj.getBoolean("bridgeBindLan");
+            if (obj.has("airpodsMac")) airpodsMac = obj.optString("airpodsMac", airpodsMac);
+            if (obj.has("airpodsName")) airpodsName = obj.optString("airpodsName", airpodsName);
         } catch (Exception e) {
             Log.w(TAG, "Invalid config.json: " + e.getMessage());
         }
@@ -938,6 +1061,12 @@ public class DeskBeaconService extends Service {
             obj.put("force_lock_on_undock", forceLockOnUndock);
             obj.put("current_lock_after_timeout_ms",
                     Settings.Secure.getInt(getContentResolver(), "lock_screen_lock_after_timeout", -1));
+            obj.put("bridge_running", bridgeServer != null && bridgeServer.isRunning());
+            obj.put("bridge_bind_ip", bridgeServer != null ? bridgeServer.getBoundIp() : "");
+            obj.put("bridge_port", bridgePort);
+            obj.put("bridge_token_loaded", bridgeServer != null && bridgeServer.isTokenLoaded());
+            obj.put("bridge_overlay_granted", bridgeServer != null && bridgeServer.hasOverlayPermission());
+            obj.put("bridge_error", bridgeServer != null ? bridgeServer.getLastError() : "");
             obj.put("last_error", lastError);
 
             JSONObject macObj = new JSONObject();
