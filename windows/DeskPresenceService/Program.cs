@@ -908,7 +908,7 @@ internal static class CredentialVault
         }
     }
 
-    private static DirectorySecurity BuildDataDirSecurity()
+    internal static DirectorySecurity BuildDataDirSecurity()
     {
         var sec = new DirectorySecurity();
         sec.SetOwner(AdminsSid);
@@ -944,6 +944,14 @@ internal static class CredentialVault
 
         var di = new DirectoryInfo(ProgramDataDir);
         di.Create(BuildDataDirSecurity()); // atomic owner + DACL for a new folder; no-op when it exists
+        // Any user can create entries in C:\ProgramData, so a folder or junction may have appeared since the check
+        // above. Re-check before SetAccessControl / EnumerateFiles follow the path; once the folder is a real one
+        // owned by SYSTEM/Administrators, a standard user can no longer replace it.
+        string? raced = UntrustedDataDirReason(ProgramDataDir);
+        if (raced != null)
+            throw new UnauthorizedAccessException(
+                $"{ProgramDataDir} changed while it was being prepared ({raced}); nothing was written. In an Admin PowerShell run "
+                + $"'takeown /f \"{ProgramDataDir}\" /a', inspect and delete the folder, then retry.");
         di.SetAccessControl(BuildDataDirSecurity());
         foreach (var file in di.EnumerateFiles())
         {
@@ -978,22 +986,72 @@ internal static class CredentialVault
             Directory.Delete(ProgramDataDir); // removes the junction/symlink itself, never its target
             return;
         }
-        // Take the folder over first so its contents can be removed even if the old owner restricted them.
-        new DirectoryInfo(ProgramDataDir).SetAccessControl(BuildDataDirSecurity());
+        // Take the folder over first so its contents can be removed even if the old owner restricted them. The old
+        // owner can still rename the folder and put a junction in its place, so this works on an opened handle that
+        // never follows a reparse point: the owner and DACL land on the folder that was checked, never on a target.
+        TakeOverDirectoryNoFollow(ProgramDataDir, BuildDataDirSecurity());
         foreach (var entry in new DirectoryInfo(ProgramDataDir).EnumerateFileSystemInfos("*", new EnumerationOptions { AttributesToSkip = 0 }))
         {
+            bool isLink = (entry.Attributes & FileAttributes.ReparsePoint) != 0;
             if (entry is DirectoryInfo sub)
             {
-                // A linked subfolder is unlinked; a real one is removed with its contents (links inside are not followed).
-                if ((sub.Attributes & FileAttributes.ReparsePoint) != 0) sub.Delete();
-                else sub.Delete(recursive: true);
+                // A linked subfolder is only unlinked. A real one is never deleted recursively: its previous owner keeps
+                // rights on it and could swap a folder inside for a junction mid-delete, turning this elevated delete
+                // into an arbitrary-file delete. DeskPresence never creates subfolders, so stop and let an admin look.
+                if (!isLink)
+                    throw new UnauthorizedAccessException(
+                        $"{ProgramDataDir} contains an unexpected folder '{sub.Name}'; nothing was written. In an Admin PowerShell "
+                        + $"run 'takeown /f \"{ProgramDataDir}\" /r /a', inspect and delete the folder, then retry.");
+                sub.Delete();
             }
             else
             {
-                entry.Attributes = FileAttributes.Normal;
-                entry.Delete();
+                if (!isLink) entry.Attributes = FileAttributes.Normal;
+                entry.Delete(); // deletes a file link itself, never its target
             }
         }
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode,
+        IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle hFile, out ByHandleFileInformation info);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool SetKernelObjectSecurity(Microsoft.Win32.SafeHandles.SafeFileHandle handle, uint securityInformation, byte[] securityDescriptor);
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    private struct ByHandleFileInformation
+    {
+        public uint FileAttributes;
+        public long CreationTime, LastAccessTime, LastWriteTime;
+        public uint VolumeSerialNumber, FileSizeHigh, FileSizeLow, NumberOfLinks, FileIndexHigh, FileIndexLow;
+    }
+
+    /// <summary>
+    /// Sets owner and protected DACL on the directory at <paramref name="path"/> through a handle opened with
+    /// FILE_FLAG_OPEN_REPARSE_POINT. Throws when the path is (now) a junction, symlink or not a directory.
+    /// </summary>
+    internal static void TakeOverDirectoryNoFollow(string path, DirectorySecurity security)
+    {
+        const uint READ_CONTROL = 0x00020000, WRITE_DAC = 0x00040000, WRITE_OWNER = 0x00080000;
+        const uint FILE_SHARE_ALL = 0x7, OPEN_EXISTING = 3;
+        const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000, FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+        const uint OWNER_SECURITY_INFORMATION = 0x1, DACL_SECURITY_INFORMATION = 0x4, PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000;
+
+        using var handle = CreateFileW(path, READ_CONTROL | WRITE_DAC | WRITE_OWNER, FILE_SHARE_ALL, IntPtr.Zero, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
+        if (handle.IsInvalid)
+            throw new UnauthorizedAccessException($"{path} could not be opened to take it over (error {Marshal.GetLastWin32Error()}).");
+        if (!GetFileInformationByHandle(handle, out var info))
+            throw new IOException($"{path} could not be inspected (error {Marshal.GetLastWin32Error()}).");
+        if ((info.FileAttributes & (uint)FileAttributes.ReparsePoint) != 0 || (info.FileAttributes & (uint)FileAttributes.Directory) == 0)
+            throw new UnauthorizedAccessException($"{path} turned into a link or a file while it was being taken over; nothing was changed.");
+        if (!SetKernelObjectSecurity(handle, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                security.GetSecurityDescriptorBinaryForm()))
+            throw new UnauthorizedAccessException($"{path} could not be taken over (error {Marshal.GetLastWin32Error()}).");
     }
 
     /// <summary>
@@ -1803,6 +1861,22 @@ public static class Program
                 // Unelevated, the folder belongs to this user (untrusted); elevated it belongs to Administrators.
                 Expect(ElevationGuard.IsElevated ? reason == null : reason == "folder_owner_untrusted",
                     $"A data folder owned by a non-administrator is detected ({reason ?? "trusted"})");
+
+                // Directory symlinks need Developer Mode or elevation; without them this case is skipped.
+                string victimDir = Path.Combine(vaultRoot, "victim-dir");
+                string linkedDir = Path.Combine(vaultRoot, "linked-dir");
+                Directory.CreateDirectory(victimDir);
+                bool dirLinked = false;
+                try { Directory.CreateSymbolicLink(linkedDir, victimDir); dirLinked = true; } catch (Exception) { }
+                if (dirLinked)
+                {
+                    bool refused = false;
+                    try { CredentialVault.TakeOverDirectoryNoFollow(linkedDir, CredentialVault.BuildDataDirSecurity()); }
+                    catch (UnauthorizedAccessException) { refused = true; }
+                    Expect(refused && CredentialVault.UntrustedDataDirReason(victimDir) == reason,
+                        "Taking over a data folder that was swapped for a link changes nothing (the link target keeps its ACL)");
+                    Directory.Delete(linkedDir);
+                }
 
                 string target = Path.Combine(vaultRoot, "victim.txt");
                 string cred = Path.Combine(vaultRoot, "cred.dpapi");
