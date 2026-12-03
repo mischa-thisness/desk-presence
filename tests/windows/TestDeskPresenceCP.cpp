@@ -5,7 +5,10 @@
 // The DLL under test MUST be built with /DDESKPRESENCE_CP_TEST_HOOKS. The harness then
 // points it at a private temp directory and a unique pipe name through
 // DESKPRESENCE_CP_TEST_DATA_DIR / DESKPRESENCE_CP_TEST_PIPE_NAME, so it never reads or
-// writes C:\ProgramData\DeskPresence or \\.\pipe\DeskPresenceCP of a live install.
+// writes C:\ProgramData\DeskPresence or \\.\pipe\DeskPresenceCP-<session> of a live install.
+// DESKPRESENCE_CP_TEST_CONSOLE_SESSION / DESKPRESENCE_CP_TEST_SESSION_USER_SID stand in for
+// the active console session and the owner of LogonUI's session, so the session-binding
+// rules can be exercised (positive and negative) from a CI runner session.
 // Against a production DLL (no test hooks) it refuses to run and exits with code 2.
 
 #define WIN32_LEAN_AND_MEAN
@@ -349,6 +352,13 @@ int wmain(int argc, wchar_t** argv) {
     const std::wstring testPass   = L"SuperSecretTestPass!42";
     const std::wstring testSid    = L"S-1-5-21-111111111-222222222-333333333-1001";
 
+    // Session binding: the harness process plays the console session, owned by the test user.
+    DWORD ownSession = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &ownSession);
+    const std::wstring ownSessionStr = std::to_wstring(ownSession);
+    SetEnvironmentVariableW(L"DESKPRESENCE_CP_TEST_CONSOLE_SESSION", ownSessionStr.c_str());
+    SetEnvironmentVariableW(L"DESKPRESENCE_CP_TEST_SESSION_USER_SID", testSid.c_str());
+
     std::wstring credJoined;
     credJoined += testDomain; credJoined.push_back(L'\0');
     credJoined += testUser;   credJoined.push_back(L'\0');
@@ -513,6 +523,51 @@ int wmain(int argc, wchar_t** argv) {
             auto* logonEvents = new MockEvents();
             const UINT_PTR kCtxLogon = 0x4302;
             Expect(SUCCEEDED(pProvLogon->Advise(logonEvents, kCtxLogon)), "[LOGON] Advise() starts pipe thread");
+
+            // Negative session-binding cases: every one must be refused without offering a tile.
+            auto expectNoTile = [&](const char* name) {
+                DWORD ncnt = 99, ndef = 99;
+                BOOL nauto = TRUE;
+                Expect(logonEvents->ChangedCount() == 0
+                       && SUCCEEDED(pProvLogon->GetCredentialCount(&ncnt, &ndef, &nauto))
+                       && ncnt == 0 && nauto == FALSE, name);
+            };
+
+            // LogonUI's session belongs to another user (their lock screen while ours is in the background).
+            SetEnvironmentVariableW(L"DESKPRESENCE_CP_TEST_SESSION_USER_SID", otherSid.c_str());
+            Expect(SendPipe(SignPipeCommand(secretBytes, "UNLOCK")) == "ERR_SESSION_USER",
+                   "[LOGON] UNLOCK refused when LogonUI's session belongs to another user (ERR_SESSION_USER)");
+            expectNoTile("[LOGON] no tile and no CredentialsChanged for another user's session");
+
+            // Switch user / Other user screen: a fresh session nobody is logged on to.
+            SetEnvironmentVariableW(L"DESKPRESENCE_CP_TEST_SESSION_USER_SID", L"none");
+            Expect(SendPipe(SignPipeCommand(secretBytes, "UNLOCK")) == "ERR_SESSION_USER",
+                   "[LOGON] UNLOCK refused on a Switch-user logon screen (no session owner)");
+            expectNoTile("[LOGON] no tile on a Switch-user logon screen");
+            SetEnvironmentVariableW(L"DESKPRESENCE_CP_TEST_SESSION_USER_SID", testSid.c_str());
+
+            // LogonUI is not on the physical console (remote / RDP logon screen): refuse every verb.
+            const std::wstring otherConsole = std::to_wstring(ownSession + 1000);
+            SetEnvironmentVariableW(L"DESKPRESENCE_CP_TEST_CONSOLE_SESSION", otherConsole.c_str());
+            Expect(SendPipe(SignPipeCommand(secretBytes, "UNLOCK")) == "ERR_NOT_CONSOLE",
+                   "[LOGON] UNLOCK refused when LogonUI's session is not the console session (ERR_NOT_CONSOLE)");
+            Expect(SendPipe(SignPipeCommand(secretBytes, "WAKE")) == "ERR_NOT_CONSOLE",
+                   "[LOGON] WAKE refused when LogonUI's session is not the console session");
+            expectNoTile("[LOGON] no tile for a non-console session");
+            SetEnvironmentVariableW(L"DESKPRESENCE_CP_TEST_CONSOLE_SESSION", ownSessionStr.c_str());
+
+            // The stored user is not in LogonUI's user array: no fallback to the first tile.
+            if (pSetUsersLogon) {
+                auto* strangers = new MockUserArray({ otherSid });
+                pSetUsersLogon->SetUserArray(strangers);
+                strangers->Release();
+                Expect(SendPipe(SignPipeCommand(secretBytes, "UNLOCK")) == "ERR_NO_TILE_USER",
+                       "[LOGON] UNLOCK refused when the stored SID is not in the user array (no index-0 fallback)");
+                expectNoTile("[LOGON] no tile bound to another user's SID");
+                auto* logonUsersAgain = new MockUserArray({ otherSid, testSid });
+                pSetUsersLogon->SetUserArray(logonUsersAgain);
+                logonUsersAgain->Release();
+            }
 
             std::string logonReply = SendPipe(SignPipeCommand(secretBytes, "UNLOCK"));
             Expect(logonReply == "OK_TRIGGERED", "[LOGON] Pipe handles signed DP1-UNLOCK (OK_TRIGGERED)");

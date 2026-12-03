@@ -37,7 +37,7 @@ CI runs this harness on a throwaway runner. It only accepts a **test build** of 
 compiled with `/DDESKPRESENCE_CP_TEST_HOOKS`; that build reads
 `DESKPRESENCE_CP_TEST_DATA_DIR` and `DESKPRESENCE_CP_TEST_PIPE_NAME`, which the harness sets
 to a private `%TEMP%\DeskPresenceCP-test-*` directory (deleted afterwards) and a unique pipe
-name. It never touches `C:\ProgramData\DeskPresence` or `\\.\pipe\DeskPresenceCP`, and it
+name. It never touches `C:\ProgramData\DeskPresence` or `\\.\pipe\DeskPresenceCP-<session>`, and it
 exits with code `2` if given a production DLL. Never register the test DLL with LogonUI.
 From a VS 2022 x64 Developer prompt:
 ```powershell

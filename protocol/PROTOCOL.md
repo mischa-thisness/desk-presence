@@ -31,8 +31,10 @@ Cross-platform cryptographically authenticated BLE proximity protocol across thr
    - Advertises Service UUID `0xFD43` + LocalName `"DP" + base64url_nopad(payload_15B)` (22 ASCII chars total).
    - Receivers decode either Manufacturer Data (`0x4D47`) OR LocalName (`"DP"` + 20 base64url chars) into the identical 15-byte binary payload and run the identical constant-time HMAC-SHA256 verifier.
 
-## Windows Named-Pipe IPC Protocol (`\\.\pipe\DeskPresenceCP`)
+## Windows Named-Pipe IPC Protocol (`\\.\pipe\DeskPresenceCP-<session id>`)
 Used locally between `DeskPresenceService.exe` and `DeskPresenceCP.dll` inside `LogonUI.exe` (ACL restricted to `SYSTEM` + `BUILTIN\Administrators`):
+- Pipe name: `DeskPresenceCP-<session id>`, where the session id is that of the `LogonUI.exe` hosting the provider; the daemon connects to the pipe of its own session only.
+- Session binding (provider side): the client's session must equal the provider's session (`ERR_SESSION`), the provider's session must be the active console session (`ERR_NOT_CONSOLE`), and `UNLOCK` additionally requires that session to be owned by the stored credential's user (`ERR_SESSION_USER`) and that user to be in LogonUI's user array when one is supplied (`ERR_NO_TILE_USER`).
 - Frame format: `DP1-<VERB>:<unix_epoch_sec>:<64_hex_hmac_sha256>\n`
 - Supported verbs: `UNLOCK`, `WAKE`, `SLEEP`
 - HMAC input: ASCII bytes of `DP1-<VERB>:<unix_epoch_sec>` keyed with the same 32-byte `secret.hex`

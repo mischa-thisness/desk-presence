@@ -5,6 +5,9 @@
 // when Fast User Switching is enabled) ONLY when DeskPresenceService delivers an
 // HMAC-SHA256 authenticated command (DP1-UNLOCK / DP1-WAKE / DP1-SLEEP) over an
 // ACL-restricted named pipe (SYSTEM + Administrators only). Returns 0 tiles at idle/boot.
+// Every command is bound to LogonUI's own session: the pipe name carries the session id,
+// the client must run in that session, the session must be the active console session,
+// and an UNLOCK tile is only offered when that session belongs to the stored user.
 
 #define WIN32_LEAN_AND_MEAN
 #define SECURITY_WIN32
@@ -18,6 +21,7 @@
 #include <bcrypt.h>
 #include <sddl.h>
 #include <strsafe.h>
+#include <wtsapi32.h>
 
 #include <atomic>
 #include <cstdarg>
@@ -36,6 +40,7 @@
 #pragma comment(lib, "secur32.lib")
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "user32.lib")
+#pragma comment(lib, "wtsapi32.lib")
 
 // {7B9E4301-7468-6973-6E65-73732E757303}
 static const CLSID CLSID_DeskPresenceCP = {
@@ -43,14 +48,22 @@ static const CLSID CLSID_DeskPresenceCP = {
 };
 
 static const wchar_t* kPipePrefix     = L"\\\\.\\pipe\\";
-static const wchar_t* kDefaultPipeLeaf = L"DeskPresenceCP";
+static const wchar_t* kDefaultPipeLeaf = L"DeskPresenceCP-"; // + LogonUI's session id
 static const wchar_t* kDefaultDataDir  = L"C:\\ProgramData\\DeskPresence";
 
+static DWORD OwnSessionId() {
+    DWORD session = 0;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &session)) return 0xFFFFFFFF;
+    return session;
+}
+
 // Resolved pipe name and data file paths. Production builds always use the fixed
-// ProgramData directory and \\.\pipe\DeskPresenceCP. Only a DLL compiled with
+// ProgramData directory and \\.\pipe\DeskPresenceCP-<session id of this LogonUI>, so a
+// daemon can only reach the LogonUI of its own session by name. Only a DLL compiled with
 // /DDESKPRESENCE_CP_TEST_HOOKS (the CI test harness build, never registered with
-// LogonUI) honours DESKPRESENCE_CP_TEST_DATA_DIR / DESKPRESENCE_CP_TEST_PIPE_NAME,
-// so the harness can run against a scratch directory and a private pipe.
+// LogonUI) honours DESKPRESENCE_CP_TEST_DATA_DIR / DESKPRESENCE_CP_TEST_PIPE_NAME (and the
+// session overrides below), so the harness can run against a scratch directory and a
+// private pipe.
 struct CpPaths {
     std::wstring pipeName;
     std::wstring secretPath;
@@ -74,7 +87,7 @@ extern "C" __declspec(dllexport) int DeskPresenceCP_TestHooksEnabled() { return 
 static const CpPaths& Paths() {
     static const CpPaths paths = [] {
         std::wstring dataDir = kDefaultDataDir;
-        std::wstring pipeLeaf = kDefaultPipeLeaf;
+        std::wstring pipeLeaf = std::wstring(kDefaultPipeLeaf) + std::to_wstring(OwnSessionId());
 #ifdef DESKPRESENCE_CP_TEST_HOOKS
         std::wstring dirOverride = ReadTestOverride(L"DESKPRESENCE_CP_TEST_DATA_DIR");
         while (!dirOverride.empty() && (dirOverride.back() == L'\\' || dirOverride.back() == L'/')) {
@@ -384,6 +397,41 @@ static std::wstring LookupUserSidByName(const std::wstring& domain, const std::w
     std::wstring res(sidStr);
     LocalFree(sidStr);
     return res;
+}
+
+// ---------------------------------------------------------------------------
+// Session binding: LogonUI only acts for a client in its own session, only on the
+// physical console, and only unlocks the session of the user whose credential is stored.
+// ---------------------------------------------------------------------------
+
+static DWORD ActiveConsoleSessionId() {
+#ifdef DESKPRESENCE_CP_TEST_HOOKS
+    std::wstring o = ReadTestOverride(L"DESKPRESENCE_CP_TEST_CONSOLE_SESSION");
+    if (!o.empty()) return static_cast<DWORD>(wcstoul(o.c_str(), nullptr, 10));
+#endif
+    return WTSGetActiveConsoleSessionId();
+}
+
+// SID of the user who owns the given session, or empty when nobody is logged on there
+// (for example a fresh "Switch user" / "Other user" logon screen).
+static std::wstring SessionUserSid(DWORD sessionId) {
+#ifdef DESKPRESENCE_CP_TEST_HOOKS
+    std::wstring o = ReadTestOverride(L"DESKPRESENCE_CP_TEST_SESSION_USER_SID");
+    if (!o.empty()) return o == L"none" ? std::wstring() : o;
+#endif
+    std::wstring user, domain;
+    LPWSTR buf = nullptr;
+    DWORD cb = 0;
+    if (WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, sessionId, WTSUserName, &buf, &cb) && buf) {
+        user = buf;
+    }
+    if (buf) { WTSFreeMemory(buf); buf = nullptr; }
+    if (WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, sessionId, WTSDomainName, &buf, &cb) && buf) {
+        domain = buf;
+    }
+    if (buf) { WTSFreeMemory(buf); buf = nullptr; }
+    if (user.empty()) return {};
+    return LookupUserSidByName(domain, user);
 }
 
 static bool LookupNegotiatePackage(ULONG* pkgIdOut) {
@@ -743,27 +791,15 @@ public:
     }
 
 private:
-    std::wstring ResolveTargetSidLocked(const DecryptedCred& cred) const {
-        auto containsSid = [&](const std::wstring& s) {
-            for (const auto& candidate : m_userSids) {
-                if (_wcsicmp(candidate.c_str(), s.c_str()) == 0) return true;
-            }
-            return false;
-        };
-
-        if (!cred.userSid.empty()) {
-            if (m_userSids.empty() || containsSid(cred.userSid)) {
-                return cred.userSid;
-            }
+    // The tile is always bound to the stored user's SID. When LogonUI supplied a user array
+    // that does not list that user, no tile is offered (never another user's tile).
+    std::wstring ResolveTargetSidLocked(const std::wstring& credSid) const {
+        if (credSid.empty()) return {};
+        if (m_userSids.empty()) return credSid;
+        for (const auto& candidate : m_userSids) {
+            if (_wcsicmp(candidate.c_str(), credSid.c_str()) == 0) return candidate;
         }
-        std::wstring lookedUp = LookupUserSidByName(cred.domain, cred.username);
-        if (!lookedUp.empty() && (m_userSids.empty() || containsSid(lookedUp))) {
-            return lookedUp;
-        }
-        if (!m_userSids.empty()) {
-            return m_userSids[0];
-        }
-        return !cred.userSid.empty() ? cred.userSid : lookedUp;
+        return {};
     }
 
     void ReleasePendingCred() {
@@ -852,7 +888,34 @@ private:
         LocalFree(pSD);
     }
 
+    static void WritePipeReply(HANDLE hPipe, const std::string& reply) {
+        OVERLAPPED wov{};
+        wov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        DWORD written = 0;
+        if (!WriteFile(hPipe, reply.data(), static_cast<DWORD>(reply.size()), &written, &wov)
+            && GetLastError() == ERROR_IO_PENDING) {
+            WaitForSingleObject(wov.hEvent, 1000);
+        }
+        CloseHandle(wov.hEvent);
+    }
+
     void HandlePipeClient(HANDLE hPipe) {
+        // Session binding: the client must run in this LogonUI's session, and that session
+        // must be the physical console (no remote / RDP logon screens, no other user's screen).
+        const DWORD ownSession = OwnSessionId();
+        ULONG clientSession = 0xFFFFFFFF;
+        if (!GetNamedPipeClientSessionId(hPipe, &clientSession) || clientSession != ownSession) {
+            LogCp("Pipe: ERR_SESSION client=%lu own=%lu", clientSession, ownSession);
+            WritePipeReply(hPipe, "ERR_SESSION\n");
+            return;
+        }
+        const DWORD consoleSession = ActiveConsoleSessionId();
+        if (ownSession != consoleSession) {
+            LogCp("Pipe: ERR_NOT_CONSOLE own=%lu console=%lu", ownSession, consoleSession);
+            WritePipeReply(hPipe, "ERR_NOT_CONSOLE\n");
+            return;
+        }
+
         char buf[256]{};
         DWORD bytesRead = 0;
         OVERLAPPED ov{};
@@ -890,33 +953,62 @@ private:
                     LogCp("Pipe UNLOCK: ERR_NO_CRED");
                     reply = "ERR_NO_CRED\n";
                 } else {
-                    // Wake display & lift Windows 11 Lock Screen curtain on Winlogon desktop first
-                    WakeAndDismissCurtainOnWinlogon();
-
-                    ICredentialProviderEvents* events = nullptr;
-                    UINT_PTR ctx = 0;
-                    std::wstring targetSid;
-                    {
+                    // Only unlock the session of the user whose credential is stored: a
+                    // locked session owned by someone else, or a session nobody is logged
+                    // on to (Switch user / Other user screen), never gets a tile.
+                    std::wstring credSid = !cred.userSid.empty()
+                        ? cred.userSid
+                        : LookupUserSidByName(cred.domain, cred.username);
+                    std::wstring sessionSid = SessionUserSid(ownSession);
+                    bool sessionOk = !credSid.empty() && !sessionSid.empty()
+                        && _wcsicmp(credSid.c_str(), sessionSid.c_str()) == 0;
+                    bool tileOk = false;
+                    if (sessionOk) {
                         std::lock_guard<std::mutex> lk(m_mtx);
-                        targetSid = ResolveTargetSidLocked(cred);
-                        ReleasePendingCredLocked();
-                        m_pendingCred = new DeskCredential(cred, targetSid, m_usage);
-                        events = m_pEvents;
-                        if (events) events->AddRef();
-                        ctx = m_upAdviseContext;
+                        tileOk = !ResolveTargetSidLocked(credSid).empty();
                     }
-                    LogCp("Pipe UNLOCK: cred ready user=%s sid=%s",
-                        WideToUtf8(cred.username).c_str(), WideToUtf8(targetSid).c_str());
-                    cred.Clear();
-                    if (events) {
-                        HRESULT hr = events->CredentialsChanged(ctx);
-                        events->Release();
-                        LogCp("Pipe UNLOCK: CredentialsChanged hr=0x%08lX", hr);
-                        reply = "OK_TRIGGERED\n";
+
+                    if (!sessionOk) {
+                        LogCp("Pipe UNLOCK: ERR_SESSION_USER session=%lu owner=%s stored=%s",
+                            ownSession, WideToUtf8(sessionSid).c_str(), WideToUtf8(credSid).c_str());
+                        reply = "ERR_SESSION_USER\n";
+                    } else if (!tileOk) {
+                        LogCp("Pipe UNLOCK: ERR_NO_TILE_USER stored=%s not in LogonUI user array",
+                            WideToUtf8(credSid).c_str());
+                        reply = "ERR_NO_TILE_USER\n";
                     } else {
-                        LogCp("Pipe UNLOCK: ERR_NO_EVENTS");
-                        reply = "ERR_NO_EVENTS\n";
+                        // Wake display & lift Windows 11 Lock Screen curtain on Winlogon desktop first
+                        WakeAndDismissCurtainOnWinlogon();
+
+                        ICredentialProviderEvents* events = nullptr;
+                        UINT_PTR ctx = 0;
+                        std::wstring targetSid;
+                        {
+                            std::lock_guard<std::mutex> lk(m_mtx);
+                            targetSid = ResolveTargetSidLocked(credSid);
+                            ReleasePendingCredLocked();
+                            if (!targetSid.empty()) {
+                                m_pendingCred = new DeskCredential(cred, targetSid, m_usage);
+                                events = m_pEvents;
+                                if (events) events->AddRef();
+                                ctx = m_upAdviseContext;
+                            }
+                        }
+                        LogCp("Pipe UNLOCK: cred ready user=%s sid=%s session=%lu",
+                            WideToUtf8(cred.username).c_str(), WideToUtf8(targetSid).c_str(), ownSession);
+                        if (targetSid.empty()) {
+                            reply = "ERR_NO_TILE_USER\n";
+                        } else if (events) {
+                            HRESULT hr = events->CredentialsChanged(ctx);
+                            events->Release();
+                            LogCp("Pipe UNLOCK: CredentialsChanged hr=0x%08lX", hr);
+                            reply = "OK_TRIGGERED\n";
+                        } else {
+                            LogCp("Pipe UNLOCK: ERR_NO_EVENTS");
+                            reply = "ERR_NO_EVENTS\n";
+                        }
                     }
+                    cred.Clear();
                 }
             }
             SecureZeroMemory(secret.data(), secret.size());
@@ -924,14 +1016,7 @@ private:
             LogCp("Pipe: ERR_NO_SECRET");
         }
 
-        OVERLAPPED wov{};
-        wov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        DWORD written = 0;
-        if (!WriteFile(hPipe, reply.data(), static_cast<DWORD>(reply.size()), &written, &wov)
-            && GetLastError() == ERROR_IO_PENDING) {
-            WaitForSingleObject(wov.hEvent, 1000);
-        }
-        CloseHandle(wov.hEvent);
+        WritePipeReply(hPipe, reply);
     }
 
     std::atomic<long> m_ref;

@@ -1194,6 +1194,8 @@ public static class Program
                 Expect(parts.Length == 3 && parts[0] == $"DP1-{verb}" && parts[2].Length == 64,
                     $"Pipe command token DP1-{verb}");
             }
+            Expect(DPProtocol.PipeNameForSession(3) == "DeskPresenceCP-3",
+                "CP pipe name is bound to the LogonUI session (DeskPresenceCP-<session id>)");
         }
 
         // Legacy v1 config.json backwards-compatible decoding
@@ -2928,7 +2930,9 @@ public static class Program
     {
         try
         {
-            using var pipe = new NamedPipeClientStream(".", "DeskPresenceCP", PipeDirection.InOut);
+            // The CP's pipe is per LogonUI session; the CP also refuses clients from other sessions.
+            string pipeName = DPProtocol.PipeNameForSession(System.Diagnostics.Process.GetCurrentProcess().SessionId);
+            using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut);
             pipe.Connect(2500);
             byte[] token = DPProtocol.BuildPipeCommand(secret, verb);
             pipe.Write(token, 0, token.Length);

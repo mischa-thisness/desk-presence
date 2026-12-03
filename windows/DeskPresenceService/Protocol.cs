@@ -101,6 +101,10 @@ public static class DPProtocol
         return new DecodedPacket(nodeId, flags, bucket);
     }
 
+    /// Pipe leaf name of the Credential Provider inside the LogonUI of the given session
+    /// (\\.\pipe\DeskPresenceCP-&lt;session id&gt;). A daemon only ever connects to its own session's pipe.
+    public static string PipeNameForSession(int sessionId) => $"DeskPresenceCP-{sessionId}";
+
     /// Builds a signed 1-time pipe command token verified by DeskPresenceCP.dll inside LogonUI.exe.
     /// Supported verbs: "UNLOCK", "WAKE", "SLEEP".
     public static byte[] BuildPipeCommand(byte[] secret, string verb)
