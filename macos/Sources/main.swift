@@ -951,22 +951,47 @@ enum MacPowerControl {
         try? p.run()
     }
 
-    static func lockScreenOnly() {
-        if let handle = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_LAZY),
-           let sym = dlsym(handle, "SACLockScreenImmediate") {
-            typealias LockFn = @convention(c) () -> Void
-            let fn = unsafeBitCast(sym, to: LockFn.self)
-            fn()
-        }
+    /// Locks through login.framework's private SACLockScreenImmediate. Returns false when the framework or the
+    /// symbol could not be loaded (a future macOS may move it); callers that must lock verify with isScreenLocked().
+    @discardableResult
+    static func lockScreenOnly() -> Bool {
+        guard let sym = privateLockSymbol() else { return false }
+        typealias LockFn = @convention(c) () -> Void
+        let fn = unsafeBitCast(sym, to: LockFn.self)
+        fn()
+        return true
     }
 
-    static func lockAndSleepDisplays() {
+    /// Resolves SACLockScreenImmediate without calling it (the self-test checks it still exists).
+    static func privateLockSymbol() -> UnsafeMutableRawPointer? {
+        guard let handle = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_LAZY) else { return nil }
+        return dlsym(handle, "SACLockScreenImmediate")
+    }
+
+    /// Fallback lock through the public Lock Screen shortcut (Ctrl+Cmd+Q), posted as HID events. Needs the
+    /// Accessibility grant the daemon already holds for auto-unlock.
+    static func lockViaShortcut() {
+        let src = CGEventSource(stateID: .hidSystemState)
+        let qKey = CGKeyCode(kVK_ANSI_Q)
+        guard let down = CGEvent(keyboardEventSource: src, virtualKey: qKey, keyDown: true),
+              let up = CGEvent(keyboardEventSource: src, virtualKey: qKey, keyDown: false) else { return }
+        down.flags = [.maskControl, .maskCommand]
+        up.flags = [.maskControl, .maskCommand]
+        down.post(tap: .cghidEventTap)
+        usleep(20_000)
+        up.post(tap: .cghidEventTap)
+    }
+
+    /// Returns whether the private lock call was made (not whether the screen is locked yet).
+    @discardableResult
+    static func lockAndSleepDisplays() -> Bool {
         // 1) Native instant macOS screen lock via login.framework SACLockScreenImmediate
-        lockScreenOnly()
+        let invoked = lockScreenOnly()
         // 2) Turn off all displays (external OLED + built-in Liquid Retina XDR)
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.35) {
             sleepDisplaysOnly()
         }
+        return invoked
     }
 
     static func wakeDisplays() {
@@ -1979,7 +2004,10 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             lastEvent = "walk_away_lock:\(intent.reason)"
             appendEventLog(lastEvent)
             writeStatus()
-            if !selfTestMode { MacPowerControl.lockAndSleepDisplays() }
+            if !selfTestMode {
+                let invoked = MacPowerControl.lockAndSleepDisplays()
+                verifyWalkAwayLock(reason: intent.reason, privateApiInvoked: invoked)
+            }
         case .wakeOnly:
             lastEvent = "walk_back_wake_only:\(intent.reason):phone_locked"
             appendEventLog(lastEvent)
@@ -1997,6 +2025,35 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             appendEventLog(intent.reason)
         }
     }
+
+    /// Walk-away must really lock: SACLockScreenImmediate is private API and does nothing if macOS moves it.
+    /// About a second later the session lock is checked; if it is still unlocked the Ctrl+Cmd+Q shortcut is tried,
+    /// and if that fails too walk_away_lock_failed is logged and walk-away is re-armed after a back-off so the
+    /// lock is retried instead of being silently given up.
+    private func verifyWalkAwayLock(reason: String, privateApiInvoked: Bool) {
+        let api = privateApiInvoked ? "invoked" : "unavailable"
+        bleQueue.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self = self, !MacPowerControl.isScreenLocked() else { return }
+            MacPowerControl.lockViaShortcut()
+            self.bleQueue.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self = self else { return }
+                if MacPowerControl.isScreenLocked() {
+                    self.logLine("WARN walk_away_lock_fallback: locked with Ctrl+Cmd+Q (private_api=\(api))")
+                    return
+                }
+                self.lastEvent = "walk_away_lock_failed:\(reason)"
+                self.logLine("ERROR walk_away_lock_failed: screen still unlocked (private_api=\(api), shortcut tried) reason=\(reason)")
+                self.writeStatus()
+                self.bleQueue.asyncAfter(deadline: .now() + DeskPresenceDaemon.walkAwayLockRetrySec) { [weak self] in
+                    guard let self = self, !MacPowerControl.isScreenLocked() else { return }
+                    self.sm.wasPresentAtDesk = true
+                }
+            }
+        }
+    }
+
+    /// Back-off before a failed walk-away lock is re-armed.
+    static let walkAwayLockRetrySec: Double = 30.0
 
     private func applyEnterSleep(source: String, alreadyOn: Bool) {
         lastEvent = "sleep_mode_on:\(source)"
@@ -3890,6 +3947,8 @@ func runSelfTest() -> Int32 {
     _ = IsSecureEventInputEnabled()
     let idleSec = MacPowerControl.getIdleSeconds()
     expect(idleSec >= 0.0, String(format: "CoreGraphics / CoreAudio / Carbon / IOHIDSystem probes executed cleanly (idle=%.1fs)", idleSec))
+    expect(MacPowerControl.privateLockSymbol() != nil,
+           "login.framework SACLockScreenImmediate resolves (walk-away lock; resolved only, never called)")
 
     // 5) Flexible snake_case DeskConfig decoding + Embedded MCP/REST/OpenAPI/CSRF self-test
     let snakeJson = #"{"node_name":"mac-workstation","lock_rssi_dbm":-85.5,"unlock_rssi_dbm":-69.0,"agent_mcp_enabled":true,"agent_mcp_port":18431,"agent_allow_unlock":false}"#
