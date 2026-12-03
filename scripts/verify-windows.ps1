@@ -2,7 +2,8 @@
 $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
-$SvcExe = Join-Path $Root "windows\publish\service\DeskPresenceService.exe"
+# register-cp.ps1 (step 2) installs the service here; the checks below run that installed copy.
+$SvcExe = Join-Path $env:ProgramFiles "DeskPresence\DeskPresenceService.exe"
 
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host " DeskPresence — Windows 11 Build & Live Verify" -ForegroundColor Cyan

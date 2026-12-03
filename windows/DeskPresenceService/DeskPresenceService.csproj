@@ -16,6 +16,11 @@
          and the self-test culture check needs real cultures (new CultureInfo("th-TH")). -->
     <PublishReadyToRun>true</PublishReadyToRun>
     <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <!-- The logon task runs this exe elevated with the user's (medium-integrity writable) environment, so it must not
+         load code named there: no DOTNET_STARTUP_HOOKS, and the apphost finds the runtime only in the machine-wide
+         install location (registry / %ProgramFiles%\dotnet), never through DOTNET_ROOT. -->
+    <StartupHookSupport>false</StartupHookSupport>
+    <AppHostDotNetSearch>Global</AppHostDotNetSearch>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Win32.SystemEvents" Version="10.0.15" />

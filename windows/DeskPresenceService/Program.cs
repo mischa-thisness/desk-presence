@@ -996,12 +996,77 @@ internal static class CredentialVault
     }
 }
 
+/// <summary>
+/// The \DeskPresence logon task runs the daemon elevated, but its environment (HKCU\Environment) and its state
+/// directory (%USERPROFILE%\.config\desk-presence) are writable by any medium-integrity process of the same user.
+/// An elevated process therefore ignores the DESK_PRESENCE_* overrides and refuses state directories that are
+/// (or sit below) a junction, symlink or mount point, so neither can redirect its writes elsewhere.
+/// </summary>
+internal static class ElevationGuard
+{
+    internal static readonly string[] UserEnvOverrides =
+        { "DESK_PRESENCE_CONFIG_DIR", "DESK_PRESENCE_MCP_PORT", "DESK_PRESENCE_BIND_ALL", "DESK_PRESENCE_TOKEN" };
+
+    private static readonly Lazy<bool> Elevated = new(() =>
+    {
+        try
+        {
+            using var id = WindowsIdentity.GetCurrent();
+            return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
+        }
+        catch
+        {
+            return false;
+        }
+    });
+
+    /// <summary>True when this process holds an elevated (full Administrators) token.</summary>
+    public static bool IsElevated => Elevated.Value;
+
+    internal static bool ShouldHonourUserEnv(bool elevated) => !elevated;
+
+    /// <summary>A DESK_PRESENCE_* override, or null when it is unset or this process is elevated.</summary>
+    public static string? UserEnv(string name)
+        => ShouldHonourUserEnv(IsElevated) ? Environment.GetEnvironmentVariable(name) : null;
+
+    /// <summary>The overrides that are set in the environment but ignored because this process is elevated.</summary>
+    public static string[] IgnoredOverrides()
+        => ShouldHonourUserEnv(IsElevated)
+            ? Array.Empty<string>()
+            : UserEnvOverrides.Where(n => !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(n))).ToArray();
+
+    /// <summary>True when the path itself (not its target) is a junction, symlink or other reparse point.</summary>
+    internal static bool IsReparsePoint(string path)
+    {
+        try { return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0; }
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
+    }
+
+    /// <summary>
+    /// The first existing reparse point on the way from <paramref name="dir"/> up to, but not including,
+    /// <paramref name="stopAt"/> (every ancestor when stopAt is not one), or null when there is none.
+    /// </summary>
+    internal static string? FindReparsePoint(string dir, string stopAt)
+    {
+        string stop = Path.TrimEndingDirectorySeparator(Path.GetFullPath(stopAt));
+        for (var d = new DirectoryInfo(Path.GetFullPath(dir)); d != null; d = d.Parent)
+        {
+            string full = Path.TrimEndingDirectorySeparator(d.FullName);
+            if (string.Equals(full, stop, StringComparison.OrdinalIgnoreCase)) break;
+            if (IsReparsePoint(full)) return full;
+        }
+        return null;
+    }
+}
+
 public static class Program
 {
+    private static readonly string UserProfileDir = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
     private static readonly string UserConfigDir =
-        !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("DESK_PRESENCE_CONFIG_DIR"))
-            ? Environment.GetEnvironmentVariable("DESK_PRESENCE_CONFIG_DIR")!
-            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config", "desk-presence");
+        !string.IsNullOrWhiteSpace(ElevationGuard.UserEnv("DESK_PRESENCE_CONFIG_DIR"))
+            ? ElevationGuard.UserEnv("DESK_PRESENCE_CONFIG_DIR")!
+            : Path.Combine(UserProfileDir, ".config", "desk-presence");
     private static readonly string SecretPath = Path.Combine(UserConfigDir, "secret.hex");
     private static readonly string ConfigPath = Path.Combine(UserConfigDir, "config.json");
     private static readonly string SleepStatePath = Path.Combine(UserConfigDir, "sleep_mode.json");
@@ -1056,7 +1121,21 @@ public static class Program
         CultureInfo.DefaultThreadCurrentCulture = CultureInfo.InvariantCulture;
         CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
 
-        Directory.CreateDirectory(UserConfigDir);
+        string[] ignoredEnv = ElevationGuard.IgnoredOverrides();
+        if (ignoredEnv.Length > 0)
+            Console.Error.WriteLine($"Running elevated: ignoring {string.Join(", ", ignoredEnv)} (use config.json instead).");
+        // Checked before and after creating it, so a junction planted at either level is never written through.
+        string? stateDirProblem = StateDirProblem(UserConfigDir);
+        if (stateDirProblem == null)
+        {
+            Directory.CreateDirectory(UserConfigDir);
+            stateDirProblem = StateDirProblem(UserConfigDir);
+        }
+        if (stateDirProblem != null)
+        {
+            Console.Error.WriteLine($"DeskPresence will not run elevated on this state directory: {stateDirProblem}. Replace it with a real directory.");
+            return 3;
+        }
         LoadSecret();
         LoadOrInitConfig(force: true);
 
@@ -1165,6 +1244,8 @@ public static class Program
         }
 
         // Daemon mode
+        if (ignoredEnv.Length > 0)
+            AppendEventLog($"elevated_env_overrides_ignored names={string.Join(",", ignoredEnv)}");
         try { CredentialVault.EnsureProgramDataPermissions(SecretPath); }
         catch { /* Non-elevated run: skip ProgramData ACL sync */ }
 
@@ -1182,7 +1263,7 @@ public static class Program
         SystemEvents.SessionSwitch += OnSessionSwitch;
 
         int mcpPort = GetEffectiveMcpPort();
-        bool bindAll = string.Equals(Environment.GetEnvironmentVariable("DESK_PRESENCE_BIND_ALL"), "1", StringComparison.Ordinal)
+        bool bindAll = string.Equals(ElevationGuard.UserEnv("DESK_PRESENCE_BIND_ALL"), "1", StringComparison.Ordinal)
                        && !string.IsNullOrWhiteSpace(GetAgentRemoteToken());
         _agentServer = new AgentServer(mcpPort);
         try
@@ -1542,6 +1623,41 @@ public static class Program
             finally { try { File.Delete(bomProbe); } catch { } }
         }
         {
+            Expect(ElevationGuard.ShouldHonourUserEnv(elevated: false) && !ElevationGuard.ShouldHonourUserEnv(elevated: true)
+                   && ElevationGuard.UserEnvOverrides.Contains("DESK_PRESENCE_CONFIG_DIR") && ElevationGuard.UserEnvOverrides.Contains("DESK_PRESENCE_TOKEN"),
+                "An elevated daemon ignores the user-writable DESK_PRESENCE_* environment overrides");
+
+            string guardRoot = Path.Combine(Path.GetTempPath(), "desk-presence-selftest-reparse-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                string realState = Path.Combine(guardRoot, "profile", ".config", "desk-presence");
+                Directory.CreateDirectory(realState);
+                Expect(ElevationGuard.FindReparsePoint(realState, Path.Combine(guardRoot, "profile")) == null
+                       && !ElevationGuard.IsReparsePoint(Path.Combine(guardRoot, "missing")),
+                    "A plain state directory under the profile has no reparse point");
+
+                string stalePath = Path.Combine(realState, "status.json");
+                File.WriteAllText(stalePath + ".tmp", "stale");
+                WriteAllTextAtomic(stalePath, "{}");
+                Expect(File.ReadAllText(stalePath) == "{}\n" && !File.Exists(stalePath + ".tmp"),
+                    "Atomic state writes replace a leftover .tmp instead of writing through it");
+
+                // Directory symlinks need Developer Mode or elevation; without them only the negative case runs.
+                string linked = Path.Combine(guardRoot, "linked");
+                bool made = false;
+                try { Directory.CreateSymbolicLink(linked, realState); made = true; } catch (Exception) { }
+                if (made)
+                {
+                    string inner = Path.Combine(linked, "sub");
+                    Directory.CreateDirectory(Path.Combine(realState, "sub"));
+                    Expect(string.Equals(ElevationGuard.FindReparsePoint(inner, guardRoot), Path.GetFullPath(linked), StringComparison.OrdinalIgnoreCase),
+                        "A state directory below a symlink or junction is detected (refused while elevated)");
+                    Directory.Delete(linked);
+                }
+            }
+            finally { try { Directory.Delete(guardRoot, recursive: true); } catch { } }
+        }
+        {
             string? fxDir = FindRepoFixtureDir(Path.Combine("tests", "fixtures", "config"));
             if (fxDir == null)
             {
@@ -1660,7 +1776,7 @@ public static class Program
             agentToken = regenerated;
             _agentLocalToken = agentToken;
             _config.AgentRemoteToken = "selftest-remote-token-0123456789abcdef";
-            bool envTokenSet = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("DESK_PRESENCE_TOKEN"));
+            bool envTokenSet = !string.IsNullOrWhiteSpace(ElevationGuard.UserEnv("DESK_PRESENCE_TOKEN"));
             Expect(!AgentServer.AuthorizeRequest(IPAddress.Loopback, null) && !AgentServer.AuthorizeRequest(IPAddress.Loopback, "")
                    && !AgentServer.AuthorizeRequest(IPAddress.Loopback, agentToken[..^1] + (agentToken[^1] == '0' ? "1" : "0"))
                    && AgentServer.AuthorizeRequest(IPAddress.Loopback, agentToken),
@@ -2017,8 +2133,28 @@ public static class Program
         // LF line endings on every platform (indented System.Text.Json output uses CRLF on Windows).
         content = content.Replace("\r\n", "\n", StringComparison.Ordinal);
         if (!content.EndsWith('\n')) content += "\n";
-        File.WriteAllText(tmp, content, Utf8NoBom);
+        string? unsafeDir = StateDirProblem(Path.GetDirectoryName(Path.GetFullPath(path))!);
+        if (unsafeDir != null) throw new IOException($"Refusing to write {path}: {unsafeDir}");
+        // A leftover or planted .tmp (possibly a link) is removed, never written through; CreateNew then fails
+        // instead of following anything that reappears in between.
+        File.Delete(tmp);
+        using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        {
+            byte[] bytes = Utf8NoBom.GetBytes(content);
+            fs.Write(bytes, 0, bytes.Length);
+        }
         File.Move(tmp, path, overwrite: true);
+    }
+
+    /// <summary>
+    /// Why an elevated process must not write into <paramref name="dir"/> (a junction, symlink or mount point on the
+    /// way from it up to the user profile), or null when it may. Unelevated processes are never restricted.
+    /// </summary>
+    private static string? StateDirProblem(string dir)
+    {
+        if (!ElevationGuard.IsElevated) return null;
+        string? reparse = ElevationGuard.FindReparsePoint(dir, UserProfileDir);
+        return reparse == null ? null : $"{reparse} is a junction, symlink or mount point (not followed while elevated)";
     }
 
     private static void LoadSecret()
@@ -3191,6 +3327,9 @@ public static class Program
         if (_selfTestMode) return;
         try
         {
+            if (StateDirProblem(UserConfigDir) != null) return;
+            // Elevated, an events.log that is itself a link is dropped rather than appended through.
+            if (ElevationGuard.IsElevated && ElevationGuard.IsReparsePoint(EventsLogPath)) File.Delete(EventsLogPath);
             if (File.Exists(EventsLogPath) && new FileInfo(EventsLogPath).Length > 1_048_576)
             {
                 var backup = EventsLogPath + ".1";
@@ -3250,7 +3389,7 @@ public static class Program
 
     internal static int GetEffectiveMcpPort()
     {
-        string? envPort = Environment.GetEnvironmentVariable("DESK_PRESENCE_MCP_PORT");
+        string? envPort = ElevationGuard.UserEnv("DESK_PRESENCE_MCP_PORT");
         if (!string.IsNullOrWhiteSpace(envPort) && int.TryParse(envPort.Trim(), out int ep) && ep is >= 1024 and <= 65535)
             return ep;
         return _config.AgentMcpPort is >= 1024 and <= 65535 ? _config.AgentMcpPort : AgentServer.DefaultPort;
@@ -3285,7 +3424,7 @@ public static class Program
 
     internal static string GetAgentRemoteToken()
     {
-        string? envTok = Environment.GetEnvironmentVariable("DESK_PRESENCE_TOKEN");
+        string? envTok = ElevationGuard.UserEnv("DESK_PRESENCE_TOKEN");
         if (!string.IsNullOrWhiteSpace(envTok)) return envTok.Trim();
         lock (Sync) { return _config.AgentRemoteToken?.Trim() ?? ""; }
     }

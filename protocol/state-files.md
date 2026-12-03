@@ -16,6 +16,11 @@ The daemons, their CLI flags (`--pause`, `--resume`, `--sleep-*`, `--status`, `-
 Python server all resolve the directories the same way, so a CLI command always acts on the files the
 running daemon uses.
 
+The Windows service started by the elevated `\DeskPresence` task ignores `DESK_PRESENCE_CONFIG_DIR` (the
+user environment is writable without elevation) and refuses a config dir that is, or sits below, a
+junction, symlink or mount point inside the user profile. Any elevated CLI command behaves the same, so
+run commands that must act on the daemon's files without the override.
+
 | File | Dir | Written by | Read by |
 |---|---|---|---|
 | `config.json` | config | daemons, CLI `--pause`/`--resume`, Python tools, the user | all |

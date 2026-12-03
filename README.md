@@ -168,7 +168,7 @@ desk-presence/
 │   │   └── Program.cs                 # .NET 10 WinRT BLE daemon, CoreAudio, Win32 power monitor & CLI
 │   ├── DeskPresenceCP/                # C++20 COM Credential Provider V2 (CPUS_UNLOCK_WORKSTATION + CPUS_LOGON)
 │   ├── build.ps1                      # Builds .NET 10 service + MSVC C++20 Credential Provider DLL
-│   ├── register-cp.ps1                # Registers CP V2 & installs elevated \DeskPresence task
+│   ├── register-cp.ps1                # Registers CP V2, installs to %ProgramFiles% & the elevated task
 │   └── unregister-cp.ps1              # Cleanly removes CP V2, task & DPAPI credential
 ├── mcp/
 │   ├── desk_presence_mcp.py           # Universal zero-dependency Python 3.10+ stdio & HTTP MCP server
@@ -250,13 +250,18 @@ powershell -ExecutionPolicy Bypass -File .\windows\build.ps1
 # 2) Run non-destructive self-test
 .\windows\publish\service\DeskPresenceService.exe --self-test
 
-# 3) Register Credential Provider V2 & install elevated \DeskPresence Scheduled Task (Admin PowerShell)
+# 3) Register Credential Provider V2, install the service to %ProgramFiles%\DeskPresence
+#    and create the elevated \DeskPresence Scheduled Task (Admin PowerShell)
 powershell -ExecutionPolicy Bypass -File .\windows\register-cp.ps1
 
 # Optional: store DPAPI-encrypted unlock credential (verified via LogonUserW)
-.\windows\publish\service\DeskPresenceService.exe --set-unlock-password
+& "$env:ProgramFiles\DeskPresence\DeskPresenceService.exe" --set-unlock-password
 ```
 Uninstall cleanly at any time with `powershell -ExecutionPolicy Bypass -File .\windows\unregister-cp.ps1`.
+
+**Install location and elevation:** the `\DeskPresence` task runs elevated, so `register-cp.ps1` copies the published service into `%ProgramFiles%\DeskPresence` (writable only by Administrators) and the task starts that exe directly under `conhost.exe --headless`, with no PowerShell host and no repo path. After every rebuild, re-run `register-cp.ps1`; the task never runs `windows\publish\service`. While elevated the service ignores the `DESK_PRESENCE_CONFIG_DIR`, `DESK_PRESENCE_MCP_PORT`, `DESK_PRESENCE_BIND_ALL` and `DESK_PRESENCE_TOKEN` environment overrides (set `agent_mcp_port` / `agent_remote_token` in `config.json` instead), does not load `DOTNET_STARTUP_HOOKS` or a runtime found through `DOTNET_ROOT`, and refuses to start when `%USERPROFILE%\.config` or `%USERPROFILE%\.config\desk-presence` is a junction, symlink or mount point (replace it with a real directory).
+
+**Upgrading from a repo-path install:** older versions pointed the task at `windows\publish\service` through `powershell.exe -Command`. Re-run `register-cp.ps1` in an Admin PowerShell: it stops the old task, installs to `%ProgramFiles%\DeskPresence` and replaces the task action. Config, `secret.hex`, `agent_token` and the DPAPI credential are unchanged.
 
 **Upgrading an existing .NET 8 install:** .NET 8 left support on 10 Nov 2026, so the service now targets .NET 10 (LTS). Install the .NET 10 SDK (it includes the .NET 10 runtime the `\DeskPresence` task needs), stop the task (`Stop-ScheduledTask -TaskName DeskPresence` in an Admin PowerShell), re-run `build.ps1`, then re-run `register-cp.ps1`. Config, `secret.hex`, `agent_token` and the DPAPI credential are unchanged.
 
@@ -278,7 +283,7 @@ Both macOS and Windows daemons and `mcp/desk_presence_mcp.py` share a unified co
 | `walk_back_phone_unlocked_within_sec` | `300` | How long after the last beacon with `device_unlocked` set the phone still counts as unlocked (`0` = must be unlocked right now, max `86400`) |
 | `peers` | `[]` | Configured workstation & mobile beacon nodes (`id`, `name`, `role`, `node_id`, `host`, `notes`) |
 | `agent_mcp_enabled` | `true` | Master kill switch for embedded `/mcp` and `/api/v1/*` endpoints (`503` when `false`) |
-| `agent_mcp_port` | `18431` | Local HTTP port (overridable via `DESK_PRESENCE_MCP_PORT`) |
+| `agent_mcp_port` | `18431` | Local HTTP port (overridable via `DESK_PRESENCE_MCP_PORT`, which the elevated Windows service ignores) |
 | `agent_allow_lock` | `true` | Allow AI agents to lock the workstation via `presence_power_action` |
 | `agent_allow_unlock` | `false` | Opt-in gate for AI-triggered workstation unlock (also requires explicit `confirm: true`) |
 | `agent_unlock_requires_proximity` | `true` | Agent unlock additionally needs a fresh verified phone beacon at unlock range; set `false` only if you really want unlock without the phone nearby |

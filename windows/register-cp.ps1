@@ -4,8 +4,27 @@ $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $DllSrc = "$Root\publish\cp\DeskPresenceCP.dll"
 $DllDst = "C:\Windows\System32\DeskPresenceCP.dll"
 $Clsid = "{7B9E4301-7468-6973-6E65-73732E757303}"
+$SvcSrc = "$Root\publish\service"
+# The elevated logon task must only run code that standard users cannot replace, so the daemon is copied
+# out of the (user-writable) repo into %ProgramFiles%, which inherits the Administrators/SYSTEM-only write ACL.
+if (-not $env:ProgramFiles) { throw "ProgramFiles is not set." }
+$InstallDir = Join-Path $env:ProgramFiles "DeskPresence"
+$svcExe = Join-Path $InstallDir "DeskPresenceService.exe"
+
+if (-not (Test-Path "$SvcSrc\DeskPresenceService.exe")) { throw "$SvcSrc\DeskPresenceService.exe not found; run build.ps1 first." }
+if (-not (Test-Path $DllSrc)) { throw "$DllSrc not found; run build.ps1 first." }
+
+# Stop a running daemon first: its files are in use, and an old task may still point at the repo copy.
+Stop-ScheduledTask -TaskName "DeskPresence" -ErrorAction SilentlyContinue
+Stop-Process -Name "DeskPresenceService" -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 1200
 
 Copy-Item -Force $DllSrc $DllDst
+
+# Fresh copy each time, so no stale DLL from an older build stays next to the exe.
+if (Test-Path $InstallDir) { Remove-Item -Recurse -Force $InstallDir }
+New-Item -ItemType Directory -Path $InstallDir | Out-Null
+Copy-Item -Recurse -Force "$SvcSrc\*" $InstallDir
 
 $clsidKey = "HKLM:\SOFTWARE\Classes\CLSID\$Clsid"
 New-Item -Path "$clsidKey\InprocServer32" -Force | Out-Null
@@ -18,21 +37,22 @@ New-Item -Path $cpKey -Force | Out-Null
 Set-ItemProperty -Path $cpKey -Name "(default)" -Value "DeskPresence Credential Provider"
 
 # Sync shared secret into C:\ProgramData\DeskPresence (SYSTEM + Administrators ACL)
-& "$Root\publish\service\DeskPresenceService.exe" --sync-system-secret
+& $svcExe --sync-system-secret
+if ($LASTEXITCODE -ne 0) { throw "--sync-system-secret failed with exit code $LASTEXITCODE" }
 
-# Install elevated interactive Scheduled Task for DeskPresenceService (runs hidden at logon)
-$svcExe = "$Root\publish\service\DeskPresenceService.exe"
-$action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -Command `"& '$svcExe'`""
+# Install elevated interactive Scheduled Task for DeskPresenceService (runs hidden at logon).
+# The task starts the installed exe directly under a headless console host: no PowerShell host stays
+# resident for the daemon's lifetime, no console window appears, and no path is parsed by a shell.
+$conhost = Join-Path $env:SystemRoot "System32\conhost.exe"
+$action = New-ScheduledTaskAction -Execute $conhost -Argument "--headless `"$svcExe`"" -WorkingDirectory $InstallDir
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
 Register-ScheduledTask -TaskName "DeskPresence" -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
 
-Stop-ScheduledTask -TaskName "DeskPresence" -ErrorAction SilentlyContinue
-Stop-Process -Name "DeskPresenceService" -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 1200
 Start-ScheduledTask -TaskName "DeskPresence"
 
-Write-Host "Registered DeskPresenceCP.dll and started \DeskPresence scheduled task."
+Write-Host "Registered DeskPresenceCP.dll, installed the service to $InstallDir and started the \DeskPresence scheduled task."
 Write-Host "Windows Hello / PIN / Password remain completely untouched."
 Write-Host "Run '& `"$svcExe`" --set-unlock-password' locally once to enable hands-free Windows unlock."
+Write-Host "After rebuilding, re-run this script: the task only runs the copy in $InstallDir."
