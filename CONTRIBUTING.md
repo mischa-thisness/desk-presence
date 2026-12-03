@@ -42,7 +42,7 @@ exits with code `2` if given a production DLL. Never register the test DLL with 
 From a VS 2022 x64 Developer prompt:
 ```powershell
 New-Item -ItemType Directory -Force windows\publish\cp | Out-Null
-cl /nologo /O2 /MT /W3 /EHsc /std:c++20 /LD /DUNICODE /D_UNICODE /DDESKPRESENCE_CP_TEST_HOOKS windows\DeskPresenceCP\DeskPresenceCP.cpp /Fe:windows\publish\cp\DeskPresenceCP-test.dll /Fo:windows\publish\cp\DeskPresenceCP-test.obj /link /DEF:windows\DeskPresenceCP\DeskPresenceCP.def /IMPLIB:windows\publish\cp\DeskPresenceCP-test.lib advapi32.lib bcrypt.lib crypt32.lib ole32.lib secur32.lib shlwapi.lib user32.lib
+cl /nologo /O2 /MT /W4 /WX /sdl /guard:cf /EHsc /std:c++20 /LD /DUNICODE /D_UNICODE /DDESKPRESENCE_CP_TEST_HOOKS windows\DeskPresenceCP\DeskPresenceCP.cpp /Fe:windows\publish\cp\DeskPresenceCP-test.dll /Fo:windows\publish\cp\DeskPresenceCP-test.obj /link /guard:cf /CETCOMPAT /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /DEF:windows\DeskPresenceCP\DeskPresenceCP.def /IMPLIB:windows\publish\cp\DeskPresenceCP-test.lib advapi32.lib bcrypt.lib crypt32.lib ole32.lib secur32.lib shlwapi.lib user32.lib
 cl /nologo /O2 /MT /EHsc /std:c++20 /DUNICODE /D_UNICODE tests\windows\TestDeskPresenceCP.cpp /Fe:windows\publish\cp\TestDeskPresenceCP.exe /Fo:windows\publish\cp\TestDeskPresenceCP.obj /link advapi32.lib bcrypt.lib crypt32.lib ole32.lib shlwapi.lib
 .\windows\publish\cp\TestDeskPresenceCP.exe windows\publish\cp\DeskPresenceCP-test.dll
 ```

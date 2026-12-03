@@ -245,6 +245,7 @@ Optional hands-free unlock setup (zero PAM/authdb changes): grant `/Applications
 Requires Windows 11 (x64), [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) (10.0.100 or a later 10.0 feature band, pinned by `global.json`), and Visual Studio 2022 C++ Build Tools:
 ```powershell
 # 1) Build DeskPresenceService.exe + DeskPresenceCP.dll
+#    (optional: -SignCertThumbprint <thumbprint> [-TimestampServer <url>] Authenticode-signs both)
 powershell -ExecutionPolicy Bypass -File .\windows\build.ps1
 
 # 2) Run non-destructive self-test
