@@ -863,6 +863,10 @@ internal static class CredentialVault
     public static string CredPath => Path.Combine(ProgramDataDir, "cred.dpapi");
     public static string SystemSecretPath => Path.Combine(ProgramDataDir, "secret.hex");
     public static string CpLogPath => Path.Combine(ProgramDataDir, "cp.log");
+    /// <summary>Written by DeskPresenceCP.dll when LSA rejected the stored password (wrong or expired password, account
+    /// locked out or disabled). While it exists the provider refuses UNLOCK and the daemon only wakes the displays.
+    /// --set-unlock-password and --clear-unlock-password delete it.</summary>
+    public static string CredRejectedPath => Path.Combine(ProgramDataDir, "cred.rejected");
 
     private static readonly SecurityIdentifier SystemSid = new(WellKnownSidType.LocalSystemSid, null);
     private static readonly SecurityIdentifier AdminsSid = new(WellKnownSidType.BuiltinAdministratorsSid, null);
@@ -1259,6 +1263,56 @@ internal static class CredentialVault
     public static void ClearCredential()
     {
         if (File.Exists(CredPath)) File.Delete(CredPath);
+        ClearCredentialRejection();
+    }
+
+    /// <summary>
+    /// The NTSTATUS the Credential Provider recorded when LSA rejected the stored password ("0xC000006D/0xC000006A"),
+    /// or null when cred.rejected does not exist (or cannot be read, which only happens without elevation, where the
+    /// daemon never enters the password anyway).
+    /// </summary>
+    public static string? ReadCredentialRejection()
+    {
+        try
+        {
+            if (!File.Exists(CredRejectedPath)) return null;
+            using var fs = new FileStream(CredRejectedPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var buf = new byte[256];
+            int n = fs.Read(buf, 0, buf.Length);
+            return ParseCredentialRejection(Encoding.ASCII.GetString(buf, 0, n));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // The marker exists but is being written or replaced: still treat the credential as rejected.
+            return File.Exists(CredRejectedPath) ? "unknown" : null;
+        }
+    }
+
+    /// <summary>"status=0x... substatus=0x... time_ms=..." (cred.rejected) -> "0xSTATUS/0xSUBSTATUS"; "unknown" when the
+    /// line cannot be parsed, so a marker always counts as a rejection.</summary>
+    internal static string ParseCredentialRejection(string text)
+    {
+        static string? Field(string t, string name)
+        {
+            var m = System.Text.RegularExpressions.Regex.Match(t, $@"\b{name}=(0x[0-9A-Fa-f]{{8}})\b");
+            return m.Success ? m.Groups[1].Value.ToUpperInvariant().Replace("0X", "0x") : null;
+        }
+        string? status = Field(text, "status");
+        if (status == null) return "unknown";
+        string? sub = Field(text, "substatus");
+        return sub == null ? status : $"{status}/{sub}";
+    }
+
+    public static void ClearCredentialRejection()
+    {
+        if (File.Exists(CredRejectedPath)) File.Delete(CredRejectedPath);
+    }
+
+    /// <summary>"none" (no cred.dpapi), "rejected" (cred.rejected present) or "stored".</summary>
+    public static string CredentialState()
+    {
+        if (!HasCredential()) return "none";
+        return ReadCredentialRejection() != null ? "rejected" : "stored";
     }
 }
 
@@ -1873,6 +1927,18 @@ public static class Program
                && UnlockDenialReason(UnlockTrigger.Agent, phoneInUnlockRange: true, automationActive: true, agentAllowUnlock: true, agentUnlockRequiresProximity: true) == null
                && UnlockDenialReason(UnlockTrigger.Agent, phoneInUnlockRange: false, automationActive: true, agentAllowUnlock: true, agentUnlockRequiresProximity: false) == null,
             "Agent unlock needs the on-disk opt-in and, by default, proximity");
+        Expect(UnlockAttemptOutcome(stillLocked: true, attempt: 1, maxRetries: 3, "cp:OK_TRIGGERED", "0xC000006D/0xC000006A") == ("credential_rejected", true)
+               && UnlockAttemptOutcome(stillLocked: true, attempt: 1, maxRetries: 3, "cp:ERR_CRED_REJECTED", null) == ("credential_rejected", true),
+            "A rejected stored password stops unlock retries after the first failed logon");
+        Expect(UnlockAttemptOutcome(stillLocked: true, attempt: 1, maxRetries: 3, "cp:OK_TRIGGERED", null) == ("retry_pending_try1:cp:OK_TRIGGERED", false)
+               && UnlockAttemptOutcome(stillLocked: true, attempt: 3, maxRetries: 3, "cp_pipe_timeout_not_registered_or_not_locked", null).Outcome.StartsWith("still_locked_after_3_tries:")
+               && UnlockAttemptOutcome(stillLocked: false, attempt: 2, maxRetries: 3, "cp:OK_TRIGGERED", null) == ("unlocked_ok", false),
+            "Other failed unlock attempts keep their retry budget");
+        Expect(CredentialVault.ParseCredentialRejection("status=0xc000006d substatus=0xC000006A time_ms=1764000000000\n") == "0xC000006D/0xC000006A"
+               && CredentialVault.ParseCredentialRejection("status=0xC0000234 time_ms=1") == "0xC0000234"
+               && CredentialVault.ParseCredentialRejection("garbage") == "unknown"
+               && CredentialVault.ParseCredentialRejection("substatus=0xC000006A") == "unknown",
+            "cred.rejected parses to its NTSTATUS, and any marker counts as a rejection");
         Expect(SessionMayAutoUnlock(1, 1, Win32.WTS_SESSIONSTATE_LOCK)
                && SessionMayAutoUnlock(1, 1, Win32.WTS_SESSIONSTATE_UNKNOWN)
                && !SessionMayAutoUnlock(1, 1, Win32.WTS_SESSIONSTATE_UNLOCK)
@@ -2531,6 +2597,8 @@ public static class Program
         Console.WriteLine($"CP V2 registered & DLL:    {(cpReg ? "OK (true)" : "MISSING — run windows\\register-cp.ps1 as Administrator")}");
         Console.WriteLine($"DPAPI cred saved:          {CredentialVault.HasCredential()}");
         Console.WriteLine($"DPAPI cred decryptable:    {(dpapiOk ? $"OK ({dpapiInfo})" : $"FAIL ({dpapiInfo}) — run: DeskPresenceService.exe --set-unlock-password")}");
+        string? credRejection = CredentialVault.ReadCredentialRejection();
+        Console.WriteLine($"Stored password accepted:  {(credRejection == null ? "yes (no rejection recorded)" : $"NO — Windows rejected it ({credRejection}); auto-unlock stopped. Run: DeskPresenceService.exe --set-unlock-password")}");
         Console.WriteLine($"Workstation locked now:    {locked}");
         Console.WriteLine($"Default audio muted now:   {muted}");
 
@@ -2602,6 +2670,7 @@ public static class Program
         string? dataDirWarning = CredentialVault.EnsureProgramDataPermissions(SecretPath);
         if (dataDirWarning != null) Console.Error.WriteLine($"WARNING: {dataDirWarning}");
         CredentialVault.SaveEncryptedCredential(domain, user, pw, sid, _secret);
+        ResumeAfterRejectedCredential();
         Console.WriteLine($"Verified & saved DPAPI-encrypted unlock credential for {domain}\\{user} (SID {sid}) to {CredentialVault.CredPath}.");
         return 0;
     }
@@ -2633,8 +2702,17 @@ public static class Program
         string? dataDirWarning = CredentialVault.EnsureProgramDataPermissions(SecretPath);
         if (dataDirWarning != null) Console.Error.WriteLine($"WARNING: {dataDirWarning}");
         CredentialVault.SaveEncryptedCredential(domain, user, pw, sid, _secret);
+        ResumeAfterRejectedCredential();
         Console.WriteLine($"Verified via LogonUserW & saved DPAPI-encrypted unlock credential for {domain}\\{user} (SID {sid}).");
         return 0;
+    }
+
+    /// <summary>A freshly verified password replaces one Windows had rejected: delete cred.rejected so auto-unlock resumes.</summary>
+    private static void ResumeAfterRejectedCredential()
+    {
+        if (CredentialVault.ReadCredentialRejection() == null) return;
+        CredentialVault.ClearCredentialRejection();
+        Console.WriteLine("The previously stored password had been rejected by Windows; auto-unlock is enabled again.");
     }
 
     /// <summary>
@@ -3561,6 +3639,18 @@ public static class Program
         return sinceUnlockedSec >= 0.0 && sinceUnlockedSec <= window;
     }
 
+    /// <summary>
+    /// Outcome of an attempt that sent UNLOCK with the stored password, and whether to stop retrying for this lock.
+    /// A rejected stored password (cred.rejected, or the provider refusing with ERR_CRED_REJECTED) stops at once:
+    /// every retry would be one more failed logon toward the account-lockout threshold.
+    /// </summary>
+    internal static (string Outcome, bool Stop) UnlockAttemptOutcome(bool stillLocked, int attempt, int maxRetries, string pipeRes, string? credentialRejection)
+    {
+        if (!stillLocked) return ("unlocked_ok", false);
+        if (credentialRejection != null || pipeRes == "cp:ERR_CRED_REJECTED") return ("credential_rejected", true);
+        return (attempt >= maxRetries ? $"still_locked_after_{attempt}_tries:{pipeRes}" : $"retry_pending_try{attempt}:{pipeRes}", false);
+    }
+
     /// <summary>Single policy for every UNLOCK: returns null when allowed, otherwise the denial reason.</summary>
     internal static string? UnlockDenialReason(UnlockTrigger trigger, bool phoneInUnlockRange, bool automationActive, bool agentAllowUnlock, bool agentUnlockRequiresProximity, bool phoneUnlockRequirementMet = true)
     {
@@ -3846,7 +3936,9 @@ public static class Program
     {
         public double IdleSeconds() => Win32.GetIdleSeconds();
         public bool DisplaysAsleep() => (_powerMonitor?.DisplayState ?? 1) == 0;
-        public bool HasUnlockCredential() => CredentialVault.HasCredential() && _secret.Length == 32;
+        // A stored password that LSA rejected (cred.rejected) is never entered again: walk-back becomes wake-only.
+        public bool HasUnlockCredential() => CredentialVault.HasCredential() && _secret.Length == 32
+                                             && CredentialVault.ReadCredentialRejection() == null;
         public bool SessionIsLockedConsole() => Win32.SessionIsLockedConsole();
     }
 
@@ -3941,21 +4033,30 @@ public static class Program
                     stillLocked = Win32.IsWorkstationLocked();
                     if (!stillLocked) break;
                 }
+                string? rejection = CredentialVault.ReadCredentialRejection();
+                // The provider submitted the password: give LSA's answer (ReportResult -> cred.rejected) a little longer
+                // to arrive, so a rejected password is never retried.
+                for (int i = 0; i < 8 && stillLocked && rejection == null && pipeRes == "cp:OK_TRIGGERED"; i++)
+                {
+                    await Task.Delay(250);
+                    stillLocked = Win32.IsWorkstationLocked();
+                    rejection = CredentialVault.ReadCredentialRejection();
+                }
                 string lastCpLog = CredentialVault.ReadLastCpLogLine();
                 lock (Sync)
                 {
                     _sm.FinishUnlockAttempt(DateTime.UtcNow, unlocked: !stillLocked, _config);
                     _lastUnlockDetail = $"{pipeRes} (try={attemptNum}, cpLog={lastCpLog})";
-                    if (!stillLocked)
+                    var (outcome, stop) = UnlockAttemptOutcome(stillLocked, attemptNum, _config.UnlockMaxRetries, pipeRes, rejection);
+                    _lastUnlockOutcome = outcome;
+                    if (!stillLocked) _screenLocked = false;
+                    if (stop)
                     {
-                        _lastUnlockOutcome = "unlocked_ok";
-                        _screenLocked = false;
-                    }
-                    else
-                    {
-                        _lastUnlockOutcome = attemptNum >= _config.UnlockMaxRetries
-                            ? $"still_locked_after_{attemptNum}_tries:{pipeRes}"
-                            : $"retry_pending_try{attemptNum}:{pipeRes}";
+                        // Retrying a rejected password only adds failed logons (account lockout). Stop for this lock;
+                        // later walk-backs only wake the displays until --set-unlock-password stores the current one.
+                        _sm.GiveUpUnlock(_config);
+                        _lastEvent = $"unlock_credential_rejected:{rejection ?? "cp_refused"}";
+                        AppendEventLog(_lastEvent);
                     }
                     WriteStatus();
                 }
@@ -3965,9 +4066,12 @@ public static class Program
         {
             var secretCopy = _secret.Length == 32 ? (byte[])_secret.Clone() : Array.Empty<byte>();
             _sm.GiveUpUnlock(_config);
-            _lastUnlockOutcome = CredentialVault.HasCredential()
-                ? "auto_unlock_disabled"
-                : "wake_only_no_dpapi_cred";
+            _lastUnlockOutcome = CredentialVault.CredentialState() switch
+            {
+                "rejected" => "credential_rejected",
+                "stored" => "auto_unlock_disabled",
+                _ => "wake_only_no_dpapi_cred"
+            };
             _lastUnlockDetail = _lastUnlockOutcome;
             if (secretCopy.Length == 32)
             {
@@ -4352,6 +4456,7 @@ public static class Program
                 ["idle_sec"] = double.IsFinite(idleSec) ? Math.Round(idleSec, 1) : -1,
                 ["cp_registered"] = CredentialVault.IsCredentialProviderRegistered(),
                 ["dpapi_credential_saved"] = CredentialVault.HasCredential(),
+                ["credential_state"] = CredentialVault.CredentialState(),
                 ["walk_away_lock_enabled"] = _config.WalkAwayLockEnabled,
                 ["walk_back_wake_enabled"] = _config.WalkBackWakeEnabled,
                 ["walk_back_auto_unlock_enabled"] = _config.WalkBackAutoUnlockEnabled,
@@ -5006,6 +5111,7 @@ public static class Program
         {
             bool cpReg = CredentialVault.IsCredentialProviderRegistered();
             var (dpapiOk, dpapiInfo) = CredentialVault.VerifyDecryptable(_secret);
+            string credentialState = CredentialVault.CredentialState();
             var issues = new JsonArray();
             if (_secret.Length != 32) issues.Add("missing_or_invalid_secret_hex");
             if (!File.Exists(CredentialVault.SystemSecretPath)) issues.Add("missing_programdata_system_secret");
@@ -5014,6 +5120,7 @@ public static class Program
             if (!_scanningActive && !_selfTestMode) issues.Add("ble_scanner_inactive");
             if (_config.LockRssiDbm >= _config.UnlockRssiDbm) issues.Add("invalid_rssi_hysteresis");
             if (_configParseError != null) issues.Add("config_parse_error");
+            if (credentialState == "rejected") issues.Add("stored_credential_rejected");
 
             var obj = new JsonObject
             {
@@ -5033,6 +5140,10 @@ public static class Program
                     ["dpapi_credential_decryptable"] = dpapiOk,
                     // Only an error code over the API; the account name and SID stay in the local --diagnose output.
                     ["dpapi_info"] = dpapiOk ? "ok" : dpapiInfo,
+                    // "rejected": Windows refused the stored password (changed, expired or locked out); auto-unlock is
+                    // stopped until the user runs --set-unlock-password.
+                    ["credential_state"] = credentialState,
+                    ["credential_rejected_status"] = credentialState == "rejected" ? CredentialVault.ReadCredentialRejection() ?? "" : "",
                     ["workstation_locked"] = Win32.IsWorkstationLocked(),
                     ["default_audio_muted"] = WinAudioControl.IsDefaultOutputMuted(),
                     ["config_exists"] = File.Exists(ConfigPath),
@@ -5078,6 +5189,7 @@ public static class Program
             idle_sec = double.IsFinite(idleSec) ? Math.Round(idleSec, 1) : -1,
             cp_registered = CredentialVault.IsCredentialProviderRegistered(),
             dpapi_credential_saved = CredentialVault.HasCredential(),
+            credential_state = CredentialVault.CredentialState(),
             walk_away_lock_enabled = _config.WalkAwayLockEnabled,
             walk_back_wake_enabled = _config.WalkBackWakeEnabled,
             walk_back_auto_unlock_enabled = _config.WalkBackAutoUnlockEnabled,

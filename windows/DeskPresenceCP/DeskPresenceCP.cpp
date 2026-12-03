@@ -9,6 +9,8 @@
 // Every command is bound to LogonUI's own session: the pipe name carries the session id,
 // the client must run in that session, the session must be the active console session,
 // and an UNLOCK tile is only offered when that session belongs to the stored user.
+// A stored password that LSA rejects (changed password, lockout) is recorded in cred.rejected
+// and never submitted again until the user stores the current one.
 
 #define WIN32_LEAN_AND_MEAN
 #define SECURITY_WIN32
@@ -69,6 +71,7 @@ struct CpPaths {
     std::wstring pipeName;
     std::wstring secretPath;
     std::wstring credPath;
+    std::wstring rejectedPath;
     std::wstring logPath;
 };
 
@@ -104,6 +107,7 @@ static const CpPaths& Paths() {
         p.pipeName   = std::wstring(kPipePrefix) + pipeLeaf;
         p.secretPath = dataDir + L"\\secret.hex";
         p.credPath   = dataDir + L"\\cred.dpapi";
+        p.rejectedPath = dataDir + L"\\cred.rejected";
         p.logPath    = dataDir + L"\\cp.log";
         return p;
     }();
@@ -421,6 +425,65 @@ static bool LoadAndDecryptCred(const std::vector<uint8_t>& secret, DecryptedCred
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Rejected stored credential (cred.rejected). When LSA refuses the stored password (it was changed, the
+// account is locked out, ...), ReportResult writes this marker next to cred.dpapi. While it exists the
+// provider answers UNLOCK with ERR_CRED_REJECTED and never submits the stale password again, and the daemon
+// stops sending UNLOCK. --set-unlock-password (and --clear-unlock-password) delete it.
+// ---------------------------------------------------------------------------
+
+// NTSTATUS values (ntstatus.h clashes with windows.h, so they are spelled out) after which retrying the same
+// stored password can only add failed logons: a wrong or expired password, or an account that cannot sign in.
+static bool IsStoredCredentialRejection(NTSTATUS status, NTSTATUS substatus) {
+    const uint32_t s = static_cast<uint32_t>(status);
+    const uint32_t sub = static_cast<uint32_t>(substatus);
+    switch (s) {
+    case 0xC000006Du: // STATUS_LOGON_FAILURE (unknown user name or bad password)
+    case 0xC000006Au: // STATUS_WRONG_PASSWORD
+    case 0xC0000234u: // STATUS_ACCOUNT_LOCKED_OUT
+    case 0xC0000071u: // STATUS_PASSWORD_EXPIRED
+    case 0xC0000224u: // STATUS_PASSWORD_MUST_CHANGE
+    case 0xC0000072u: // STATUS_ACCOUNT_DISABLED
+    case 0xC0000193u: // STATUS_ACCOUNT_EXPIRED
+        return true;
+    case 0xC000006Eu: // STATUS_ACCOUNT_RESTRICTION: the substatus says which restriction
+        return sub == 0xC000006Au || sub == 0xC0000071u || sub == 0xC0000224u
+            || sub == 0xC0000072u || sub == 0xC0000193u;
+    default:
+        return false;
+    }
+}
+
+static bool StoredCredentialRejected() {
+    return GetFileAttributesW(Paths().rejectedPath.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+// One line, no account data: "status=0x... substatus=0x... time_ms=<unix ms>". The daemon reads it back for
+// presence_status / diagnostics.
+static void WriteStoredCredentialRejected(NTSTATUS status, NTSTATUS substatus) {
+    FILETIME ft{};
+    GetSystemTimeAsFileTime(&ft);
+    const ULONGLONG ticks = (static_cast<ULONGLONG>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    const ULONGLONG unixMs = ticks >= 116444736000000000ULL ? (ticks - 116444736000000000ULL) / 10000ULL : 0;
+    char line[128]{};
+    int len = _snprintf_s(line, sizeof(line), _TRUNCATE, "status=0x%08lX substatus=0x%08lX time_ms=%llu\n",
+        static_cast<unsigned long>(status), static_cast<unsigned long>(substatus), unixMs);
+    if (len <= 0) return;
+    HANDLE h = CreateFileW(Paths().rejectedPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        LogCp("cred.rejected could not be written: err=%lu", GetLastError());
+        return;
+    }
+    DWORD written = 0;
+    WriteFile(h, line, static_cast<DWORD>(len), &written, nullptr);
+    CloseHandle(h);
+}
+
+static const wchar_t* kCredRejectedStatusText =
+    L"DeskPresence: the stored Windows password was rejected. Sign in, then run "
+    L"DeskPresenceService.exe --set-unlock-password to store the current password.";
+
 static std::wstring LookupUserSidByName(const std::wstring& domain, const std::wstring& username) {
     std::wstring query = (!domain.empty() && domain != L".") ? (domain + L"\\" + username) : username;
     DWORD cbSid = 0, cchDom = 0;
@@ -590,12 +653,26 @@ static const CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR kFieldDescriptors[FID_NUM_FIEL
     { FID_SUBTITLE, CPFT_SMALL_TEXT, const_cast<LPWSTR>(L"Unlocking via BLE proximity beacon..."), {} }
 };
 
+class DeskCredential;
+
+// Lets a credential tell its provider that its logon failed, so the provider drops the spent tile and
+// LogonUI re-enumerates (no empty auto-logon tile is left selected). The provider detaches itself before it
+// releases the credential, so the pointer never outlives the provider.
+struct ICredentialOwner {
+    virtual void OnCredentialLogonFailed(DeskCredential* cred) = 0;
+protected:
+    ~ICredentialOwner() = default;
+};
+
 class DeskCredential final : public ICredentialProviderCredential2 {
 public:
-    DeskCredential(const DecryptedCred& cred, const std::wstring& userSid, CREDENTIAL_PROVIDER_USAGE_SCENARIO usage)
-        : m_ref(1), m_cred(cred), m_userSid(userSid), m_usage(usage) {
+    DeskCredential(const DecryptedCred& cred, const std::wstring& userSid, CREDENTIAL_PROVIDER_USAGE_SCENARIO usage,
+                   ICredentialOwner* owner)
+        : m_ref(1), m_cred(cred), m_userSid(userSid), m_usage(usage), m_owner(owner) {
         DllAddRef();
     }
+
+    void DetachOwner() { m_owner.store(nullptr); }
     ~DeskCredential() {
         m_cred.Clear();
         DllRelease();
@@ -700,6 +777,23 @@ public:
         *pcpsiOptionalStatusIcon = CPSI_NONE;
         LogCp("DeskCredential::ReportResult: status=0x%08lX substatus=0x%08lX",
             static_cast<unsigned long>(ntsStatus), static_cast<unsigned long>(ntsSubstatus));
+        if (static_cast<LONG>(ntsStatus) >= 0) return S_OK; // NT_SUCCESS: signed in
+
+        m_cred.Clear();
+        if (IsStoredCredentialRejection(ntsStatus, ntsSubstatus)) {
+            // Never submit this password again until the user stores the current one.
+            WriteStoredCredentialRejected(ntsStatus, ntsSubstatus);
+            LogCp("DeskCredential::ReportResult: stored credential rejected; cred.rejected written, auto-unlock stopped");
+            if (SUCCEEDED(SHStrDupW(kCredRejectedStatusText, ppwszOptionalStatusText))) {
+                *pcpsiOptionalStatusIcon = CPSI_WARNING;
+            }
+        }
+        // The tile is spent either way: let the provider drop it.
+        if (ICredentialOwner* owner = m_owner.exchange(nullptr)) {
+            AddRef();
+            owner->OnCredentialLogonFailed(this);
+            Release();
+        }
         return S_OK;
     }
 
@@ -721,13 +815,14 @@ private:
     DecryptedCred m_cred;
     std::wstring m_userSid;
     CREDENTIAL_PROVIDER_USAGE_SCENARIO m_usage;
+    std::atomic<ICredentialOwner*> m_owner;
 };
 
 // ---------------------------------------------------------------------------
 // ICredentialProvider + ICredentialProviderSetUserArray Implementation (V2)
 // ---------------------------------------------------------------------------
 
-class DeskProvider final : public ICredentialProvider, public ICredentialProviderSetUserArray {
+class DeskProvider final : public ICredentialProvider, public ICredentialProviderSetUserArray, public ICredentialOwner {
 public:
     DeskProvider() : m_ref(1) { DllAddRef(); }
     ~DeskProvider() {
@@ -858,6 +953,26 @@ public:
         return m_pendingCred->QueryInterface(__uuidof(ICredentialProviderCredential), reinterpret_cast<void**>(ppcpc));
     }
 
+    // ICredentialOwner: the pending tile's logon failed. Drop it and have LogonUI re-enumerate (0 tiles), so
+    // a spent auto-logon tile is not left selected on the lock screen.
+    void OnCredentialLogonFailed(DeskCredential* cred) override {
+        ICredentialProviderEvents* events = nullptr;
+        UINT_PTR ctx = 0;
+        {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            if (m_pendingCred != cred) return;
+            ReleasePendingCredLocked();
+            events = m_pEvents;
+            if (events) events->AddRef();
+            ctx = m_upAdviseContext;
+        }
+        LogCp("OnCredentialLogonFailed: tile dropped");
+        if (events) {
+            events->CredentialsChanged(ctx);
+            events->Release();
+        }
+    }
+
 private:
     // The tile is always bound to the stored user's SID. When LogonUI supplied a user array
     // that does not list that user, no tile is offered (never another user's tile).
@@ -875,7 +990,11 @@ private:
         ReleasePendingCredLocked();
     }
     void ReleasePendingCredLocked() {
-        if (m_pendingCred) { m_pendingCred->Release(); m_pendingCred = nullptr; }
+        if (m_pendingCred) {
+            m_pendingCred->DetachOwner();
+            m_pendingCred->Release();
+            m_pendingCred = nullptr;
+        }
     }
 
     // Pipe thread lifetime. The thread holds a reference on this provider and a loader reference on
@@ -1149,7 +1268,10 @@ private:
                 reply = "OK_SLEPT\n";
             } else if (verb == "UNLOCK") {
                 DecryptedCred cred;
-                if (!LoadAndDecryptCred(secret, cred)) {
+                if (StoredCredentialRejected()) {
+                    LogCp("Pipe UNLOCK: ERR_CRED_REJECTED (stored password was rejected; run --set-unlock-password)");
+                    reply = "ERR_CRED_REJECTED\n";
+                } else if (!LoadAndDecryptCred(secret, cred)) {
                     LogCp("Pipe UNLOCK: ERR_NO_CRED");
                     reply = "ERR_NO_CRED\n";
                 } else {
@@ -1192,7 +1314,7 @@ private:
                             targetSid = ResolveTargetSidLocked(credSid);
                             ReleasePendingCredLocked();
                             if (!targetSid.empty() && !stopping) {
-                                m_pendingCred = new DeskCredential(cred, targetSid, m_usage);
+                                m_pendingCred = new DeskCredential(cred, targetSid, m_usage, this);
                                 events = m_pEvents;
                                 if (events) events->AddRef();
                                 ctx = m_upAdviseContext;

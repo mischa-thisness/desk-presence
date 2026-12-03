@@ -328,7 +328,7 @@ static bool CreatePrivateTestDir() {
 
 static void CleanupTestDir() {
     if (g_testDir.empty()) return;
-    for (const wchar_t* name : { L"secret.hex", L"cred.dpapi", L"cp.log" }) {
+    for (const wchar_t* name : { L"secret.hex", L"cred.dpapi", L"cred.rejected", L"cp.log" }) {
         DeleteFileW((g_testDir + L"\\" + name).c_str());
     }
     RemoveDirectoryW(g_testDir.c_str());
@@ -544,7 +544,71 @@ int wmain(int argc, wchar_t** argv) {
     Expect(FAILED(pCred2->GetSerialization(&cpgsr, &cpcs2, &optText, &optIcon)),
            "Second GetSerialization fails (single-use credential wiped)");
 
-    Expect(SUCCEEDED(pCred2->ReportResult(0, 0, &optText, &optIcon)), "ReportResult logs status cleanly");
+    Expect(SUCCEEDED(pCred2->ReportResult(0, 0, &optText, &optIcon)) && optText == nullptr && optIcon == CPSI_NONE,
+           "ReportResult logs a successful logon cleanly (no status text)");
+
+    // A failed logon: trigger a fresh tile, serialize it, then report `status`/`substatus` from LSA.
+    // Returns the ReportResult status text (caller frees) and icon.
+    const std::wstring rejectedPath = g_testDir + L"\\cred.rejected";
+    auto failLogon = [&](NTSTATUS status, NTSTATUS substatus, CREDENTIAL_PROVIDER_STATUS_ICON& iconOut,
+                         long& changedAfterFailure) -> PWSTR {
+        PWSTR text = nullptr;
+        iconOut = CPSI_NONE;
+        changedAfterFailure = -1;
+        if (SendCommand(pipeKey, "UNLOCK") != "OK_TRIGGERED") return nullptr;
+        ICredentialProviderCredential* c = nullptr;
+        if (FAILED(pProv->GetCredentialAt(0, &c)) || !c) return nullptr;
+        CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESPONSE r = CPGSR_NO_CREDENTIAL_NOT_FINISHED;
+        CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION s{};
+        PWSTR t = nullptr;
+        CREDENTIAL_PROVIDER_STATUS_ICON i = CPSI_NONE;
+        if (SUCCEEDED(c->GetSerialization(&r, &s, &t, &i)) && s.rgbSerialization) {
+            SecureZeroMemory(s.rgbSerialization, s.cbSerialization);
+            CoTaskMemFree(s.rgbSerialization);
+        }
+        const long before = mockEvents->ChangedCount();
+        c->ReportResult(status, substatus, &text, &iconOut);
+        changedAfterFailure = mockEvents->ChangedCount() - before;
+        c->Release();
+        return text;
+    };
+
+    // A failure that is not about the password (no logon server): the tile is dropped, nothing is marked.
+    {
+        CREDENTIAL_PROVIDER_STATUS_ICON icon = CPSI_NONE;
+        long changed = 0;
+        PWSTR text = failLogon(static_cast<NTSTATUS>(0xC000005E) /* STATUS_NO_LOGON_SERVERS */, 0, icon, changed);
+        Expect(text == nullptr && icon == CPSI_NONE && GetFileAttributesW(rejectedPath.c_str()) == INVALID_FILE_ATTRIBUTES,
+               "ReportResult(STATUS_NO_LOGON_SERVERS) does not mark the stored credential rejected");
+        if (text) CoTaskMemFree(text);
+        Expect(changed == 1 && SUCCEEDED(pProv->GetCredentialCount(&cnt, &defIdx, &autoLogon)) && cnt == 0 && autoLogon == FALSE,
+               "A failed logon drops the spent tile and re-enumerates (no dead auto-logon tile)");
+    }
+
+    // The stored password was rejected (changed password): marker written, status text shown, no more UNLOCK.
+    {
+        CREDENTIAL_PROVIDER_STATUS_ICON icon = CPSI_NONE;
+        long changed = 0;
+        PWSTR text = failLogon(static_cast<NTSTATUS>(0xC000006D) /* STATUS_LOGON_FAILURE */,
+                               static_cast<NTSTATUS>(0xC000006A) /* STATUS_WRONG_PASSWORD */, icon, changed);
+        Expect(text != nullptr && std::wstring(text).find(L"--set-unlock-password") != std::wstring::npos && icon == CPSI_WARNING,
+               "ReportResult(STATUS_LOGON_FAILURE) tells the user to run --set-unlock-password");
+        if (text) CoTaskMemFree(text);
+        std::ifstream mf(rejectedPath.c_str());
+        std::string marker((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
+        mf.close();
+        Expect(marker.rfind("status=0xC000006D substatus=0xC000006A time_ms=", 0) == 0,
+               "Rejected logon writes cred.rejected with the NTSTATUS and time");
+        Expect(changed == 1 && SUCCEEDED(pProv->GetCredentialCount(&cnt, &defIdx, &autoLogon)) && cnt == 0,
+               "Rejected logon drops the tile");
+        const long before = mockEvents->ChangedCount();
+        Expect(SendCommand(pipeKey, "UNLOCK") == "ERR_CRED_REJECTED" && mockEvents->ChangedCount() == before
+               && SUCCEEDED(pProv->GetCredentialCount(&cnt, &defIdx, &autoLogon)) && cnt == 0,
+               "UNLOCK is refused while cred.rejected exists (ERR_CRED_REJECTED, no tile)");
+        Expect(SendCommand(pipeKey, "WAKE") == "OK_WOKEN", "WAKE still works while the stored credential is rejected");
+        Expect(DeleteFileW(rejectedPath.c_str()) != FALSE, "cred.rejected removed (as --set-unlock-password does)");
+        Expect(SendCommand(pipeKey, "UNLOCK") == "OK_TRIGGERED", "UNLOCK works again once cred.rejected is gone");
+    }
 
     // Verify cp.log exists and NEVER contains plaintext password
     {
