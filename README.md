@@ -215,13 +215,14 @@ On Windows without OpenSSL, use PowerShell 7 and write the file as ASCII (a `>` 
 Place the identical `secret.hex` on each participating node:
 - **macOS (`mac-workstation`):** `~/.config/desk-presence/secret.hex` (`chmod 600`; the daemon removes group/other permissions before reading it and refuses a key file owned by another account)
 - **Windows 11 (`win-workstation`):** `%USERPROFILE%\.config\desk-presence\secret.hex` (and synced to `C:\ProgramData\DeskPresence\secret.hex` via `--sync-system-secret` with `SYSTEM` + `Administrators` ACL)
-- **Android (`phone-beacon`):** Stage temporarily to `/sdcard/Android/data/us.thisness.deskbeacon/files/.seed_secret.hex` — `DeskBeaconService` automatically ingests it into credential-encrypted private storage (`0600`) and deletes the staged file. The app is not direct-boot aware: after a reboot it starts advertising only once the phone has been unlocked.
+- **Android (`phone-beacon`):** Stage temporarily to `/sdcard/Android/data/us.thisness.deskbeacon/files/.seed_secret.hex` — `DeskBeaconService` ingests it into credential-encrypted private storage (`0600`) as soon as the file is closed (and on its 5 s tick as a fallback), then overwrites and deletes the staged file. Keep the phone unlocked and the app running while you push it, so the key does not wait in external storage. The app is not direct-boot aware: after a reboot it starts advertising only once the phone has been unlocked.
 
 ### 2. Build & Install Per Platform
 
 #### Android (`phone-beacon`)
-Requires Android SDK (API 33+ platform & `build-tools`) + JDK 17/21 + `adb`:
+Requires Android SDK (API 33+ platform & `build-tools`) + JDK 17/21 + `adb`. `build.sh` signs with `~/.config/desk-presence/deskbeacon-release.keystore` (override with `DESKBEACON_KEYSTORE`) and needs its password in `DESKBEACON_KEYSTORE_PASS`; there is no built-in default, and the password reaches `keytool`/`apksigner` through the environment, not their command lines. The first build creates the keystore with the password you set. A keystore created by an earlier build uses the old built-in default (see `git log -p android/build.sh`): either export that value, or change it once with `keytool -storepasswd -keystore <keystore>` and `keytool -keypasswd -alias deskbeacon -keystore <keystore>` (the signing key stays the same, so `adb install -r` keeps working).
 ```zsh
+read -rs "DESKBEACON_KEYSTORE_PASS?Keystore password: " && export DESKBEACON_KEYSTORE_PASS
 ./android/build.sh
 adb install -r -g android/dist/DeskBeacon.apk
 # -g grants the runtime permissions (Nearby devices + notifications). Without it, open the app
@@ -233,7 +234,7 @@ adb shell pm grant us.thisness.deskbeacon android.permission.WRITE_SECURE_SETTIN
 # "Enable re-lock when lifted off the dock" button does the same on the phone.
 adb shell dpm set-active-admin us.thisness.deskbeacon/.DeskAdminReceiver
 ```
-DeskBeacon `config.json` keys (`/sdcard/Android/data/us.thisness.deskbeacon/files/config.json`): `extendedTimeoutMs` (default `86400000`, clamped to 60 s–24 h), `normalTimeoutMs` (only used when the phone's own lock-after-timeout could not be recorded; default `5000`, max `1800000`), `relockAfterDockedSleep` (default `true`), `forceLockOnUndock` (default `false`). Manual test plan for the dock → lift → power-button path: `tests/android/dock-relock.md`.
+DeskBeacon `config.json` keys (`/sdcard/Android/data/us.thisness.deskbeacon/files/config.json`): `extendedTimeoutMs` (default `86400000`, clamped to 60 s–24 h), `normalTimeoutMs` (only used when the phone's own lock-after-timeout could not be recorded; default `5000`, max `1800000`), `relockAfterDockedSleep` (default `true`), `forceLockOnUndock` (default `false`), `dockUnlockRssiDbm` (default `-78`, clamped to -100…-30), `peerStaleMs` (default `20000`, 2–120 s), `trickleHysteresisMs` (default `300000`, max 30 min). Files over 64 KiB are ignored. Manual test plan for the dock → lift → power-button path: `tests/android/dock-relock.md`.
 Long-press the home screen → **Widgets** → **DeskBeacon** → drag **Desk Sleep** onto the home screen (or add the **Desk Sleep** Quick Settings tile).
 
 #### macOS (`mac-workstation`)

@@ -55,6 +55,7 @@ desk-presence --self-test
 
 ### Android (API 33+ SDK + JDK 17/21)
 ```zsh
+export DESKBEACON_KEYSTORE_PASS=...   # signing keystore password; no default (see README)
 ./android/build.sh
 ```
 

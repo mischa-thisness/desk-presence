@@ -47,15 +47,27 @@ cp "$BUILD/unsigned-unaligned.apk" "$BUILD/with-dex.apk"
 zipalign -f 4 "$BUILD/with-dex.apk" "$BUILD/aligned.apk"
 
 KEYSTORE="${DESKBEACON_KEYSTORE:-$HOME/.config/desk-presence/deskbeacon-release.keystore}"
-KEYSTORE_PASS="${DESKBEACON_KEYSTORE_PASS:-deskbeacon-local}"
+# No built-in default: the password protects the APK signing key. It reaches keytool and
+# apksigner through the environment, never on their command lines.
+if [ -z "${DESKBEACON_KEYSTORE_PASS:-}" ]; then
+  echo "Error: set DESKBEACON_KEYSTORE_PASS to the signing keystore password." >&2
+  if [ -f "$KEYSTORE" ]; then
+    echo "  $KEYSTORE already exists: use the password it was created with" >&2
+    echo "  (keystores made by earlier builds use the old built-in default; see README, Android)." >&2
+  else
+    echo "  A new keystore is created at $KEYSTORE with that password." >&2
+  fi
+  exit 1
+fi
+export DESKBEACON_KEYSTORE_PASS
 mkdir -p "$(dirname "$KEYSTORE")"
 if [ ! -f "$KEYSTORE" ]; then
   keytool -genkeypair -v \
     -keystore "$KEYSTORE" \
     -alias deskbeacon \
     -keyalg RSA -keysize 2048 -validity 10000 \
-    -storepass "$KEYSTORE_PASS" \
-    -keypass "$KEYSTORE_PASS" \
+    -storepass:env DESKBEACON_KEYSTORE_PASS \
+    -keypass:env DESKBEACON_KEYSTORE_PASS \
     -dname "CN=DeskBeacon, O=DeskPresence, C=US" >/dev/null 2>&1
   chmod 600 "$KEYSTORE"
 fi
@@ -64,8 +76,8 @@ echo "==> Signing APK (apksigner)"
 apksigner sign \
   --ks "$KEYSTORE" \
   --ks-key-alias deskbeacon \
-  --ks-pass "pass:$KEYSTORE_PASS" \
-  --key-pass "pass:$KEYSTORE_PASS" \
+  --ks-pass env:DESKBEACON_KEYSTORE_PASS \
+  --key-pass env:DESKBEACON_KEYSTORE_PASS \
   --out "$ROOT/dist/DeskBeacon.apk" \
   "$BUILD/aligned.apk"
 

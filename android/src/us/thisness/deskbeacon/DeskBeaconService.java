@@ -34,6 +34,7 @@ import android.hardware.SensorManager;
 import android.hardware.TriggerEvent;
 import android.hardware.TriggerEventListener;
 import android.os.BatteryManager;
+import android.os.FileObserver;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -46,6 +47,7 @@ import org.json.JSONObject;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Locale;
@@ -70,6 +72,12 @@ public class DeskBeaconService extends Service {
     // lock with the extended value, and writing the short timeout back does not re-arm it.
     private static final String KEY_EXT_SLEPT_UNLOCKED = "lock_ext_slept_unlocked";
     private static final int MIN_EXTENDED_TIMEOUT_MS = 60_000;
+
+    // Files in app-specific external storage can be written by anyone with adb/MTP access: bound them.
+    private static final String SEED_FILE_NAME = ".seed_secret.hex";
+    private static final int MAX_CONFIG_BYTES = 64 * 1024;
+    private static final int MAX_SEED_BYTES = 256;
+    private static final int MAX_NODE_NAME_CHARS = 64;
 
     private static final String SETTING_LOCK_AFTER_TIMEOUT = "lock_screen_lock_after_timeout";
     private static final int DEFAULT_EXTENDED_TIMEOUT_MS = 86_400_000;
@@ -216,6 +224,7 @@ public class DeskBeaconService extends Service {
     private ComponentName adminComponent;
     private SensorManager sensorManager;
     private Sensor sigMotionSensor;
+    private FileObserver seedObserver;
 
     private final TriggerEventListener sigMotionListener = new TriggerEventListener() {
         @Override
@@ -374,6 +383,7 @@ public class DeskBeaconService extends Service {
         migrateSecretFromDeviceProtectedStorage();
         loadSecret();
         loadConfig();
+        startSeedObserver();
         recoverLeftoverDockUnlock();
         registerReceivers();
         pollBatterySticky();
@@ -465,6 +475,10 @@ public class DeskBeaconService extends Service {
     @Override
     public void onDestroy() {
         handler.removeCallbacks(periodicTick);
+        if (seedObserver != null) {
+            seedObserver.stopWatching();
+            seedObserver = null;
+        }
         if (startupFailed) {
             super.onDestroy();
             return;
@@ -540,13 +554,54 @@ public class DeskBeaconService extends Service {
         }
     }
 
+    /**
+     * The staged seed is ingested as soon as it is written (instead of on the next 5 s tick) so the key
+     * spends as little time as possible in external storage. The tick still ingests it as a fallback.
+     */
+    private void startSeedObserver() {
+        File extDir = getExternalFilesDir(null);
+        if (extDir == null || seedObserver != null) return;
+        seedObserver = new FileObserver(extDir, FileObserver.CLOSE_WRITE | FileObserver.MOVED_TO) {
+            @Override
+            public void onEvent(int event, String path) {
+                if (!SEED_FILE_NAME.equals(path)) return;
+                handler.post(() -> {
+                    if (startupFailed) return;
+                    byte[] before = secretKey;
+                    ingestSeedSecretIfPresent();
+                    if (secretKey != null && secretKey != before) {
+                        if ("missing_secret".equals(lastError) || "invalid_secret_length".equals(lastError)) lastError = "";
+                        if (!advertisingActive) startAdvertising();
+                        ensureScanning(true);
+                        refreshAdvertisement(true);
+                        writeStatusJson();
+                        updateNotification();
+                    }
+                });
+            }
+        };
+        seedObserver.startWatching();
+    }
+
+    /** Reads a small file, refusing anything larger than maxBytes (files here may be attacker-sized). */
+    private static byte[] readBounded(File f, int maxBytes) throws IOException {
+        if (f.length() > maxBytes) {
+            throw new IOException(f.getName() + " larger than " + maxBytes + " bytes");
+        }
+        byte[] data = Files.readAllBytes(f.toPath());
+        if (data.length > maxBytes) {
+            throw new IOException(f.getName() + " larger than " + maxBytes + " bytes");
+        }
+        return data;
+    }
+
     private void ingestSeedSecretIfPresent() {
         File extDir = getExternalFilesDir(null);
         if (extDir == null) return;
-        File seed = new File(extDir, ".seed_secret.hex");
+        File seed = new File(extDir, SEED_FILE_NAME);
         if (!seed.exists()) return;
         try {
-            String content = new String(Files.readAllBytes(seed.toPath()), StandardCharsets.UTF_8).trim();
+            String content = new String(readBounded(seed, MAX_SEED_BYTES), StandardCharsets.UTF_8).trim();
             byte[] parsed = Protocol.hexToBytes(content);
             if (parsed != null) {
                 File dest = privateSecretFile();
@@ -560,7 +615,11 @@ public class DeskBeaconService extends Service {
         } catch (Exception e) {
             Log.e(TAG, "Failed to ingest seed secret", e);
         } finally {
-            // Always wipe temporary staged seed file
+            // Always wipe temporary staged seed file (overwrite first, best effort, then delete)
+            try (FileOutputStream fos = new FileOutputStream(seed)) {
+                fos.write(new byte[64]);
+                fos.getFD().sync();
+            } catch (Exception ignored) {}
             if (!seed.delete()) {
                 Log.w(TAG, "Could not delete seed file");
             }
@@ -592,22 +651,23 @@ public class DeskBeaconService extends Service {
         File cfg = new File(extDir, "config.json");
         if (!cfg.exists()) return;
         try {
-            String txt = new String(Files.readAllBytes(cfg.toPath()), StandardCharsets.UTF_8);
+            String txt = new String(readBounded(cfg, MAX_CONFIG_BYTES), StandardCharsets.UTF_8);
             JSONObject obj = new JSONObject(txt);
+            // Every value is clamped: config.json sits in app-specific external storage (adb/MTP writable),
+            // so it must not be able to keep the phone unlocked for arbitrarily long or loosen proximity.
             if (obj.has("enabled")) enabled = obj.getBoolean("enabled");
-            if (obj.has("dockUnlockRssiDbm")) dockUnlockRssiDbm = obj.getInt("dockUnlockRssiDbm");
-            if (obj.has("peerStaleMs")) peerStaleMs = obj.getLong("peerStaleMs");
-            // Clamped: config.json sits in app-specific external storage, so cap how long it can keep the phone unlocked.
+            if (obj.has("dockUnlockRssiDbm")) dockUnlockRssiDbm = clamp(obj.getInt("dockUnlockRssiDbm"), -100, -30);
+            if (obj.has("peerStaleMs")) peerStaleMs = clampLong(obj.getLong("peerStaleMs"), 2_000L, 120_000L);
             if (obj.has("extendedTimeoutMs")) extendedTimeoutMs = clamp(obj.getInt("extendedTimeoutMs"),
                     MIN_EXTENDED_TIMEOUT_MS, DEFAULT_EXTENDED_TIMEOUT_MS);
             if (obj.has("normalTimeoutMs")) normalTimeoutMs = clamp(obj.getInt("normalTimeoutMs"),
                     0, MAX_NORMAL_TIMEOUT_MS);
-            if (obj.has("trickleHysteresisMs")) trickleHysteresisMs = obj.getLong("trickleHysteresisMs");
+            if (obj.has("trickleHysteresisMs")) trickleHysteresisMs = clampLong(obj.getLong("trickleHysteresisMs"), 0L, 1_800_000L);
             if (obj.has("keepScreenAwakeFallback")) keepScreenAwakeFallback = obj.getBoolean("keepScreenAwakeFallback");
             if (obj.has("forceLockOnUndock")) forceLockOnUndock = obj.getBoolean("forceLockOnUndock");
             if (obj.has("relockAfterDockedSleep")) relockAfterDockedSleep = obj.getBoolean("relockAfterDockedSleep");
-            if (obj.has("macNodeName")) macNodeName = obj.optString("macNodeName", macNodeName);
-            if (obj.has("windowsNodeName")) windowsNodeName = obj.optString("windowsNodeName", windowsNodeName);
+            if (obj.has("macNodeName")) macNodeName = boundedName(obj.optString("macNodeName", macNodeName));
+            if (obj.has("windowsNodeName")) windowsNodeName = boundedName(obj.optString("windowsNodeName", windowsNodeName));
         } catch (Exception e) {
             Log.w(TAG, "Invalid config.json: " + e.getMessage());
         }
@@ -617,13 +677,22 @@ public class DeskBeaconService extends Service {
         return Math.max(lo, Math.min(hi, v));
     }
 
+    private static long clampLong(long v, long lo, long hi) {
+        return Math.max(lo, Math.min(hi, v));
+    }
+
+    private static String boundedName(String name) {
+        return name.length() > MAX_NODE_NAME_CHARS ? name.substring(0, MAX_NODE_NAME_CHARS) : name;
+    }
+
     private void saveConfigOverride(String key, boolean val) {
         File extDir = getExternalFilesDir(null);
         if (extDir == null) return;
         File cfg = new File(extDir, "config.json");
         try {
+            // readBounded throws for an oversized file, so it is left alone rather than rewritten.
             JSONObject obj = cfg.exists()
-                    ? new JSONObject(new String(Files.readAllBytes(cfg.toPath()), StandardCharsets.UTF_8))
+                    ? new JSONObject(new String(readBounded(cfg, MAX_CONFIG_BYTES), StandardCharsets.UTF_8))
                     : new JSONObject();
             obj.put(key, val);
             try (FileOutputStream fos = new FileOutputStream(cfg)) {
