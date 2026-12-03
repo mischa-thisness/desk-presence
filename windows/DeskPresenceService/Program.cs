@@ -465,6 +465,54 @@ internal static class Win32
     [DllImport("wtsapi32.dll", SetLastError = true)]
     public static extern bool WTSUnRegisterSessionNotification(IntPtr hWnd);
 
+    [DllImport("kernel32.dll")]
+    public static extern uint WTSGetActiveConsoleSessionId();
+
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    private static extern bool WTSQuerySessionInformationW(IntPtr hServer, int sessionId, int wtsInfoClass, out IntPtr ppBuffer, out int pBytesReturned);
+
+    [DllImport("wtsapi32.dll")]
+    private static extern void WTSFreeMemory(IntPtr pMemory);
+
+    private const int WTSSessionInfoEx = 25;
+    public const int WTS_SESSIONSTATE_UNKNOWN = -1;
+    public const int WTS_SESSIONSTATE_LOCK = 0;
+    public const int WTS_SESSIONSTATE_UNLOCK = 1;
+
+    /// <summary>
+    /// WTSINFOEX_LEVEL1_W.SessionFlags of a session (lock state), or WTS_SESSIONSTATE_UNKNOWN when it cannot be read.
+    /// Layout (x64 and x86): WTSINFOEXW { DWORD Level; WTSINFOEX_LEVEL1_W at offset 8 (the union holds LARGE_INTEGERs, so
+    /// it is 8-byte aligned) { ULONG SessionId; INT SessionState; LONG SessionFlags; ... } }.
+    /// </summary>
+    public static int GetSessionLockState(int sessionId)
+    {
+        if (!WTSQuerySessionInformationW(IntPtr.Zero /* WTS_CURRENT_SERVER_HANDLE */, sessionId, WTSSessionInfoEx, out IntPtr buf, out int bytes)
+            || buf == IntPtr.Zero)
+        {
+            return WTS_SESSIONSTATE_UNKNOWN;
+        }
+        try
+        {
+            if (bytes < 20 || Marshal.ReadInt32(buf, 0) != 1 || Marshal.ReadInt32(buf, 8) != sessionId) return WTS_SESSIONSTATE_UNKNOWN;
+            return Marshal.ReadInt32(buf, 16);
+        }
+        finally
+        {
+            WTSFreeMemory(buf);
+        }
+    }
+
+    /// <summary>
+    /// True when this process's session is the one at the physical console and Windows does not report it unlocked.
+    /// A session left behind by Fast User Switching (disconnected) or a remote session is never treated as the
+    /// lock screen this daemon may unlock, even though OpenInputDesktop fails there and IsWorkstationLocked says locked.
+    /// </summary>
+    public static bool SessionIsLockedConsole()
+    {
+        int own = System.Diagnostics.Process.GetCurrentProcess().SessionId;
+        return Program.SessionMayAutoUnlock(own, WTSGetActiveConsoleSessionId(), GetSessionLockState(own));
+    }
+
     private static readonly IntPtr InvalidHandle = new(-1);
 
     public static bool IsWorkstationLocked()
@@ -1259,6 +1307,27 @@ public static class Program
                && UnlockDenialReason(UnlockTrigger.Agent, phoneInUnlockRange: true, automationActive: true, agentAllowUnlock: true, agentUnlockRequiresProximity: true) == null
                && UnlockDenialReason(UnlockTrigger.Agent, phoneInUnlockRange: false, automationActive: true, agentAllowUnlock: true, agentUnlockRequiresProximity: false) == null,
             "Agent unlock needs the on-disk opt-in and, by default, proximity");
+        Expect(SessionMayAutoUnlock(1, 1, Win32.WTS_SESSIONSTATE_LOCK)
+               && SessionMayAutoUnlock(1, 1, Win32.WTS_SESSIONSTATE_UNKNOWN)
+               && !SessionMayAutoUnlock(1, 1, Win32.WTS_SESSIONSTATE_UNLOCK)
+               && !SessionMayAutoUnlock(1, 2, Win32.WTS_SESSIONSTATE_LOCK)
+               && !SessionMayAutoUnlock(1, 0xFFFFFFFF, Win32.WTS_SESSIONSTATE_LOCK),
+            "Auto-unlock only for this daemon's own locked console session (never behind Fast User Switching or remote)");
+        {
+            int ownLockState = Win32.GetSessionLockState(System.Diagnostics.Process.GetCurrentProcess().SessionId);
+            Expect(ownLockState is Win32.WTS_SESSIONSTATE_UNKNOWN or Win32.WTS_SESSIONSTATE_LOCK or Win32.WTS_SESSIONSTATE_UNLOCK,
+                $"WTSSessionInfoEx lock state of this session reads as a known value ({ownLockState})");
+        }
+        {
+            var fusSm = new PresenceStateMachine();
+            var fusCfg = new DeskConfig { AgentAllowUnlock = true, AgentUnlockRequiresProximity = false };
+            var fusDenied = fusSm.TryBeginUnlock(DateTime.UtcNow, "selftest_fus", UnlockTrigger.Agent, fusCfg, new BackgroundSessionProbes());
+            var fusIntents = new List<PresenceIntent>();
+            fusSm.EvaluateWalkBack(DateTime.UtcNow, isFreshPacket: true, justDocked: true, fusCfg, new BackgroundSessionProbes(), fusIntents);
+            Expect(fusDenied is { Kind: PresenceIntentKind.UnlockDenied, Detail: "session_not_at_console" }
+                   && fusSm.UnlockAttemptsThisLock == 0 && !fusSm.UnlockInFlight && fusIntents.Count == 0,
+                "A session behind Fast User Switching neither unlocks nor wakes (session_not_at_console, no attempt counted)");
+        }
         // walk_back_require_phone_unlocked / walk_back_phone_unlocked_within_sec (FEAT-18 / SEC-2)
         Expect(IsPhoneUnlockRequirementMet(requirePhoneUnlocked: true, phoneReportsUnlocked: true, sinceUnlockedSec: double.PositiveInfinity, unlockedWithinSec: 0.0)
                && IsPhoneUnlockRequirementMet(requirePhoneUnlocked: true, phoneReportsUnlocked: false, sinceUnlockedSec: 120.0, unlockedWithinSec: 300.0)
@@ -2488,6 +2557,15 @@ public static class Program
     internal const double UnlockFreshPacketSec = 2.5;
 
     /// <summary>Proximity predicate shared by every unlock path: a fresh verified phone beacon at unlock strength (or docked at desk strength).</summary>
+    /// <summary>
+    /// COR-16 / SEC-5: unlock (and walk-back wake) only for the session at the physical console. consoleSession is
+    /// WTSGetActiveConsoleSessionId (0xFFFFFFFF while no session is attached); a lock state Windows reports as
+    /// unlocked (for example the UAC secure desktop) never qualifies; an unreadable lock state defers to the
+    /// input-desktop check that already reported the screen locked.
+    /// </summary>
+    internal static bool SessionMayAutoUnlock(int ownSession, uint consoleSession, int wtsLockState)
+        => consoleSession != 0xFFFFFFFF && ownSession == (int)consoleSession && wtsLockState != Win32.WTS_SESSIONSTATE_UNLOCK;
+
     internal static bool IsPhoneInUnlockRange(double ageSec, bool hasRssi, double emaRssi, bool docked, double unlockRssiDbm, double deskPresentRssiDbm)
         => ageSec <= UnlockFreshPacketSec && hasRssi && (emaRssi >= unlockRssiDbm || (docked && emaRssi >= deskPresentRssiDbm));
 
@@ -2788,6 +2866,16 @@ public static class Program
         public double IdleSeconds() => 999.0;
         public bool DisplaysAsleep() => false;
         public bool HasUnlockCredential() => false;
+        public bool SessionIsLockedConsole() => true;
+    }
+
+    /// <summary>Probes of a session left in the background by Fast User Switching: everything else would allow an unlock.</summary>
+    private sealed class BackgroundSessionProbes : IPresenceProbes
+    {
+        public double IdleSeconds() => 999.0;
+        public bool DisplaysAsleep() => false;
+        public bool HasUnlockCredential() => true;
+        public bool SessionIsLockedConsole() => false;
     }
 
     /// <summary>Production probes for <see cref="PresenceStateMachine"/>; --self-test swaps in a scripted fake.</summary>
@@ -2796,6 +2884,7 @@ public static class Program
         public double IdleSeconds() => Win32.GetIdleSeconds();
         public bool DisplaysAsleep() => (_powerMonitor?.DisplayState ?? 1) == 0;
         public bool HasUnlockCredential() => CredentialVault.HasCredential() && _secret.Length == 32;
+        public bool SessionIsLockedConsole() => Win32.SessionIsLockedConsole();
     }
 
     private static void Tick()

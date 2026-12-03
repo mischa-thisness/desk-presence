@@ -60,6 +60,13 @@ internal interface IPresenceProbes
     bool DisplaysAsleep();
     /// <summary>True when an unlock could enter the password (stored credential and shared secret present).</summary>
     bool HasUnlockCredential();
+    /// <summary>
+    /// True when this daemon's own session is the session at the physical console and Windows does not report it
+    /// unlocked. False while the session sits disconnected behind Fast User Switching (another user's session or the
+    /// Switch-user screen is on the console) or is a remote session: nothing at the console belongs to this user then.
+    /// Windows-specific; the macOS twin has no equivalent and the shared scenario table leaves it true.
+    /// </summary>
+    bool SessionIsLockedConsole();
 }
 
 /// <summary>
@@ -362,6 +369,14 @@ internal sealed class PresenceStateMachine
         if (UnlockAttemptsThisLock >= Math.Max(1, cfg.UnlockMaxRetries)) return;
         if (now < NextUnlockRetryAt) return;
         if ((now - LastLockActionAt).TotalSeconds < cfg.CooldownSec) return;
+        // The console shows another session (Fast User Switching) or this is a remote session: neither wake
+        // displays nor enter this user's password there.
+        if (!probes.SessionIsLockedConsole())
+        {
+            StrongSince = null;
+            StrongPackets = 0;
+            return;
+        }
 
         bool canAutoUnlock = cfg.WalkBackAutoUnlockEnabled && probes.HasUnlockCredential();
         if (Program.ShouldSkipWalkBackWake(canAutoUnlock, probes.DisplaysAsleep()))
@@ -434,6 +449,8 @@ internal sealed class PresenceStateMachine
     public PresenceIntent? TryBeginUnlock(DateTime now, string reason, Program.UnlockTrigger trigger, DeskConfig cfg, IPresenceProbes probes)
     {
         if (UnlockInFlight) return null;
+        if (!probes.SessionIsLockedConsole())
+            return new PresenceIntent(PresenceIntentKind.UnlockDenied, reason, Detail: "session_not_at_console", Trigger: trigger);
         // The phone-unlock requirement guards password entry; a wake-only attempt (no stored credential or
         // auto-unlock off) does not need it.
         bool willEnterPassword = cfg.WalkBackAutoUnlockEnabled && probes.HasUnlockCredential();
@@ -481,9 +498,11 @@ internal static class PresenceScenarioRunner
         public double Idle = 999.0;
         public bool Asleep;
         public bool Credential = true;
+        public bool LockedConsole = true;
         public double IdleSeconds() => Idle;
         public bool DisplaysAsleep() => Asleep;
         public bool HasUnlockCredential() => Credential;
+        public bool SessionIsLockedConsole() => LockedConsole;
     }
 
     // A fixed start time well before any paused_until_ms used by the table.
@@ -616,5 +635,6 @@ internal static class PresenceScenarioRunner
         if (src["idle_sec"] is { } idle) probes.Idle = idle.GetValue<double>();
         if (src["displays_asleep"] is { } asleep) probes.Asleep = asleep.GetValue<bool>();
         if (src["has_unlock_credential"] is { } cred) probes.Credential = cred.GetValue<bool>();
+        if (src["session_is_locked_console"] is { } console) probes.LockedConsole = console.GetValue<bool>();
     }
 }
