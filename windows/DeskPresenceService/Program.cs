@@ -2054,6 +2054,32 @@ public static class Program
         Win32.ReleaseSystemSleepBlocker(ref req);
         Expect(req == IntPtr.Zero, "PowerClearRequest released cleanly");
 
+        // Sleep Mode's assertion is the process-wide handle only: the thread that acquires it keeps no
+        // ES_SYSTEM_REQUIRED execution state that a release on another thread could never clear.
+        uint acquirerState = uint.MaxValue;
+        bool savedKeepAwake = _config.SleepModeKeepBleAwake;
+        var acquirer = new Thread(() =>
+        {
+            lock (Sync)
+            {
+                _config.SleepModeKeepBleAwake = true;
+                AcquireSleepModeSystemAssertionLocked();
+            }
+            acquirerState = Win32.SetThreadExecutionState(Win32.ExecutionState.ES_CONTINUOUS);
+        });
+        acquirer.Start();
+        acquirer.Join();
+        bool heldAfterAcquire;
+        lock (Sync)
+        {
+            heldAfterAcquire = _sleepModeSystemReqHandle != IntPtr.Zero;
+            ReleaseSleepModeSystemAssertionLocked();
+            _config.SleepModeKeepBleAwake = savedKeepAwake;
+        }
+        Expect(heldAfterAcquire && _sleepModeSystemReqHandle == IntPtr.Zero && acquirerState != 0
+               && (acquirerState & (uint)Win32.ExecutionState.ES_SYSTEM_REQUIRED) == 0,
+            "Sleep Mode keeps the system awake through the PowerRequest handle only, never a per-thread execution state");
+
         // CoreAudio & session probes (non-destructive)
         _ = WinAudioControl.IsDefaultOutputMuted();
         _ = Win32.IsWorkstationLocked();
@@ -3508,14 +3534,14 @@ public static class Program
         {
             _sleepModeSystemReqHandle = Win32.CreateSystemSleepBlocker();
         }
-        // System-only continuous execution state (NEVER ES_DISPLAY_REQUIRED so monitors stay off!)
-        Win32.SetThreadExecutionState(Win32.ExecutionState.ES_CONTINUOUS | Win32.ExecutionState.ES_SYSTEM_REQUIRED);
+        // Only the process-wide PowerRequestSystemRequired handle (never display-required, so monitors stay off).
+        // No SetThreadExecutionState(ES_CONTINUOUS): that state belongs to whichever thread holds Sync (BLE
+        // callback, power-monitor thread, agent task) and a release on another thread would never clear it.
     }
 
     private static void ReleaseSleepModeSystemAssertionLocked()
     {
         Win32.ReleaseSystemSleepBlocker(ref _sleepModeSystemReqHandle);
-        Win32.SetThreadExecutionState(Win32.ExecutionState.ES_CONTINUOUS);
     }
 
     private static void EnterSleepModeLocked(string source) => ApplyIntentLocked(_sm.EnterSleep(source));
