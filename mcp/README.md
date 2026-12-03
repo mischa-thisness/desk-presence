@@ -12,6 +12,8 @@ Override the port or auth token via environment variables `DESK_PRESENCE_MCP_POR
 
 Without `DESK_PRESENCE_URL`, the stdio proxy and `--print-config` pick the daemon port in this order: `DESK_PRESENCE_MCP_PORT`, the `mcp_port` a running daemon reports in a fresh (under 15 s old) `status.json`, `agent_mcp_port` from `config.json`, then `18431`. `--http` without `--port` listens on `DESK_PRESENCE_MCP_PORT` or `agent_mcp_port`.
 
+When the daemon cannot be reached, the proxy answers from the offline fallback and does not dial it again for 30 seconds (the first check is a 0.3 s loopback connect, so a stopped daemon no longer costs about 2 s per message on Windows). Proxied requests time out after 5 seconds.
+
 ---
 
 ## 1-Step Client Setup

@@ -1016,8 +1016,40 @@ def _proxy_opener(loopback: bool) -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(*handlers)
 
 
+PROXY_RETRY_AFTER_SEC = 30.0  # after the daemon could not be reached, answer from the fallback this long before retrying
+PROXY_CONNECT_PROBE_SEC = 0.3  # loopback connect probe; a refused connect to 127.0.0.1 takes about 2 s on Windows
+PROXY_REQUEST_TIMEOUT_SEC = 5.0
+_proxy_breaker: Dict[str, float] = {"down_until": 0.0, "verified": 0.0}
+
+
+def _reset_proxy_breaker() -> None:
+    _proxy_breaker["down_until"] = 0.0
+    _proxy_breaker["verified"] = 0.0
+
+
+def _trip_proxy_breaker() -> None:
+    _proxy_breaker["down_until"] = time.monotonic() + PROXY_RETRY_AFTER_SEC
+    _proxy_breaker["verified"] = 0.0
+
+
+def _loopback_port_open(base_url: str) -> bool:
+    """Cheap TCP connect with a short timeout, so a stopped daemon costs ~0.3 s once instead of a full request."""
+    try:
+        parts = urllib.parse.urlsplit(base_url)
+        host = parts.hostname or "127.0.0.1"
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        with socket.create_connection((host, port), timeout=PROXY_CONNECT_PROBE_SEC):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
 def proxy_to_desktop_mcp(raw_line: str) -> Optional[Tuple[int, str]]:
     if os.environ.get("DESK_PRESENCE_STANDALONE", "").strip() == "1":
+        return None
+    # Circuit breaker: once the daemon was unreachable, every message goes straight to the fallback until the retry
+    # window ends, instead of paying a connect attempt (about 2 s on Windows when nothing listens) per message.
+    if time.monotonic() < _proxy_breaker["down_until"]:
         return None
     base_url = desktop_mcp_base_url()
     # An explicit DESK_PRESENCE_TOKEN wins (remote daemons). Otherwise present the per-install token, but only
@@ -1036,15 +1068,22 @@ def proxy_to_desktop_mcp(raw_line: str) -> Optional[Tuple[int, str]]:
         headers=headers,
         method="POST",
     )
+    loopback = _is_loopback_url(base_url)
+    if loopback and not _proxy_breaker["verified"] and not _loopback_port_open(base_url):
+        _trip_proxy_breaker()
+        return None
     try:
-        with _proxy_opener(_is_loopback_url(base_url)).open(req, timeout=8.0) as resp:
+        with _proxy_opener(loopback).open(req, timeout=PROXY_REQUEST_TIMEOUT_SEC) as resp:
+            _proxy_breaker["verified"] = 1.0
             return resp.status, resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
+        _proxy_breaker["verified"] = 1.0  # something answered over HTTP; the connection itself works
         body = e.read().decode("utf-8", errors="replace")
         if e.code in (400, 401, 403, 503):
             return e.code, body
         return None
     except Exception:
+        _trip_proxy_breaker()
         return None
 
 
@@ -2871,6 +2910,7 @@ def run_self_test() -> int:
                                                               "DESK_PRESENCE_ALLOW_INSECURE_REMOTE")}
             try:
                 os.environ.pop("DESK_PRESENCE_STANDALONE", None)
+                _reset_proxy_breaker()
                 ping = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"})
                 os.environ["DESK_PRESENCE_URL"] = f"http://127.0.0.1:{capture.server_address[1]}"
                 proxied_capture = proxy_to_desktop_mcp(ping)
@@ -2879,6 +2919,29 @@ def run_self_test() -> int:
                 expect(proxied_capture is not None and _CaptureHandler.seen == ["Bearer " + agent_token]
                        and proxied_real is not None and proxied_real[0] == 200 and '"result"' in proxied_real[1],
                        "stdio proxy sends the per-install token to the loopback daemon and is accepted")
+
+                # Circuit breaker: an unreachable daemon is probed once with a short connect, then skipped for a while.
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as closed_sock:
+                    closed_sock.bind(("127.0.0.1", 0))
+                    closed_port = closed_sock.getsockname()[1]
+                _reset_proxy_breaker()
+                seen_before_breaker = len(_CaptureHandler.seen)
+                os.environ["DESK_PRESENCE_URL"] = f"http://127.0.0.1:{closed_port}"
+                t_first = time.monotonic()
+                down_first = proxy_to_desktop_mcp(ping)
+                t_first = time.monotonic() - t_first
+                os.environ["DESK_PRESENCE_URL"] = f"http://127.0.0.1:{capture.server_address[1]}"
+                t_second = time.monotonic()
+                down_second = proxy_to_desktop_mcp(ping)
+                t_second = time.monotonic() - t_second
+                skipped_while_open = len(_CaptureHandler.seen) == seen_before_breaker
+                _reset_proxy_breaker()
+                up_again = proxy_to_desktop_mcp(ping)
+                expect(down_first is None and t_first < PROXY_CONNECT_PROBE_SEC + 1.0 and down_second is None and t_second < 0.05
+                       and skipped_while_open and up_again is not None and up_again[0] == 200
+                       and len(_CaptureHandler.seen) == seen_before_breaker + 1,
+                       "stdio proxy probes an unreachable daemon once (short connect), then answers from the fallback "
+                       "without dialing until the retry window ends")
                 expect(not _is_loopback_url("http://192.0.2.10:18431") and not _is_loopback_url("http://127.0.0.1.example.com:18431")
                        and _is_loopback_url("http://localhost:18431") and _is_loopback_url("http://[::1]:18431/mcp"),
                        "stdio proxy never offers the per-install token to a non-loopback DESK_PRESENCE_URL")
@@ -2935,6 +2998,7 @@ def run_self_test() -> int:
                 expect(_token_transport_allowed("http://192.0.2.10:18431"),
                        "DESK_PRESENCE_ALLOW_INSECURE_REMOTE=1 explicitly allows plain HTTP on an already encrypted network")
             finally:
+                _reset_proxy_breaker()
                 for k, v in saved_proxy_env.items():
                     if v is None:
                         os.environ.pop(k, None)
