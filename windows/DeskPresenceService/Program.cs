@@ -2695,6 +2695,19 @@ public static class Program
         Expect(ShouldLogBleRepeat(1) && ShouldLogBleRepeat(5) && !ShouldLogBleRepeat(6) && !ShouldLogBleRepeat(11)
                && ShouldLogBleRepeat(12) && ShouldLogBleRepeat(24),
             "Repeated BLE recycle/failure lines are logged five times, then every 12th");
+        {
+            var aborted = BluetoothLEAdvertisementPublisherStatus.Aborted;
+            var otherError = Windows.Devices.Bluetooth.BluetoothError.OtherError;
+            var notSupported = Windows.Devices.Bluetooth.BluetoothError.NotSupported;
+            Expect(ShouldFallBackToManufacturerOnly(aborted, otherError, includedServiceUuid: true, reachedStarted: false)
+                   && ShouldFallBackToManufacturerOnly(aborted, notSupported, includedServiceUuid: true, reachedStarted: false)
+                   && !ShouldFallBackToManufacturerOnly(aborted, otherError, includedServiceUuid: false, reachedStarted: false)
+                   && !ShouldFallBackToManufacturerOnly(aborted, otherError, includedServiceUuid: true, reachedStarted: true)
+                   && !ShouldFallBackToManufacturerOnly(aborted, Windows.Devices.Bluetooth.BluetoothError.RadioNotAvailable, true, false)
+                   && !ShouldFallBackToManufacturerOnly(aborted, Windows.Devices.Bluetooth.BluetoothError.DisabledByUser, true, false)
+                   && !ShouldFallBackToManufacturerOnly(BluetoothLEAdvertisementPublisherStatus.Waiting, otherError, true, false),
+                "An asynchronously aborted Service UUID advert falls back to manufacturer data only, but not when the radio is off");
+        }
 
         string shareDir = Path.Combine(Path.GetTempPath(), "dp-share-" + Guid.NewGuid().ToString("N"));
         try
@@ -4035,6 +4048,23 @@ public static class Program
     internal static double BleRestartBackoffSeconds(int failures) =>
         failures <= 0 ? 0.0 : Math.Min(Math.Pow(2, Math.Min(failures - 1, 6)), 60.0);
 
+    /// <summary>True when a publisher advertising Service UUID + Manufacturer Data aborted before it ever started for a
+    /// reason other than the radio being off, busy or blocked, i.e. the adapter rejected the combined advert.</summary>
+    internal static bool ShouldFallBackToManufacturerOnly(BluetoothLEAdvertisementPublisherStatus status,
+        Windows.Devices.Bluetooth.BluetoothError error, bool includedServiceUuid, bool reachedStarted)
+    {
+        if (status != BluetoothLEAdvertisementPublisherStatus.Aborted || !includedServiceUuid || reachedStarted) return false;
+        return error switch
+        {
+            Windows.Devices.Bluetooth.BluetoothError.RadioNotAvailable
+                or Windows.Devices.Bluetooth.BluetoothError.ResourceInUse
+                or Windows.Devices.Bluetooth.BluetoothError.DisabledByPolicy
+                or Windows.Devices.Bluetooth.BluetoothError.DisabledByUser
+                or Windows.Devices.Bluetooth.BluetoothError.ConsentRequired => false,
+            _ => true,
+        };
+    }
+
     /// <summary>Whether the <paramref name="n"/>th repeat of a recurring BLE event is logged: the first five, then every 12th.</summary>
     internal static bool ShouldLogBleRepeat(int n) => n <= 5 || n % 12 == 0;
 
@@ -4052,14 +4082,27 @@ public static class Program
             adv.ManufacturerData.Add(mfg);
 
             var pub = new BluetoothLEAdvertisementPublisher(adv);
+            bool reachedStarted = false;
             pub.StatusChanged += (_, args) =>
             {
                 lock (Sync)
                 {
                     if (!ReferenceEquals(pub, _publisher)) return;
+                    if (ShouldFallBackToManufacturerOnly(args.Status, args.Error, includeServiceUuid, reachedStarted))
+                    {
+                        // The adapter rejected Service UUID + Manufacturer Data after Start() returned: use the
+                        // manufacturer-data-only advert from now on and retry right away instead of backing off.
+                        _preferManufacturerOnlyAdv = true;
+                        _advertisingActive = false;
+                        _nextPublisherRetryAt = DateTime.MinValue;
+                        _lastEvent = $"adv_fallback_manufacturer_only:{args.Error}";
+                        AppendEventLog(_lastEvent);
+                        return;
+                    }
                     switch (args.Status)
                     {
                         case BluetoothLEAdvertisementPublisherStatus.Started:
+                            reachedStarted = true;
                             _advertisingActive = true;
                             _publisherFailures = 0;
                             break;
