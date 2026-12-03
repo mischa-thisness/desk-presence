@@ -104,9 +104,27 @@ cat > "$PLIST" <<EOF
 </plist>
 EOF
 
-launchctl bootout "gui/$(id -u)/us.thisness.deskpresence" 2>/dev/null || true
-sleep 1
-launchctl bootstrap "gui/$(id -u)" "$PLIST"
+# Reload the agent: bootout returns before launchd has finished tearing the old job down, and bootstrapping
+# while it is still there fails with "Input/output error 5". Wait until the job is gone (up to 15 s), then
+# bootstrap with a few retries; the last attempt shows launchctl's error and stops the script.
+LAUNCH_DOMAIN="gui/$(id -u)"
+LAUNCH_LABEL="us.thisness.deskpresence"
+if launchctl print "$LAUNCH_DOMAIN/$LAUNCH_LABEL" >/dev/null 2>&1; then
+  launchctl bootout "$LAUNCH_DOMAIN/$LAUNCH_LABEL" 2>/dev/null || true
+  for _wait in {1..75}; do
+    launchctl print "$LAUNCH_DOMAIN/$LAUNCH_LABEL" >/dev/null 2>&1 || break
+    sleep 0.2
+  done
+fi
+for _try in {1..4}; do
+  if launchctl bootstrap "$LAUNCH_DOMAIN" "$PLIST" 2>/dev/null; then
+    break
+  fi
+  sleep 1
+done
+if ! launchctl print "$LAUNCH_DOMAIN/$LAUNCH_LABEL" >/dev/null 2>&1; then
+  launchctl bootstrap "$LAUNCH_DOMAIN" "$PLIST"
+fi
 echo "==> Done! LaunchAgent started (embedded MCP on http://127.0.0.1:18431/mcp)."
 echo "    Note: After rebuilding an ad-hoc signed app, verify permissions & Keychain access with:"
 echo "      desk-presence --diagnose"
