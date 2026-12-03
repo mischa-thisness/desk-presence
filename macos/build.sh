@@ -33,8 +33,26 @@ swiftc -O -target "$TARGET" \
 
 cp "$ROOT/Info.plist" "$APP/Contents/Info.plist"
 
-echo "==> Ad-hoc code signing /Applications/DeskPresence.app"
-codesign --force --deep --sign - --identifier us.thisness.deskpresence "$APP"
+# Hardened Runtime (--options runtime) makes dyld ignore DYLD_INSERT_LIBRARIES and similar variables and
+# turns on library validation, so another process running as you cannot load code into the binary that
+# holds the Keychain unlock password and the Accessibility grant. No entitlements are added on purpose:
+# never add com.apple.security.cs.allow-dyld-environment-variables or disable-library-validation.
+# Set DESK_PRESENCE_SIGN_IDENTITY to a "Developer ID Application: ..." identity to sign with your Team ID
+# (notarize the result yourself); the default "-" is an ad-hoc signature.
+SIGN_IDENTITY="${DESK_PRESENCE_SIGN_IDENTITY:--}"
+if [ "$SIGN_IDENTITY" = "-" ]; then
+  echo "==> Ad-hoc code signing DeskPresence.app (Hardened Runtime)"
+  codesign --force --options runtime --sign - --identifier us.thisness.deskpresence "$APP"
+else
+  echo "==> Code signing DeskPresence.app as '$SIGN_IDENTITY' (Hardened Runtime, secure timestamp)"
+  codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" --identifier us.thisness.deskpresence "$APP"
+fi
+codesign --verify --strict "$APP"
+SIGN_INFO="$(codesign -dv "$APP" 2>&1)"
+if [[ "$SIGN_INFO" != *"flags="*"runtime"* ]]; then
+  echo "ERROR: DeskPresence.app is not signed with Hardened Runtime; not installing it." >&2
+  exit 1
+fi
 
 rm -rf /Applications/DeskPresence.app
 cp -R "$APP" /Applications/DeskPresence.app

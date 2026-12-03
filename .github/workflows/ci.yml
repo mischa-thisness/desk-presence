@@ -94,7 +94,10 @@ jobs:
             macos/Sources/PresenceStateMachine.swift \
             macos/Sources/main.swift
           cp macos/Info.plist macos/dist/DeskPresence.app/Contents/Info.plist
-          codesign --force --deep --sign - --identifier us.thisness.deskpresence macos/dist/DeskPresence.app
+          codesign --force --options runtime --sign - --identifier us.thisness.deskpresence macos/dist/DeskPresence.app
+          codesign --verify --strict macos/dist/DeskPresence.app
+          sign_info="$(codesign -dv macos/dist/DeskPresence.app 2>&1)"
+          [[ "$sign_info" == *"flags="*"runtime"* ]] || { echo "Hardened Runtime flag missing" >&2; exit 1; }
       - name: Run macOS --self-test & --diagnose
         run: |
           ./macos/dist/DeskPresence.app/Contents/MacOS/DeskPresence --self-test

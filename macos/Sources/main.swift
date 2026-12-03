@@ -2658,6 +2658,21 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
 
 // MARK: - CLI & Entrypoint
 
+/// True when this binary is signed with Hardened Runtime (`codesign --options runtime`), so dyld ignores
+/// DYLD_INSERT_LIBRARIES and only loads libraries that pass library validation. Without it, any process
+/// running as the user can load code into the binary that reads the Keychain unlock password.
+func isHardenedRuntimeEnabled() -> Bool {
+    var codeRef: SecCode?
+    guard SecCodeCopySelf([], &codeRef) == errSecSuccess, let code = codeRef else { return false }
+    var staticRef: SecStaticCode?
+    guard SecCodeCopyStaticCode(code, [], &staticRef) == errSecSuccess, let staticCode = staticRef else { return false }
+    var infoRef: CFDictionary?
+    guard SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &infoRef) == errSecSuccess,
+          let info = infoRef as? [String: Any],
+          let flags = info[kSecCodeInfoFlags as String] as? NSNumber else { return false }
+    return SecCodeSignatureFlags(rawValue: flags.uint32Value).contains(.runtime)
+}
+
 func verifyMacPassword(_ password: String) -> Bool {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/bin/dscl")
@@ -2707,11 +2722,13 @@ func runDiagnose() {
     let locked = MacPowerControl.isScreenLocked()
     let loginPids = MacPowerControl.trustedLoginWindowPids()
     let awake = MacPowerControl.isAnyDisplayAwake()
+    let hardened = isHardenedRuntimeEnabled()
 
     print("=== DeskPresence macOS Diagnostics ===")
     print("User:                        \(NSUserName())")
     print("Accessibility trusted:       \(ax ? "OK (true)" : "MISSING — grant /Applications/DeskPresence.app in System Settings > Privacy > Accessibility")")
     print("Accessibility live AX probe: \(axProbeErr == .success ? "OK" : "AXError(\(axProbeErr.rawValue)) — if rebuilt, toggle DeskPresence off/on in Accessibility")")
+    print("Hardened Runtime signature:  \(hardened ? "OK (true)" : "MISSING — rebuild with ./macos/build.sh (codesign --options runtime) before storing an unlock password")")
     print("Keychain item saved:         \(hasPw)")
     print("Keychain readable silently:  \(kc.ok ? "OK (true)" : "FAIL (OSStatus \(kc.status)) — run: desk-presence --set-unlock-password")")
     print("Secure Event Input active:   \(secInput)")
@@ -3422,6 +3439,9 @@ func runCLIOrDaemon() {
             fputs("macOS password verification failed (dscl -authonly mismatch for \(NSUserName())). Credential NOT saved.\n", stderr)
             exit(1)
         }
+        if !isHardenedRuntimeEnabled() {
+            fputs("WARNING: this binary is not signed with Hardened Runtime, so another process running as you could load code into it and read the stored password. Rebuild with ./macos/build.sh.\n", stderr)
+        }
         let st = KeychainStore.savePassword(pw)
         if st == errSecSuccess {
             let kc = KeychainStore.canReadSilently()
@@ -3449,6 +3469,9 @@ func runCLIOrDaemon() {
         guard verifyMacPassword(pw) else {
             fputs("macOS password verification failed (dscl -authonly mismatch for \(NSUserName())). Credential NOT saved.\n", stderr)
             exit(1)
+        }
+        if !isHardenedRuntimeEnabled() {
+            fputs("WARNING: this binary is not signed with Hardened Runtime, so another process running as you could load code into it and read the stored password. Rebuild with ./macos/build.sh.\n", stderr)
         }
         let st = KeychainStore.savePassword(pw)
         if st == errSecSuccess {
