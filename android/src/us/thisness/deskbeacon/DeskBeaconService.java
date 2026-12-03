@@ -381,6 +381,10 @@ public class DeskBeaconService extends Service {
             // (SecurityException); a start from the background can also be refused (IllegalStateException).
             // Stop cleanly instead of crash-looping through START_STICKY and BootReceiver.
             Log.e(TAG, "startForeground refused; Nearby devices permission missing?", e);
+            // Still put back a lock timeout an earlier run left extended: WRITE_SECURE_SETTINGS does not depend
+            // on Nearby devices, and this may be the only start after a revoke, auto-reset or reboot.
+            loadConfig();
+            recoverLeftoverDockUnlock();
             startupFailed = true;
             postPermissionNeededNotification();
             stopSelf();

@@ -25,6 +25,9 @@ Before each case set the phone's own value to something recognisable, for exampl
 2. `adb shell am force-stop us.thisness.deskbeacon` (or reboot, or `adb install -r` the APK).
 3. Lift the phone, then open DeskBeacon so the service starts.
    Expected: the setting reads `30000`; it never stays at `86400000`.
+4. Repeat with the Nearby devices permission revoked before the restart
+   (`adb shell pm revoke us.thisness.deskbeacon android.permission.BLUETOOTH_ADVERTISE`, then reboot).
+   Expected: the service cannot start in the foreground, but the setting still reads `30000`.
 
 ## 3. Lifted with the screen off, device admin active (default `relockAfterDockedSleep`)
 
