@@ -3528,7 +3528,7 @@ func runSelfTest() -> Int32 {
 
         let (tCode, tTxt) = httpCall(method: "POST", path: "/mcp", body: #"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
         expect(tCode == 200 && tTxt.contains("presence_status") && tTxt.contains("presence_verify_packet") && tTxt.contains("presence_power_action"),
-               "POST /mcp tools/list exposes all 10 DeskPresence tools")
+               "POST /mcp tools/list exposes all 11 DeskPresence tools")
 
         let (vCode, vTxt) = httpCall(method: "POST", path: "/mcp", body: #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"presence_verify_packet","arguments":{"local_name":"DPAQEVA5FygNzbR5_bqR1W","now_epoch_sec":1795910410}}}"#)
         expect(vCode == 200 && (vTxt.contains("\"valid\":true") || vTxt.contains("\"valid\": true")) && !vTxt.contains(secretHex),

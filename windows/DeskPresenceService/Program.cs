@@ -2245,7 +2245,7 @@ public static class Program
             var toolsBody = new StringContent("""{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}""", Encoding.UTF8, "application/json");
             string toolsTxt = http.PostAsync($"{baseUrl}/mcp", toolsBody).GetAwaiter().GetResult().Content.ReadAsStringAsync().GetAwaiter().GetResult();
             Expect(toolsTxt.Contains("presence_status") && toolsTxt.Contains("presence_verify_packet") && toolsTxt.Contains("presence_power_action"),
-                "POST /mcp tools/list exposes all 10 DeskPresence tools");
+                "POST /mcp tools/list exposes all 11 DeskPresence tools");
 
             var verifyBody = new StringContent("""{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"presence_verify_packet","arguments":{"local_name":"DPAQEVA5FygNzbR5_bqR1W","now_epoch_sec":1795910410}}}""", Encoding.UTF8, "application/json");
             string verifyTxt = http.PostAsync($"{baseUrl}/mcp", verifyBody).GetAwaiter().GetResult().Content.ReadAsStringAsync().GetAwaiter().GetResult();

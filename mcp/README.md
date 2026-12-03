@@ -78,7 +78,7 @@ The standalone server enforces the same per-install token (it creates `agent_tok
 
 ## MCP Capabilities
 
-### 10 Tools (with MCP Annotations & `structuredContent`)
+### 11 Tools (with MCP Annotations & `structuredContent`)
 
 | Tool | Read-Only | Destructive | What It Controls |
 |---|---:|---:|---|

@@ -950,7 +950,7 @@ def proxy_to_desktop_mcp(raw_line: str) -> Optional[Tuple[int, str]]:
 
 
 # ---------------------------------------------------------------------------
-# Standalone / Offline Fallback Implementations of All 10 Tools
+# Standalone / Offline Fallback Implementations of All 11 Tools
 # ---------------------------------------------------------------------------
 
 def _thresholds_view(cfg: Dict[str, Any]) -> Dict[str, Any]:
