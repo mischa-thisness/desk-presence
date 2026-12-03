@@ -1325,7 +1325,7 @@ public static class Program
                    && !IsTrustedCpPipeOwner(new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null)),
                 "CP pipe server must be owned by SYSTEM or Administrators (a squatter's pipe is refused)");
             Expect(IsLogonUiImage(@"C:\Windows\System32\LogonUI.exe", @"C:\WINDOWS\system32")
-                   && !IsLogonUiImage(@"C:\Users\Public\LogonUI.exe", @"C:\WINDOWS\system32")
+                   && !IsLogonUiImage(@"C:\Windows\Temp\LogonUI.exe", @"C:\WINDOWS\system32")
                    && !IsLogonUiImage(@"C:\Windows\System32\cmd.exe", @"C:\WINDOWS\system32")
                    && !IsLogonUiImage(null, @"C:\WINDOWS\system32"),
                 "CP pipe server process must be %SystemRoot%\\System32\\LogonUI.exe");
