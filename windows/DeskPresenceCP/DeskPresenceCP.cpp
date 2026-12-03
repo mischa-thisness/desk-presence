@@ -824,28 +824,79 @@ private:
         if (m_pendingCred) { m_pendingCred->Release(); m_pendingCred = nullptr; }
     }
 
+    // Pipe thread lifetime. The thread holds a reference on this provider and a loader reference on
+    // the DLL for as long as it runs, so neither `this` (m_mtx, m_hStopEvent) nor the code it executes
+    // can go away under it, even if LogonUI releases the provider while a client stalls the thread.
+    // Every wait inside the thread is bounded and wakes on m_hStopEvent, so a stop normally joins within
+    // milliseconds; kPipeStopWaitMs only covers a thread stuck in a call into LogonUI (CredentialsChanged).
+    static constexpr DWORD kPipeStopWaitMs = 5000;
+
     void StartPipeThreadLocked() {
-        if (m_hThread) return;
+        if (m_hThread) {
+            if (WaitForSingleObject(m_hThread, 0) != WAIT_OBJECT_0) {
+                if (WaitForSingleObject(m_hStopEvent, 0) != WAIT_OBJECT_0) return; // already listening
+                // An earlier UnAdvise() timed out and that thread is still finishing; it owns the pipe name.
+                LogCp("Advise: previous pipe listener still stopping; not restarting");
+                return;
+            }
+            CloseThreadHandles(); // the previous listener has exited (stopped, or gave up on its own)
+        }
+
+        HMODULE hModule = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                reinterpret_cast<LPCWSTR>(&g_cDllRef), &hModule)) {
+            LogCp("Advise: GetModuleHandleEx failed: err=%lu", GetLastError());
+            return;
+        }
         m_hStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        m_hThread = CreateThread(nullptr, 0, PipeThreadProc, this, 0, nullptr);
+        if (!m_hStopEvent) {
+            LogCp("Advise: CreateEvent failed: err=%lu", GetLastError());
+            FreeLibrary(hModule);
+            return;
+        }
+        m_hModule = hModule;
+        AddRef(); // released by the thread on exit
+        m_hThread = CreateThread(nullptr, 0, PipeThreadProc, this, 0, &m_threadId);
+        if (!m_hThread) {
+            LogCp("Advise: CreateThread failed: err=%lu", GetLastError());
+            CloseHandle(m_hStopEvent);
+            m_hStopEvent = nullptr;
+            m_hModule = nullptr;
+            FreeLibrary(hModule);
+            Release();
+        }
     }
 
     void StopPipeThread() {
         if (m_hStopEvent) SetEvent(m_hStopEvent);
-        if (m_hThread) {
-            WaitForSingleObject(m_hThread, 2000);
-            CloseHandle(m_hThread);
-            m_hThread = nullptr;
+        if (!m_hThread) return;
+        if (GetCurrentThreadId() == m_threadId) {
+            // The pipe thread dropped the last reference: it no longer touches the provider, and only
+            // FreeLibraryAndExitThread remains, so the handles can be closed here.
+            CloseThreadHandles();
+            return;
         }
-        if (m_hStopEvent) {
-            CloseHandle(m_hStopEvent);
-            m_hStopEvent = nullptr;
+        if (WaitForSingleObject(m_hThread, kPipeStopWaitMs) != WAIT_OBJECT_0) {
+            // Keep both handles: the thread still uses the stop event, and its own provider reference
+            // keeps this object alive until it exits. The destructor or the next Advise() closes them.
+            LogCp("UnAdvise: pipe listener did not stop within %lu ms; it finishes on its own", kPipeStopWaitMs);
+            return;
         }
+        CloseThreadHandles();
+    }
+
+    void CloseThreadHandles() {
+        if (m_hThread) { CloseHandle(m_hThread); m_hThread = nullptr; }
+        if (m_hStopEvent) { CloseHandle(m_hStopEvent); m_hStopEvent = nullptr; }
+        m_threadId = 0;
     }
 
     static DWORD WINAPI PipeThreadProc(LPVOID param) {
-        static_cast<DeskProvider*>(param)->RunPipeLoop();
-        return 0;
+        auto* self = static_cast<DeskProvider*>(param);
+        const HMODULE hModule = self->m_hModule;
+        self->RunPipeLoop();
+        self->Release(); // may delete the provider; nothing below touches it
+        FreeLibraryAndExitThread(hModule, 0);
     }
 
     void RunPipeLoop() {
@@ -906,7 +957,7 @@ private:
                 // Keep the name owned: open the next listening instance before this one is closed.
                 HANDLE hNext = CreatePipeInstance(&sa, false);
                 HandlePipeClient(hPipe);
-                FlushFileBuffers(hPipe);
+                WaitForClientClose(hPipe, 2000);
                 DisconnectNamedPipe(hPipe);
                 CloseHandle(hPipe);
                 hPipe = hNext; // INVALID_HANDLE_VALUE -> re-created as a first instance on the next pass
@@ -958,15 +1009,45 @@ private:
         return !out.empty();
     }
 
-    static void WritePipeReply(HANDLE hPipe, const std::string& reply) {
+    // Writes within 1 s or until stopped; a write that does not complete is cancelled before the
+    // OVERLAPPED leaves scope.
+    bool WritePipeReply(HANDLE hPipe, const std::string& reply) {
         OVERLAPPED wov{};
         wov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!wov.hEvent) return false;
         DWORD written = 0;
-        if (!WriteFile(hPipe, reply.data(), static_cast<DWORD>(reply.size()), &written, &wov)
-            && GetLastError() == ERROR_IO_PENDING) {
-            WaitForSingleObject(wov.hEvent, 1000);
+        BOOL ok = WriteFile(hPipe, reply.data(), static_cast<DWORD>(reply.size()), &written, &wov);
+        if (!ok && GetLastError() == ERROR_IO_PENDING) {
+            HANDLE waits[2] = { m_hStopEvent, wov.hEvent };
+            if (WaitForMultipleObjects(2, waits, FALSE, 1000) == WAIT_OBJECT_0 + 1) {
+                ok = GetOverlappedResult(hPipe, &wov, &written, FALSE);
+            } else {
+                CancelIoEx(hPipe, &wov);
+                GetOverlappedResult(hPipe, &wov, &written, TRUE);
+                ok = FALSE;
+            }
         }
         CloseHandle(wov.hEvent);
+        return ok && written == reply.size();
+    }
+
+    // Gives the client time to read the reply before DisconnectNamedPipe discards unread data. Unlike
+    // FlushFileBuffers (which waits for as long as the client does not read) this is bounded and wakes
+    // on stop: it returns when the client closes its end, sends anything, or timeoutMs passes.
+    void WaitForClientClose(HANDLE hPipe, DWORD timeoutMs) {
+        OVERLAPPED ov{};
+        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ov.hEvent) return;
+        char ignored = 0;
+        DWORD bytesRead = 0;
+        if (!ReadFile(hPipe, &ignored, 1, &bytesRead, &ov) && GetLastError() == ERROR_IO_PENDING) {
+            HANDLE waits[2] = { m_hStopEvent, ov.hEvent };
+            if (WaitForMultipleObjects(2, waits, FALSE, timeoutMs) != WAIT_OBJECT_0 + 1) {
+                CancelIoEx(hPipe, &ov);
+            }
+            GetOverlappedResult(hPipe, &ov, &bytesRead, TRUE);
+        }
+        CloseHandle(ov.hEvent);
     }
 
     void HandlePipeClient(HANDLE hPipe) {
@@ -1092,7 +1173,9 @@ private:
     DeskCredential* m_pendingCred = nullptr;
     std::vector<std::wstring> m_userSids;
     HANDLE m_hThread = nullptr;
+    DWORD m_threadId = 0;
     HANDLE m_hStopEvent = nullptr;
+    HMODULE m_hModule = nullptr; // this DLL, pinned by the pipe thread while it runs
 };
 
 // ---------------------------------------------------------------------------

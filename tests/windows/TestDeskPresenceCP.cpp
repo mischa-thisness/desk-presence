@@ -547,7 +547,28 @@ int wmain(int argc, wchar_t** argv) {
     // Clean teardown & COM refcount leak check
     pCred2->Release();
     pCred1->Release();
+
+    // A client that connects and never reads must not hold up teardown: the pipe thread may not sit in
+    // an unbounded flush, and UnAdvise() must join it rather than give up while it still runs.
+    HANDLE staller = INVALID_HANDLE_VALUE;
+    for (int i = 0; i < 40 && staller == INVALID_HANDLE_VALUE; ++i) {
+        staller = CreateFileW(g_pipePath.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (staller == INVALID_HANDLE_VALUE) Sleep(100);
+    }
+    Expect(staller != INVALID_HANDLE_VALUE, "Stalling client connects to the pipe");
+    Sleep(300); // the provider has sent its challenge and now waits for a frame that never comes
+    const ULONGLONG unadviseStart = GetTickCount64();
     Expect(SUCCEEDED(pProv->UnAdvise()), "UnAdvise() cleanly stops pipe listener");
+    Expect(GetTickCount64() - unadviseStart < 1500,
+           "UnAdvise() returns promptly while a client stalls without reading the challenge");
+    if (staller != INVALID_HANDLE_VALUE) CloseHandle(staller);
+    {
+        HANDLE after = CreateFileW(g_pipePath.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        DWORD afterErr = GetLastError();
+        Expect(after == INVALID_HANDLE_VALUE && afterErr == ERROR_FILE_NOT_FOUND,
+               "Pipe listener has fully exited after UnAdvise() (no instance left)");
+        if (after != INVALID_HANDLE_VALUE) CloseHandle(after);
+    }
     mockEvents->Release();
     pSetUsers->Release();
     pProv->Release();
