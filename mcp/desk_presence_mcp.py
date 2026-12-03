@@ -2329,6 +2329,57 @@ def serve_http(host: str, port: int) -> int:
     return 0
 
 
+def _is_jsonrpc_reply(text: str) -> bool:
+    try:
+        obj = json.loads(text)
+    except Exception:
+        return False
+
+    def one(o: Any) -> bool:
+        return isinstance(o, dict) and o.get("jsonrpc") == "2.0" and ("result" in o or "error" in o)
+
+    if isinstance(obj, list):
+        return bool(obj) and all(one(o) for o in obj)
+    return one(obj)
+
+
+DAEMON_HTTP_ERROR_CODE = -32001
+
+
+def proxied_stdio_reply(raw_line: str, status: int, body: str) -> Optional[str]:
+    """The stdout line for a proxied message, or None when nothing must be written.
+
+    A JSON-RPC reply from the daemon is passed through. Anything else (the daemons answer the kill switch with a 503
+    and a bad token with a 401 in their REST error shape, without the request id) becomes a JSON-RPC error carrying
+    the request id, so the client gets an answer instead of an invalid line and a hang. Notifications and client
+    responses never get a reply."""
+    text = body.strip()
+    if text and _is_jsonrpc_reply(text):
+        return text
+    try:
+        req = json.loads(raw_line)
+    except Exception:
+        req = None
+    if isinstance(req, dict):
+        if "id" not in req or "method" not in req:
+            return None  # notification or a response to a server request: nothing to answer
+        rid = req.get("id")
+    else:
+        rid = None
+    message = f"daemon_http_{status}"
+    data: Dict[str, Any] = {"http_status": status}
+    try:
+        detail = json.loads(text) if text else None
+    except Exception:
+        detail = None
+    if isinstance(detail, dict):
+        if isinstance(detail.get("error"), str) and detail["error"]:
+            message = sanitize_free_text(detail["error"], MAX_LOG_LINE_LEN)
+        if isinstance(detail.get("hint"), str) and detail["hint"]:
+            data["hint"] = sanitize_free_text(detail["hint"], MAX_LOG_LINE_LEN)
+    return json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": DAEMON_HTTP_ERROR_CODE, "message": message, "data": data}})
+
+
 def serve_stdio() -> int:
     for raw in sys.stdin:
         line = raw.strip()
@@ -2337,10 +2388,10 @@ def serve_stdio() -> int:
         proxied = proxy_to_desktop_mcp(line)
         if proxied is not None:
             status, body = proxied
-            if status == 202 or not body.strip():
-                continue
-            sys.stdout.write(body.strip() + "\n")
-            sys.stdout.flush()
+            reply = proxied_stdio_reply(line, status, body)
+            if reply is not None:
+                sys.stdout.write(reply + "\n")
+                sys.stdout.flush()
             continue
 
         try:
@@ -2942,6 +2993,37 @@ def run_self_test() -> int:
                        and len(_CaptureHandler.seen) == seen_before_breaker + 1,
                        "stdio proxy probes an unreachable daemon once (short connect), then answers from the fallback "
                        "without dialing until the retry window ends")
+
+                # Non-JSON-RPC daemon answers (503 kill switch, 401 bad token) become JSON-RPC errors with the request id.
+                os.environ["DESK_PRESENCE_URL"] = f"http://127.0.0.1:{port}"
+                init_line = json.dumps({"jsonrpc": "2.0", "id": 41, "method": "initialize", "params": {}})
+                _edit_config_on_disk(agent_mcp_enabled=False)
+                try:
+                    ks_live = proxy_to_desktop_mcp(init_line)
+                finally:
+                    _edit_config_on_disk(agent_mcp_enabled=True)
+                reply_ks = json.loads(proxied_stdio_reply(init_line, *ks_live) or "{}") if ks_live else {}
+                unauth_body = json.dumps(_UNAUTHORIZED_BODY)
+                call_line = json.dumps({"jsonrpc": "2.0", "id": "c-7", "method": "tools/call", "params": {"name": "presence_status"}})
+                ks_body = json.dumps({"ok": False, "error": "agent_mcp_disabled", "hint": "Set agent_mcp_enabled=true"})
+                reply_503 = json.loads(proxied_stdio_reply(call_line, 503, ks_body) or "{}")
+                reply_500 = json.loads(proxied_stdio_reply(call_line, 500, "<html>oops</html>") or "{}")
+                rpc_body = json.dumps({"jsonrpc": "2.0", "id": "c-7", "error": {"code": -32001, "message": "x"}})
+                note_line = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"})
+                client_resp_line = json.dumps({"jsonrpc": "2.0", "id": 5, "result": {}})
+                reply_401 = json.loads(proxied_stdio_reply(init_line, 401, unauth_body) or "{}")
+                expect(ks_live is not None and ks_live[0] == 503 and reply_ks.get("id") == 41
+                       and reply_ks.get("error", {}).get("code") == DAEMON_HTTP_ERROR_CODE
+                       and reply_ks.get("error", {}).get("message") == "agent_mcp_disabled"
+                       and reply_401.get("id") == 41 and reply_401.get("error", {}).get("message") == "unauthorized"
+                       and reply_503.get("id") == "c-7" and reply_503.get("error", {}).get("message") == "agent_mcp_disabled"
+                       and reply_503.get("error", {}).get("data", {}).get("http_status") == 503
+                       and reply_500.get("error", {}).get("message") == "daemon_http_500"
+                       and proxied_stdio_reply(call_line, 403, rpc_body) == rpc_body
+                       and proxied_stdio_reply(note_line, 503, ks_body) is None
+                       and proxied_stdio_reply(note_line, 202, "") is None
+                       and proxied_stdio_reply(client_resp_line, 202, "") is None,
+                       "stdio proxy turns non-JSON-RPC 401/503 daemon answers into JSON-RPC errors with the request id")
                 expect(not _is_loopback_url("http://192.0.2.10:18431") and not _is_loopback_url("http://127.0.0.1.example.com:18431")
                        and _is_loopback_url("http://localhost:18431") and _is_loopback_url("http://[::1]:18431/mcp"),
                        "stdio proxy never offers the per-install token to a non-loopback DESK_PRESENCE_URL")
