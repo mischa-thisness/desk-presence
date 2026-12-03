@@ -3133,6 +3133,15 @@ func runSelfTest() -> Int32 {
         let (csrfCode, _) = httpCall(method: "GET", path: "/api/v1/status", origin: "https://evil.example")
         expect(csrfCode == 403, "Browser Origin header rejected with 403 (CSRF protection)")
 
+        let hp: UInt16 = srv.boundPort
+        let goodHosts: [String] = ["127.0.0.1:\(hp)", "localhost:\(hp)", "LOCALHOST:\(hp)", "[::1]:\(hp)", "192.0.2.10:\(hp)"]
+        let badHosts: [String] = ["", "attacker.example:\(hp)", "127.0.0.1.attacker.example:\(hp)", "localhost.:\(hp)", "app.localhost:\(hp)",
+                                  "127.0.0.1:\(Int(hp) + 1)", "127.0.0.1", "127.1:\(hp)", "[::1]x:\(hp)", "::1:\(hp)", "127.0.0.1:\(hp)@attacker.example", "127.0.0.1:", "[::1]:"]
+        let goodHostsOk: Bool = goodHosts.allSatisfy { S.isAllowedHostHeader($0, listenPort: hp) } && S.isAllowedHostHeader("127.0.0.1", listenPort: 80)
+        let badHostsOk: Bool = !badHosts.contains { S.isAllowedHostHeader($0, listenPort: hp) } && !S.isAllowedHostHeader(nil, listenPort: hp)
+        expect(goodHostsOk, "Host allow-list accepts localhost and IP literals on the listening port")
+        expect(badHostsOk, "Host allow-list rejects DNS names, other ports and a missing Host header")
+
         let (iCode, iTxt) = httpCall(method: "POST", path: "/mcp", body: #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-01-26"}}"#)
         expect(iCode == 200 && iTxt.contains("2026-01-26"), "POST /mcp initialize negotiates 2026-01-26")
 

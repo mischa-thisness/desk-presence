@@ -1685,6 +1685,49 @@ def authorize_bearer(is_loopback: bool, provided: str, local_token: str, remote_
     return remote_ok or local_ok
 
 
+def _is_dotted_quad(s: str) -> bool:
+    parts = s.split(".")
+    return len(parts) == 4 and all(1 <= len(p) <= 3 and p.isascii() and p.isdigit() and int(p) <= 255 for p in parts)
+
+
+def is_allowed_host_header(host_header: Optional[str], listen_port: int) -> bool:
+    """DNS-rebinding defence (parity: AgentServer.IsAllowedHostHeader in C#, isAllowedHostHeader in Swift).
+
+    A page whose hostname re-resolves to 127.0.0.1 makes same-origin requests without an Origin header but with
+    its own name in Host, so only "localhost" or an IP literal on the listening port is accepted. A missing Host
+    header is rejected as well.
+    """
+    h = (host_header or "").strip()
+    if not h or len(h) > 64:
+        return False
+    if h.startswith("["):
+        close = h.find("]")
+        if close < 0:
+            return False
+        name, rest = h[1:close], h[close + 1:]
+        if rest and not rest.startswith(":"):
+            return False
+        port_part = rest[1:] if rest else ""
+        try:
+            socket.inet_pton(socket.AF_INET6, name)
+        except (OSError, ValueError):
+            return False
+    else:
+        if h.count(":") > 1:
+            return False
+        name, _, port_part = h.partition(":")
+        if name.lower() != "localhost" and not _is_dotted_quad(name):
+            return False
+    if h.endswith(":"):
+        return False
+    port = 80
+    if port_part:
+        if len(port_part) > 5 or not (port_part.isascii() and port_part.isdigit()):
+            return False
+        port = int(port_part)
+    return port == listen_port
+
+
 def _make_http_handler(session_id: str, local_token: Optional[str] = None):
     """local_token pins the per-install token (tests); by default it is read from agent_token on every request,
     so a rotated file takes effect without a restart."""
@@ -1712,6 +1755,10 @@ def _make_http_handler(session_id: str, local_token: Optional[str] = None):
         def _authorize(self) -> bool:
             if self.headers.get("Origin") is not None:
                 self._send_json(403, {"ok": False, "error": "browser_origin_forbidden"})
+                return False
+            # DNS-rebinding defence: same-origin requests carry no Origin, but their Host is still the attacker's name.
+            if not is_allowed_host_header(self.headers.get("Host"), self._server_port()):
+                self._send_json(403, {"ok": False, "error": "host_not_allowed"})
                 return False
             client_ip = (self.client_address[0] if self.client_address else "")
             is_loopback = client_ip in ("127.0.0.1", "::1")
@@ -2444,6 +2491,24 @@ def run_self_test() -> int:
                 except urllib.error.HTTPError as e:
                     csrf_code = e.code
                 expect(csrf_code == 403, "HTTP rejects browser Origin header with 403")
+
+                good_hosts = [f"127.0.0.1:{port}", f"localhost:{port}", f"LOCALHOST:{port}", f"[::1]:{port}", f"192.0.2.10:{port}"]
+                bad_hosts = [None, "", f"attacker.example:{port}", f"127.0.0.1.attacker.example:{port}", f"localhost.:{port}",
+                             f"app.localhost:{port}", f"127.0.0.1:{port + 1}", "127.0.0.1", f"127.1:{port}", f"[::1]x:{port}",
+                             f"::1:{port}", f"127.0.0.1:{port}@attacker.example", "127.0.0.1:", "[::1]:"]
+                expect(all(is_allowed_host_header(h, port) for h in good_hosts) and is_allowed_host_header("127.0.0.1", 80),
+                       "Host allow-list accepts localhost and IP literals on the listening port")
+                expect(not any(is_allowed_host_header(h, port) for h in bad_hosts)
+                       and not is_allowed_host_header("127.0.0.1:", 80) and not is_allowed_host_header("[::1]:", 80),
+                       "Host allow-list rejects DNS names, other ports and a missing Host header")
+                rebind_req = urllib.request.Request(f"{base}/api/v1/status", headers={"Host": f"attacker.example:{port}"})
+                rebind_code, rebind_body = 0, ""
+                try:
+                    _authed_urlopen(rebind_req, timeout=5)
+                except urllib.error.HTTPError as e:
+                    rebind_code, rebind_body = e.code, e.read().decode("utf-8", errors="replace")
+                expect(rebind_code == 403 and "host_not_allowed" in rebind_body,
+                       "HTTP rejects a DNS-rebinding Host header with 403 even with a valid token")
 
                 # Streamable HTTP MCP POST /mcp
                 mcp_req = urllib.request.Request(

@@ -139,7 +139,7 @@ curl -N -H "$AUTH" http://127.0.0.1:18431/api/v1/events
 
 ## Safety & Security Guardrails
 
-- **Loopback-Only Default (`127.0.0.1:18431`):** Rejects any browser `Origin:` header (`403 browser_origin_forbidden`) against CSRF and DNS-rebinding, and returns `Cache-Control: no-store`.
+- **Loopback-Only Default (`127.0.0.1:18431`):** Rejects any browser `Origin:` header (`403 browser_origin_forbidden`) against CSRF, rejects any `Host:` other than `localhost:<port>` or an IP literal on the listening port (`403 host_not_allowed`) against DNS rebinding, and returns `Cache-Control: no-store`. Clients behind a reverse proxy must forward `Host: 127.0.0.1:<port>`.
 - **Per-Install Token on Every Route:** All routes (`/mcp`, `/api/v1/*`, SSE, `/openapi.json`, `/.well-known/agent.json`) require `Authorization: Bearer <contents of agent_token>` and answer `401` otherwise, loopback included. The token is never logged or returned by any tool, and the stdio proxy only sends it to a loopback daemon.
 - **Constant-Time Remote Auth:** Optional `"agent_remote_token"` in `config.json` (or `DESK_PRESENCE_TOKEN` env var) enforces constant-time `Authorization: Bearer <token>` on remote requests.
 - **Master Kill Switch (`agent_mcp_enabled`, default `true`):** Set `"agent_mcp_enabled": false` in `~/.config/desk-presence/config.json` to immediately return `503` on `/mcp` and `/api/v1/*`. The stdio fallback honours it too: `tools/call` and `resources/read` answer with the JSON-RPC error `agent_mcp_disabled`.

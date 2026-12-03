@@ -20,7 +20,8 @@ namespace DeskPresence;
 ///   - GET  /openapi.json (OpenAPI 3.1.0 schema)
 ///   - GET  /.well-known/agent.json (machine-readable agent discovery manifest)
 /// Security: loopback-only by default, per-install Bearer token required on every route (401 otherwise,
-/// loopback included), browser Origin: CSRF block (403), Cache-Control: no-store, constant-time token
+/// loopback included), browser Origin: CSRF block (403), Host allow-list against DNS rebinding (403),
+/// Cache-Control: no-store, constant-time token
 /// comparison, master agent_mcp_enabled kill switch, secret redaction.
 /// </summary>
 public sealed class AgentServer : IDisposable
@@ -138,6 +139,58 @@ public sealed class AgentServer : IDisposable
         // The token file may have been replaced since it was loaded (rotation); re-read it at most every few seconds.
         local = Program.GetAgentLocalToken(reloadFromDisk: true);
         return !string.IsNullOrEmpty(local) && ConstantTimeEquals(provided, local);
+    }
+
+    /// <summary>
+    /// DNS-rebinding defence. A page on attacker.example that re-resolves its name to 127.0.0.1 makes same-origin
+    /// requests (no Origin header) whose Host is still attacker.example, so only "localhost" or an IP literal
+    /// ("127.0.0.1", "[::1]", or a LAN address in remote mode) is accepted, and only with the port this server listens on.
+    /// A missing Host header is rejected as well. Parity: DeskPresenceAgentServer.isAllowedHostHeader (Swift) and
+    /// is_allowed_host_header (Python).
+    /// </summary>
+    public static bool IsAllowedHostHeader(string? hostHeader, int listenPort)
+    {
+        string h = hostHeader?.Trim() ?? "";
+        if (h.Length == 0 || h.Length > 64) return false;
+        string name;
+        string portPart;
+        if (h[0] == '[')
+        {
+            int close = h.IndexOf(']');
+            if (close < 0) return false;
+            name = h[1..close];
+            string rest = h[(close + 1)..];
+            if (rest.Length == 0) portPart = "";
+            else if (rest[0] == ':') portPart = rest[1..];
+            else return false;
+            if (!IPAddress.TryParse(name, out var v6) || v6.AddressFamily != AddressFamily.InterNetworkV6) return false;
+        }
+        else
+        {
+            int colon = h.IndexOf(':');
+            if (colon >= 0 && h.IndexOf(':', colon + 1) >= 0) return false;
+            name = colon >= 0 ? h[..colon] : h;
+            portPart = colon >= 0 ? h[(colon + 1)..] : "";
+            if (!string.Equals(name, "localhost", StringComparison.OrdinalIgnoreCase) && !IsDottedQuad(name)) return false;
+        }
+        if (h.EndsWith(':')) return false;
+        int port = 80;
+        if (portPart.Length > 0)
+        {
+            if (portPart.Length > 5 || !portPart.All(char.IsAsciiDigit) || !int.TryParse(portPart, out port)) return false;
+        }
+        return port == listenPort;
+    }
+
+    private static bool IsDottedQuad(string s)
+    {
+        string[] parts = s.Split('.');
+        if (parts.Length != 4) return false;
+        foreach (string p in parts)
+        {
+            if (p.Length is < 1 or > 3 || !p.All(char.IsAsciiDigit) || int.Parse(p) > 255) return false;
+        }
+        return true;
     }
 
     public static bool IsWellFormedAgentToken(string? token)
@@ -415,10 +468,17 @@ public sealed class AgentServer : IDisposable
                     }
                 }
 
-                // Browser CSRF / DNS-Rebinding Defense: reject any request carrying an Origin: header
+                // Browser CSRF defence: reject any request carrying an Origin: header
                 if (headers.ContainsKey("Origin"))
                 {
                     await WriteJsonAsync(stream, 403, "{\"ok\":false,\"error\":\"browser_origin_forbidden\"}", null, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                // DNS-rebinding defence: same-origin requests carry no Origin, but their Host is still the attacker's name
+                if (!IsAllowedHostHeader(headers.GetValueOrDefault("Host"), _port))
+                {
+                    await WriteJsonAsync(stream, 403, "{\"ok\":false,\"error\":\"host_not_allowed\"}", null, ct).ConfigureAwait(false);
                     return;
                 }
 

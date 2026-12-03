@@ -28,7 +28,7 @@ Licensed under the [MIT License](LICENSE).
   - **Universal Stdio & Standalone HTTP MCP (`mcp/desk_presence_mcp.py`):** Pure Python 3.10+ stdlib (zero pip packages) supporting fast-path proxy to `:18431/mcp`, full offline config/IPC/HMAC fallback, `--http` mode, `--print-config`, and isolated `--self-test`.
   - **10 Intent-Shaped Tools + 4 Live Resources + 3 Prompts:** Full read/write control over live proximity telemetry, transition logs, Bedtime Sleep Mode, timed pause/resume, RSSI hysteresis calibration, peer management, cryptographic BLE frame verification, sanitized config, diagnostics, and strictly gated power actions.
   - **Local REST API v1 + OpenAPI 3.1 + Live SSE Events:** `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` real-time SSE stream, plus repo-root [llms.txt](llms.txt), [AGENTS.md](AGENTS.md), and portable [skills/desk-presence/SKILL.md](skills/desk-presence/SKILL.md).
-  - **Built-In Security Guardrails:** Loopback-only (`127.0.0.1`) default, browser `Origin:` CSRF rejection (`403`), `Cache-Control: no-store`, per-install Bearer token on every route, `agent_mcp_enabled` kill switch, gated unlock (`agent_allow_unlock: false` by default, file-only opt-in + `confirm: true` + phone proximity), file-only security guardrails, and zero secret leakage.
+  - **Built-In Security Guardrails:** Loopback-only (`127.0.0.1`) default, browser `Origin:` CSRF rejection and `Host:` allow-list against DNS rebinding (`403`), `Cache-Control: no-store`, per-install Bearer token on every route, `agent_mcp_enabled` kill switch, gated unlock (`agent_allow_unlock: false` by default, file-only opt-in + `confirm: true` + phone proximity), file-only security guardrails, and zero secret leakage.
 
 - **Cryptographically Signed BLE Beacons (Zero Pairing · Zero Cloud):**
   - 15-byte canonical payload (`version || node_id || flags || 30s_time_bucket || HMAC-SHA256[:8]`) over Service UUID `0xFD43` / Company ID `0x4D47` (Manufacturer Data on Android/Windows; Base64URL `DP...` LocalName on macOS). See [protocol/PROTOCOL.md](protocol/PROTOCOL.md).
@@ -302,7 +302,7 @@ Security guardrails are **file-only**: `agent_allow_unlock`, `agent_allow_lock`,
 
 - **Zero Cloud / Zero Pairing:** All proximity advertisements are stateless, non-connectable BLE frames authenticated with 256-bit `HMAC-SHA256` and 30-second rolling time buckets.
 - **OS-Native Credential Isolation:** Windows unlock credentials use `LocalMachine` DPAPI + `secret.hex` entropy under a `SYSTEM` + `Administrators`-only directory and single-use `SecureZeroMemory` wiping; macOS uses stock login Keychain silent reads (`LAContext.interactionNotAllowed = true`).
-- **Hardened Loopback MCP Plane:** Strict `127.0.0.1` bind by default, a per-install Bearer token required on every request (`401` otherwise, loopback included), browser `Origin:` CSRF rejection (`403`), `Cache-Control: no-store`, constant-time token comparison, automatic secret redaction in `presence://config`, file-only guardrails, and proximity-gated `unlock` protection.
+- **Hardened Loopback MCP Plane:** Strict `127.0.0.1` bind by default, a per-install Bearer token required on every request (`401` otherwise, loopback included), browser `Origin:` CSRF rejection and DNS-rebinding `Host:` check (`403`), `Cache-Control: no-store`, constant-time token comparison, automatic secret redaction in `presence://config`, file-only guardrails, and proximity-gated `unlock` protection.
 
 Read the full threat model in [SECURITY.md](SECURITY.md).
 

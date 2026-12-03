@@ -2080,6 +2080,27 @@ public static class Program
             var originResp = http.SendAsync(originReq).GetAwaiter().GetResult();
             Expect((int)originResp.StatusCode == 403, "Browser Origin header rejected with 403 (CSRF protection)");
 
+            int hostPort = srv.Port;
+            Expect(AgentServer.IsAllowedHostHeader($"127.0.0.1:{hostPort}", hostPort) && AgentServer.IsAllowedHostHeader($"localhost:{hostPort}", hostPort)
+                   && AgentServer.IsAllowedHostHeader($"LOCALHOST:{hostPort}", hostPort) && AgentServer.IsAllowedHostHeader($"[::1]:{hostPort}", hostPort)
+                   && AgentServer.IsAllowedHostHeader($"192.0.2.10:{hostPort}", hostPort) && AgentServer.IsAllowedHostHeader("127.0.0.1", 80),
+                "Host allow-list accepts localhost and IP literals on the listening port");
+            Expect(!AgentServer.IsAllowedHostHeader(null, hostPort) && !AgentServer.IsAllowedHostHeader("", hostPort)
+                   && !AgentServer.IsAllowedHostHeader($"attacker.example:{hostPort}", hostPort) && !AgentServer.IsAllowedHostHeader($"127.0.0.1.attacker.example:{hostPort}", hostPort)
+                   && !AgentServer.IsAllowedHostHeader($"localhost.:{hostPort}", hostPort) && !AgentServer.IsAllowedHostHeader($"app.localhost:{hostPort}", hostPort)
+                   && !AgentServer.IsAllowedHostHeader($"127.0.0.1:{hostPort + 1}", hostPort) && !AgentServer.IsAllowedHostHeader("127.0.0.1", hostPort)
+                   && !AgentServer.IsAllowedHostHeader($"127.1:{hostPort}", hostPort) && !AgentServer.IsAllowedHostHeader($"[::1]x:{hostPort}", hostPort)
+                   && !AgentServer.IsAllowedHostHeader($"::1:{hostPort}", hostPort) && !AgentServer.IsAllowedHostHeader("127.0.0.1:", 80) && !AgentServer.IsAllowedHostHeader("[::1]:", 80) && !AgentServer.IsAllowedHostHeader($"127.0.0.1:{hostPort}@attacker.example", hostPort),
+                "Host allow-list rejects DNS names, other ports and a missing Host header");
+            var rebindReq = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/api/v1/status");
+            rebindReq.Headers.Host = $"attacker.example:{hostPort}";
+            var rebindResp = http.SendAsync(rebindReq).GetAwaiter().GetResult();
+            string rebindTxt = rebindResp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+            Expect((int)rebindResp.StatusCode == 403 && rebindTxt.Contains("host_not_allowed") && !rebindTxt.Contains("\"state\""),
+                "DNS-rebinding Host header rejected with 403 even with a valid token");
+            Expect(!diagTxt.Contains("sid=") && !diagTxt.Contains("S-1-5-"),
+                "/api/v1/diagnostics does not expose the stored account name or SID");
+
             var initBody = new StringContent("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-01-26"}}""", Encoding.UTF8, "application/json");
             var initResp = http.PostAsync($"{baseUrl}/mcp", initBody).GetAwaiter().GetResult();
             string initTxt = initResp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
@@ -4379,7 +4400,8 @@ public static class Program
                     ["cp_v2_registered"] = cpReg,
                     ["dpapi_credential_saved"] = CredentialVault.HasCredential(),
                     ["dpapi_credential_decryptable"] = dpapiOk,
-                    ["dpapi_info"] = dpapiInfo,
+                    // Only an error code over the API; the account name and SID stay in the local --diagnose output.
+                    ["dpapi_info"] = dpapiOk ? "ok" : dpapiInfo,
                     ["workstation_locked"] = Win32.IsWorkstationLocked(),
                     ["default_audio_muted"] = WinAudioControl.IsDefaultOutputMuted(),
                     ["config_exists"] = File.Exists(ConfigPath),

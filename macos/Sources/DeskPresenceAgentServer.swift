@@ -73,6 +73,53 @@ final class DeskPresenceAgentServer: @unchecked Sendable {
     static let agentTokenDisplayPath = "~/.config/desk-presence/agent_token"
     static let agentTokenPlaceholder = "REPLACE_WITH_CONTENTS_OF_agent_token"
 
+    /// DNS-rebinding defence (parity: AgentServer.IsAllowedHostHeader in C#, is_allowed_host_header in Python).
+    /// A page whose hostname re-resolves to 127.0.0.1 makes same-origin requests without an Origin header but
+    /// with its own name in Host, so only "localhost" or an IP literal on the listening port is accepted.
+    /// A missing Host header is rejected as well.
+    static func isAllowedHostHeader(_ hostHeader: String?, listenPort: UInt16) -> Bool {
+        let h = (hostHeader ?? "").trimmingCharacters(in: .whitespaces)
+        if h.isEmpty || h.count > 64 { return false }
+        let name: String
+        let portPart: String
+        if h.hasPrefix("[") {
+            guard let close = h.firstIndex(of: "]") else { return false }
+            name = String(h[h.index(after: h.startIndex)..<close])
+            let rest = String(h[h.index(after: close)...])
+            if rest.isEmpty {
+                portPart = ""
+            } else if rest.hasPrefix(":") {
+                portPart = String(rest.dropFirst())
+            } else {
+                return false
+            }
+            var v6 = in6_addr()
+            guard inet_pton(AF_INET6, name, &v6) == 1 else { return false }
+        } else {
+            let pieces = h.split(separator: ":", omittingEmptySubsequences: false)
+            if pieces.count > 2 { return false }
+            name = String(pieces[0])
+            portPart = pieces.count == 2 ? String(pieces[1]) : ""
+            if name.lowercased() != "localhost" && !isDottedQuad(name) { return false }
+        }
+        if h.hasSuffix(":") { return false }
+        var port = 80
+        if !portPart.isEmpty {
+            guard portPart.count <= 5, portPart.allSatisfy({ $0.isASCII && $0.isNumber }), let parsed = Int(portPart) else { return false }
+            port = parsed
+        }
+        return port == Int(listenPort)
+    }
+
+    private static func isDottedQuad(_ s: String) -> Bool {
+        let parts = s.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        for part in parts {
+            guard (1...3).contains(part.count), part.allSatisfy({ $0.isASCII && $0.isNumber }), let v = Int(part), v <= 255 else { return false }
+        }
+        return true
+    }
+
     static func isWellFormedAgentToken(_ token: String) -> Bool {
         let bytes = Array(token.utf8)
         guard bytes.count >= 32, bytes.count <= 128 else { return false }
@@ -401,9 +448,15 @@ final class DeskPresenceAgentServer: @unchecked Sendable {
             }
         }
 
-        // Browser CSRF / DNS-Rebinding Defense: reject any Origin: header with 403
+        // Browser CSRF defence: reject any Origin: header with 403
         if headers["origin"] != nil {
             sendJson(fd: fd, status: 403, obj: ["ok": false, "error": "browser_origin_forbidden"])
+            return
+        }
+
+        // DNS-rebinding defence: same-origin requests carry no Origin, but their Host is still the attacker's name
+        if !Self.isAllowedHostHeader(headers["host"], listenPort: boundPort) {
+            sendJson(fd: fd, status: 403, obj: ["ok": false, "error": "host_not_allowed"])
             return
         }
 
