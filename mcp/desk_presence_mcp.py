@@ -959,20 +959,34 @@ def standalone_events(limit: int = 50, flt: Optional[str] = None) -> Dict[str, A
     }
 
 
-def _find_native_cli() -> Optional[str]:
-    if current_platform() == "macos":
-        for cand in (
+def _native_cli_candidates() -> List[Path]:
+    """Absolute, known install locations of the native CLI, in order of preference.
+
+    PATH and the current directory are never searched: on Windows shutil.which() looks in the current directory
+    first, so a DeskPresenceService.exe planted in whatever directory the MCP client was started from would run.
+    """
+    plat = current_platform()
+    if plat == "macos":
+        return [
             Path("/Applications/DeskPresence.app/Contents/MacOS/DeskPresence"),
-            Path.home() / ".local" / "bin" / "desk-presence",
-        ):
-            if cand.exists():
-                return str(cand)
-        return shutil.which("desk-presence")
-    if current_platform() == "windows":
-        repo_exe = Path(__file__).resolve().parent.parent / "windows" / "publish" / "service" / "DeskPresenceService.exe"
-        if repo_exe.exists():
-            return str(repo_exe)
-        return shutil.which("DeskPresenceService.exe")
+            Path.home() / ".local" / "bin" / "desk-presence",  # symlink created by macos/build.sh
+        ]
+    if plat == "windows":
+        cands: List[Path] = []
+        for var in ("ProgramW6432", "ProgramFiles"):
+            base = os.environ.get(var, "").strip()
+            if base and Path(base).is_absolute():
+                cands.append(Path(base) / "DeskPresence" / "DeskPresenceService.exe")  # installed by register-cp.ps1
+        # Build output next to this script (repo checkout), resolved from __file__, never from the working directory.
+        cands.append(Path(__file__).resolve().parent.parent / "windows" / "publish" / "service" / "DeskPresenceService.exe")
+        return cands
+    return []
+
+
+def _find_native_cli() -> Optional[str]:
+    for cand in _native_cli_candidates():
+        if cand.is_absolute() and cand.is_file():
+            return str(cand)
     return None
 
 
@@ -2394,6 +2408,25 @@ def run_self_test() -> int:
             ok, diag = execute_standalone_tool("presence_diagnostics", {"include_logs": True})
             expect(ok and diag.get("checks", {}).get("secret_loaded") is True and test_secret_hex not in json.dumps(diag),
                    "presence_diagnostics checks hygiene without exposing secrets")
+
+            # The native CLI is only taken from absolute install paths, never from PATH or the working directory.
+            plant_dir = td_path / "planted"
+            plant_dir.mkdir()
+            planted = [plant_dir / "DeskPresenceService.exe", plant_dir / "desk-presence"]
+            for f in planted:
+                f.write_bytes(b"")
+                f.chmod(0o755)
+            saved_cwd, saved_path = os.getcwd(), os.environ.get("PATH", "")
+            try:
+                os.chdir(plant_dir)
+                os.environ["PATH"] = str(plant_dir) + os.pathsep + saved_path
+                found_cli = _find_native_cli()
+            finally:
+                os.chdir(saved_cwd)
+                os.environ["PATH"] = saved_path
+            expect(all(c.is_absolute() for c in _native_cli_candidates())
+                   and (found_cli is None or Path(found_cli).resolve().parent != plant_dir.resolve()),
+                   "Native CLI is resolved from absolute install paths only, never from PATH or the current directory")
 
             # 3) Live ephemeral --http endpoint verification (MCP, REST, OpenAPI, Manifest, SSE, CSRF 403, Kill Switch 503)
             # Per-install control-plane token: created once, owner-only, stable, never sent to other hosts.
