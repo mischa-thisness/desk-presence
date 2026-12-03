@@ -703,12 +703,15 @@ final class DeskPresenceAgentServer: @unchecked Sendable {
         }
     }
 
-    private static func parseQuery(_ qs: String) -> [String: String] {
+    /// Parses `a=1&b=2` into lowercase keys. Never traps: empty pairs ("&&"), empty keys ("=", "=x") and
+    /// bare keys ("a") are all valid input from any local caller; pairs with an empty key are ignored.
+    static func parseQuery(_ qs: String) -> [String: String] {
         var out: [String: String] = [:]
         guard !qs.isEmpty else { return out }
         for pair in qs.split(separator: "&") {
-            let kv = pair.split(separator: "=", maxSplits: 1)
-            let k = String(kv[0]).removingPercentEncoding ?? String(kv[0])
+            let kv = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard let rawKey = kv.first, !rawKey.isEmpty else { continue }
+            let k = String(rawKey).removingPercentEncoding ?? String(rawKey)
             let v = kv.count > 1 ? (String(kv[1]).removingPercentEncoding ?? String(kv[1])) : ""
             out[k.lowercased()] = v
         }

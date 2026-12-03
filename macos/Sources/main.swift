@@ -3906,6 +3906,17 @@ func runSelfTest() -> Int32 {
         let (csrfCode, _) = httpCall(method: "GET", path: "/api/v1/status", origin: "https://evil.example")
         expect(csrfCode == 403, "Browser Origin header rejected with 403 (CSRF protection)")
 
+        // Malformed query strings never trap the daemon (an empty key used to index an empty split result).
+        let oddQuery: [String: String] = S.parseQuery("&=&a=1&=x&B=%41&&flag")
+        expect(S.parseQuery("=").isEmpty && S.parseQuery("&=&").isEmpty && S.parseQuery("&&").isEmpty
+               && oddQuery == ["a": "1", "b": "A", "flag": ""],
+               "parseQuery ignores empty pairs and empty keys without trapping")
+        let (qCode1, _) = httpCall(method: "GET", path: "/api/v1/status?=")
+        let (qCode2, _) = httpCall(method: "GET", path: "/api/v1/peers?&=&limit=5&=")
+        let (qCode3, _) = httpCall(method: "GET", path: "/api/v1/status")
+        expect(qCode1 == 200 && qCode2 == 200 && qCode3 == 200,
+               "GET with query strings '?=' and '?&=&' is answered and the server keeps running")
+
         // SSE back-pressure: a subscriber that never reads must not block the broadcaster (bleQueue in the
         // daemon), and is dropped once its bounded backlog overflows.
         let sseFD: Int32 = Darwin.socket(AF_INET, SOCK_STREAM, 0)
