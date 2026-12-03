@@ -34,6 +34,11 @@ swiftc -O -target "$TARGET" \
   "$ROOT/Sources/main.swift"
 
 cp "$ROOT/Info.plist" "$APP/Contents/Info.plist"
+# Record the commit this build came from (build_version in status.json, /api/v1/status, service_started).
+GIT_SHA="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || true)"
+if [ -n "$GIT_SHA" ]; then
+  /usr/libexec/PlistBuddy -c "Add :DPGitCommit string $GIT_SHA" "$APP/Contents/Info.plist"
+fi
 
 # Hardened Runtime (--options runtime) makes dyld ignore DYLD_INSERT_LIBRARIES and similar variables and
 # turns on library validation, so another process running as you cannot load code into the binary that

@@ -526,16 +526,24 @@ public sealed class AgentServer : IDisposable
                     return;
                 }
 
-                var (status, contentType, respBody, extra) = await HandleHttpAsync(method, routeKey, query, body).ConfigureAwait(false);
+                (int, string, byte[], Dictionary<string, string>?) resp;
+                try
+                {
+                    resp = await HandleHttpAsync(method, routeKey, query, body).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    // Every request gets an answer: a handler fault is a 500, not a reset connection.
+                    Program.LogCaught("agent_http", ex);
+                    resp = JsonResp(500, new JsonObject { ["ok"] = false, ["error"] = "internal_error", ["type"] = ex.GetType().Name });
+                }
+                var (status, contentType, respBody, extra) = resp;
                 await WriteResponseAsync(stream, status, contentType, method == "HEAD" ? Array.Empty<byte>() : respBody, extra, ct).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not IOException && ex is not SocketException && ex is not OperationCanceledException)
             {
-                try
-                {
-                    Console.Error.WriteLine($"[AgentServer] {ex.GetType().Name}: {ex.Message}");
-                }
-                catch { }
+                // The daemon's stderr has no reader (headless logon task), so this goes to events.log.
+                Program.LogCaught("agent_http", ex);
             }
             catch
             {
@@ -605,6 +613,7 @@ public sealed class AgentServer : IDisposable
         404 => "Not Found",
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
+        500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "Error"
     };
@@ -908,7 +917,26 @@ public sealed class AgentServer : IDisposable
         }
     }
 
+    /// <summary>Runs one tool. A wrongly typed argument (a string where a number belongs) is reported as
+    /// invalid_arguments and any other fault as tool_failed, so REST and MCP callers always get a structured answer.</summary>
     public static (bool Ok, JsonObject Result) ExecuteTool(string name, JsonObject args)
+    {
+        try
+        {
+            return ExecuteToolCore(name, args);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or FormatException or OverflowException or ArgumentException or JsonException)
+        {
+            return (false, new JsonObject { ["ok"] = false, ["error"] = "invalid_arguments", ["tool"] = name, ["detail"] = ex.Message });
+        }
+        catch (Exception ex)
+        {
+            Program.LogCaught("tool:" + name, ex);
+            return (false, new JsonObject { ["ok"] = false, ["error"] = "tool_failed", ["tool"] = name, ["type"] = ex.GetType().Name });
+        }
+    }
+
+    private static (bool Ok, JsonObject Result) ExecuteToolCore(string name, JsonObject args)
     {
         return name switch
         {

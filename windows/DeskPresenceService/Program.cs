@@ -817,16 +817,16 @@ internal sealed class Win32PowerMonitor : IDisposable
                 {
                     int state = pbs.Data;
                     DisplayState = state;
-                    try { _onDisplayState(state); } catch { }
+                    try { _onDisplayState(state); } catch (Exception ex) { Program.LogCaught("power_monitor", ex); }
                 }
             }
             else if (ev == Win32.PBT_APMSUSPEND)
             {
-                try { _onSuspend(); } catch { }
+                try { _onSuspend(); } catch (Exception ex) { Program.LogCaught("power_monitor", ex); }
             }
             else if (ev == Win32.PBT_APMRESUMEAUTOMATIC || ev == Win32.PBT_APMRESUMESUSPEND)
             {
-                try { _onResume(); } catch { }
+                try { _onResume(); } catch (Exception ex) { Program.LogCaught("power_monitor", ex); }
             }
         }
         else if (msg == Win32.WM_WTSSESSION_CHANGE)
@@ -834,11 +834,11 @@ internal sealed class Win32PowerMonitor : IDisposable
             int reason = wParam.ToInt32();
             if (reason == Win32.WTS_SESSION_LOCK)
             {
-                try { _onSessionLock(true); } catch { }
+                try { _onSessionLock(true); } catch (Exception ex) { Program.LogCaught("power_monitor", ex); }
             }
             else if (reason == Win32.WTS_SESSION_UNLOCK)
             {
-                try { _onSessionLock(false); } catch { }
+                try { _onSessionLock(false); } catch (Exception ex) { Program.LogCaught("power_monitor", ex); }
             }
         }
         return Win32.DefWindowProcW(hWnd, msg, wParam, lParam);
@@ -1635,6 +1635,17 @@ public static class Program
             AppendEventLog($"service_already_running pid={Environment.ProcessId}: exiting, another daemon owns this account");
             return 4;
         }
+        // The logon task's console host is headless, so stderr reaches no one: crashes and background-task
+        // faults are written to events.log instead.
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+            AppendLogLineUnlocked(e.ExceptionObject is Exception ex
+                ? FormatCaught("FATAL", "unhandled", ex) + (e.IsTerminating ? " (process exits)" : "")
+                : "FATAL unhandled: non-exception object thrown");
+        TaskScheduler.UnobservedTaskException += (_, e) =>
+        {
+            AppendLogLineUnlocked(FormatCaught("WARN", "task", e.Exception.GetBaseException()));
+            e.SetObserved();
+        };
         if (ignoredEnv.Length > 0)
             AppendEventLog($"elevated_env_overrides_ignored names={string.Join(",", ignoredEnv)}");
         try
@@ -1646,7 +1657,11 @@ public static class Program
             if (_secret.Length == 32 && CredentialVault.RewrapCredential(_secret, _secret) == "rewrapped")
                 AppendEventLog("dpapi_entropy_upgraded: cred.dpapi now uses the derived dpapi-entropy key");
         }
-        catch { /* Non-elevated run: skip ProgramData ACL sync */ }
+        catch (Exception ex)
+        {
+            // Expected when started without elevation; logged so a failing elevated sync is visible too.
+            LogCaught("programdata_sync", ex);
+        }
 
         LoadPersistedSleepState();
         _screenLocked = Win32.IsWorkstationLocked();
@@ -1682,7 +1697,7 @@ public static class Program
 
         StartPublisher(force: true);
         StartWatcher();
-        AppendEventLog($"service_started pid={Environment.ProcessId} locked={_screenLocked} absent={_config.AbsentLockSec}s docked_absent={_config.DockedAbsentLockSec}s input_grace={_config.LocalInputGraceSec}s skip_dark={_config.SkipWalkAwayWhenDisplaysOff} rearm_absent={_config.RearmAbsentSec}s rearm_weak={_config.RearmWeakHoldSec}s mcp_port={_agentServer?.Port ?? mcpPort}");
+        AppendEventLog($"service_started version={BuildVersion} pid={Environment.ProcessId} locked={_screenLocked} absent={_config.AbsentLockSec}s docked_absent={_config.DockedAbsentLockSec}s input_grace={_config.LocalInputGraceSec}s skip_dark={_config.SkipWalkAwayWhenDisplaysOff} rearm_absent={_config.RearmAbsentSec}s rearm_weak={_config.RearmWeakHoldSec}s mcp_port={_agentServer?.Port ?? mcpPort}");
 
         if (_sm.SleepModeActive)
         {
@@ -1702,7 +1717,10 @@ public static class Program
             while (!cts.Token.IsCancellationRequested)
             {
                 await Task.Delay(1000, cts.Token);
-                Tick();
+                // One failed tick (a config.json held open by an editor, a WinRT hiccup) must not end the daemon:
+                // log it and try again next second.
+                try { Tick(); }
+                catch (Exception ex) when (ex is not OperationCanceledException) { ReportTickError(ex); }
             }
         }
         catch (OperationCanceledException) { }
@@ -2566,6 +2584,14 @@ public static class Program
             Expect(PostTool("presence_sleep_mode", """{"action":"enable"}""").Contains("sleep_mode") && PostTool("presence_sleep_mode", """{"action":"disable"}""").Contains("sleep_mode")
                    && !_sm.UnlockInFlight && _sm.UnlockAttemptsThisLock == 0,
                 "presence_sleep_mode enable->disable starts no unlock attempt");
+
+            // A wrongly typed argument is a structured 400, not a reset connection.
+            var badType = http.PostAsync($"{baseUrl}/api/v1/tool/presence_events",
+                new StringContent("""{"limit":"ten"}""", Encoding.UTF8, "application/json")).GetAwaiter().GetResult();
+            Expect((int)badType.StatusCode == 400 && badType.Content.ReadAsStringAsync().GetAwaiter().GetResult().Contains("invalid_arguments"),
+                "REST tool call with a mistyped argument answers 400 invalid_arguments");
+            Expect(PostTool("presence_pause", """{"action":"pause","duration_minutes":"5"}""").Contains("invalid_arguments"),
+                "MCP tools/call with a mistyped argument reports invalid_arguments");
         }
         finally
         {
@@ -2576,6 +2602,34 @@ public static class Program
             _agentLocalToken = savedAgentToken;
             try { Directory.Delete(tokenDir, recursive: true); } catch { }
         }
+
+        // Diagnostics: build version, exception log lines, and atomic writes that outlast a brief sharing lock.
+        Expect(ComputeBuildVersion("1.0.0+0123456789abcdef0123") == AgentServer.ServerVersion + "+0123456789ab"
+               && ComputeBuildVersion("1.0.0") == AgentServer.ServerVersion && ComputeBuildVersion(null) == AgentServer.ServerVersion
+               && ComputeBuildVersion("1.0.0+not-a-sha") == AgentServer.ServerVersion,
+            "Build version carries the git commit only when the build recorded one");
+        string caught = FormatCaught("WARN", "config_save",
+            new IOException($"The process cannot access the file '{Path.Combine(UserProfileDir, "x", "config.json")}'\r\nsecond line"));
+        Expect(caught.StartsWith("WARN config_save: IOException: ", StringComparison.Ordinal) && caught.Contains("%USERPROFILE%")
+               && (UserProfileDir.Length == 0 || !caught.Contains(UserProfileDir, StringComparison.OrdinalIgnoreCase)) && !caught.Contains('\n'),
+            "Caught exceptions are logged as one LEVEL component line without the user profile path");
+        string shareDir = Path.Combine(Path.GetTempPath(), "dp-share-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(shareDir);
+            string shared = Path.Combine(shareDir, "config.json");
+            File.WriteAllText(shared, "{}\n");
+            // Held open without FILE_SHARE_DELETE (like Python's open()), released shortly after the write starts.
+            var holder = new FileStream(shared, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            var release = Task.Run(async () => { await Task.Delay(80); holder.Dispose(); });
+            bool wrote;
+            try { WriteAllTextAtomic(shared, "{\"ok\":true}"); wrote = true; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { wrote = false; }
+            release.GetAwaiter().GetResult();
+            Expect(wrote && File.ReadAllText(shared) == "{\"ok\":true}\n" && !File.Exists(shared + ".tmp"),
+                "Atomic state-file writes retry while another process briefly holds the target open");
+        }
+        finally { try { Directory.Delete(shareDir, recursive: true); } catch (IOException) { } }
 
         Console.WriteLine(failures == 0 ? "ALL WINDOWS SELF-TESTS PASSED." : $"FAILED {failures} CHECK(S).");
         return failures == 0 ? 0 : 1;
@@ -2961,7 +3015,26 @@ public static class Program
             byte[] bytes = Utf8NoBom.GetBytes(content);
             fs.Write(bytes, 0, bytes.Length);
         }
-        File.Move(tmp, path, overwrite: true);
+        // Another process reading the target without FILE_SHARE_DELETE (Python's open(), an editor, a virus
+        // scanner) makes the replace fail for a moment: retry briefly before giving up.
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                File.Move(tmp, path, overwrite: true);
+                return;
+            }
+            catch (Exception ex) when (attempt < 4
+                                       && ex is UnauthorizedAccessException or (IOException and not FileNotFoundException and not DirectoryNotFoundException))
+            {
+                Thread.Sleep(50 * attempt);
+            }
+            catch
+            {
+                try { File.Delete(tmp); } catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException) { }
+                throw;
+            }
+        }
     }
 
     /// <summary>
@@ -3212,8 +3285,16 @@ public static class Program
             AppendEventLog("config_save_refused:config_unreadable");
             return false;
         }
-        WriteAllTextAtomic(ConfigPath, MergeConfigInto(existing, ConfigToCanonicalJson(_config)).ToJsonString(StateFileJson));
-        _configLastWriteUtc = File.GetLastWriteTimeUtc(ConfigPath);
+        try
+        {
+            WriteAllTextAtomic(ConfigPath, MergeConfigInto(existing, ConfigToCanonicalJson(_config)).ToJsonString(StateFileJson));
+            _configLastWriteUtc = File.GetLastWriteTimeUtc(ConfigPath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            LogCaught("config_save", ex);
+            return false;
+        }
         return true;
     }
 
@@ -3340,7 +3421,7 @@ public static class Program
                 _sleepStateLastWriteUtc = File.GetLastWriteTimeUtc(SleepStatePath);
             }
         }
-        catch { }
+        catch (Exception ex) { LogCaught("sleep_state_load", ex); }
     }
 
     private static void PersistSleepStateLocked(string pendingCmd = "")
@@ -3359,7 +3440,7 @@ public static class Program
             WriteAllTextAtomic(SleepStatePath, json);
             _sleepStateLastWriteUtc = File.GetLastWriteTimeUtc(SleepStatePath);
         }
-        catch { }
+        catch (Exception ex) { LogCaught("sleep_state_save", ex); }
     }
 
     private static void SendLocalSleepCommand(string cmd)
@@ -3417,7 +3498,7 @@ public static class Program
                 }
             }
         }
-        catch { }
+        catch (Exception ex) { LogCaught("sleep_cmd", ex); }
     }
 
     private static void AcquireSleepModeSystemAssertionLocked()
@@ -4199,6 +4280,68 @@ public static class Program
         catch { }
     }
 
+    /// <summary>Release number plus the git commit the SDK stamps into the informational version (when the build
+    /// had one), as reported in status.json, /api/v1/status and the service_started line.</summary>
+    internal static readonly string BuildVersion = ComputeBuildVersion(
+        typeof(Program).Assembly.GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+            .OfType<System.Reflection.AssemblyInformationalVersionAttribute>().FirstOrDefault()?.InformationalVersion);
+
+    internal static string ComputeBuildVersion(string? informationalVersion)
+    {
+        int plus = informationalVersion?.IndexOf('+') ?? -1;
+        string sha = plus >= 0 ? informationalVersion![(plus + 1)..] : "";
+        if (sha.Length > 12) sha = sha[..12];
+        return sha.Length >= 7 && sha.All(Uri.IsHexDigit) ? $"{AgentServer.ServerVersion}+{sha.ToLowerInvariant()}" : AgentServer.ServerVersion;
+    }
+
+    /// <summary>One events.log line for a caught exception: "LEVEL component: Type: message". The message is
+    /// reduced to one bounded line and the user profile path is replaced, so no account name is logged.</summary>
+    internal static string FormatCaught(string level, string component, Exception ex)
+    {
+        string msg = ex.Message ?? "";
+        if (UserProfileDir.Length > 0) msg = msg.Replace(UserProfileDir, "%USERPROFILE%", StringComparison.OrdinalIgnoreCase);
+        return $"{level} {component}: {ex.GetType().Name}: {SanitizeFreeText(msg, 240)}";
+    }
+
+    /// <summary>Records a caught exception in events.log at WARN, so a swallowed failure is still diagnosable.</summary>
+    internal static void LogCaught(string component, Exception ex) => AppendEventLog(FormatCaught("WARN", component, ex));
+
+    /// <summary>Appends one line without taking Sync, for handlers that run while another thread may hold it
+    /// (an unhandled exception on its way to ending the process, the finalizer thread).</summary>
+    private static void AppendLogLineUnlocked(string message)
+    {
+        if (_selfTestMode) return;
+        try
+        {
+            if (StateDirProblem(UserConfigDir) != null) return;
+            if (ElevationGuard.IsElevated && ElevationGuard.IsReparsePoint(EventsLogPath)) return;
+            File.AppendAllText(EventsLogPath, $"[{FormatEventTimestamp(DateTime.UtcNow)}] {message}{Environment.NewLine}");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    }
+
+    private static string _lastTickError = "";
+    private static DateTime _lastTickErrorLoggedAt = DateTime.MinValue;
+    private static int _suppressedTickErrors;
+
+    /// <summary>Logs a failed Tick. The same failure repeating every second is logged at most once a minute,
+    /// with the number of repeats in between.</summary>
+    private static void ReportTickError(Exception ex)
+    {
+        string key = FormatCaught("WARN", "tick", ex);
+        DateTime now = DateTime.UtcNow;
+        if (key == _lastTickError && now - _lastTickErrorLoggedAt < TimeSpan.FromMinutes(1))
+        {
+            _suppressedTickErrors++;
+            return;
+        }
+        string line = _suppressedTickErrors > 0 ? $"{key} (previous error repeated {_suppressedTickErrors}x)" : key;
+        _lastTickError = key;
+        _lastTickErrorLoggedAt = now;
+        _suppressedTickErrors = 0;
+        AppendEventLog(line);
+    }
+
     // Presence history (events.log) retention and purge, see protocol/state-files.md.
     internal const long EventLogMaxBytes = 1_048_576;
     private static DateTime _lastEventPruneUtc = DateTime.MinValue;
@@ -4437,6 +4580,7 @@ public static class Program
                 ["timestamp_ms"] = nowMs,
                 ["platform"] = "windows",
                 ["version"] = AgentServer.ServerVersion,
+                ["build_version"] = BuildVersion,
                 ["node"] = ResolveNodeName(),
                 ["proximity_state"] = proximityState,
                 ["enabled"] = _config.Enabled,
@@ -5173,6 +5317,8 @@ public static class Program
         var obj = new
         {
             timestamp_ms = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            version = AgentServer.ServerVersion,
+            build_version = BuildVersion,
             node = nodeName,
             enabled = _config.Enabled,
             paused_until_ms = _config.PausedUntilMs,

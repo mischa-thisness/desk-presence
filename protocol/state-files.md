@@ -96,8 +96,9 @@ newline, ASCII. Owner-only permissions. See the README for rotation.
 ## `status.json`
 
 Written by the running daemon about once per second. snake_case keys; `timestamp_ms` (Unix epoch
-milliseconds) is always present and lets readers judge staleness. Readers treat any other key as
-optional.
+milliseconds) is always present and lets readers judge staleness. `version` (the release number) and
+`build_version` (the release number plus `+<git commit>` when the build recorded one) say which build is
+running; `/api/v1/status` reports the same two keys. Readers treat any other key as optional.
 
 ## `sleep_mode.json`
 
@@ -119,6 +120,11 @@ file back with an empty command. Readers also accept the PascalCase (`SleepModeA
 
 UTF-8 text, one event per line: `[YYYY-MM-DDTHH:MM:SS.fffZ] <event>` with a culture-invariant UTC
 timestamp. Rotated to `events.log.1` at 1 MiB.
+
+Failures the daemons catch and continue from are logged as `<LEVEL> <component>: <exception type>:
+<message>`, where LEVEL is `WARN` (the daemon carried on) or `FATAL` (an unhandled exception that ends
+the process). The message is one bounded line with the user profile path replaced; it never carries
+secrets, tokens or passwords. Ordinary events keep the plain `<event>` form.
 
 Retention: every writer drops lines whose timestamp is older than `event_retention_days` (config,
 default 14, clamped to 1-365) from `events.log` and `events.log.1` at least once an hour, and deletes a

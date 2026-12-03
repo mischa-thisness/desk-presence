@@ -147,7 +147,10 @@ static void LogCp(const char* fmt, ...) {
 
     LARGE_INTEGER sz{};
     if (GetFileSizeEx(h, &sz) && sz.QuadPart > 65536) {
+        // Rotate to cp.log.1 instead of emptying the file, so the lines leading up to a failure survive.
         CloseHandle(h);
+        const std::wstring backup = Paths().logPath + L".1";
+        MoveFileExW(logPath, backup.c_str(), MOVEFILE_REPLACE_EXISTING);
         h = CreateFileW(logPath, GENERIC_WRITE,
             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) return;

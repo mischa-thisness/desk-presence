@@ -12,12 +12,38 @@ import LocalAuthentication
 import OpenDirectory
 import Security
 import Darwin
+import os
 
 struct DynamicCodingKey: CodingKey {
     var stringValue: String
     var intValue: Int?
     init?(stringValue: String) { self.stringValue = stringValue; self.intValue = nil }
     init?(intValue: Int) { self.stringValue = "\(intValue)"; self.intValue = intValue }
+}
+
+/// Build identity and failure logging (see protocol/state-files.md, "events.log").
+enum DPDiagnostics {
+    /// Unified logging (Console.app, `log stream --predicate 'subsystem == "us.thisness.deskpresence"'`).
+    static let logger = Logger(subsystem: "us.thisness.deskpresence", category: "daemon")
+
+    /// Release number plus the git commit build.sh records in Info.plist (DPGitCommit), when there is one.
+    static let buildVersion: String = makeBuildVersion(gitCommit: Bundle.main.object(forInfoDictionaryKey: "DPGitCommit") as? String)
+
+    static func makeBuildVersion(gitCommit: String?) -> String {
+        guard let sha = gitCommit?.prefix(12), sha.count >= 7, sha.allSatisfy({ $0.isHexDigit }) else {
+            return DeskPresenceAgentServer.serverVersion
+        }
+        return DeskPresenceAgentServer.serverVersion + "+" + sha.lowercased()
+    }
+
+    /// One events.log line for a caught error: "LEVEL component: Type: message", one bounded line with the
+    /// home directory replaced, so no account name is logged.
+    static func formatCaught(level: String, component: String, error: Error) -> String {
+        var msg = error.localizedDescription.replacingOccurrences(of: NSHomeDirectory(), with: "~")
+        msg = String(msg.unicodeScalars.map { CharacterSet.controlCharacters.contains($0) ? " " : Character($0) })
+        if msg.count > 240 { msg = String(msg.prefix(240)) }
+        return "\(level) \(component): \(type(of: error)): \(msg)"
+    }
 }
 
 /// On-disk format helpers shared by the daemon and the CLI (see protocol/state-files.md).
@@ -1499,7 +1525,8 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         timer.resume()
         tickTimer = timer
 
-        appendEventLog(String(format: "service_started pid=%d locked=%@ absent=%.0fs docked_absent=%.0fs input_grace=%.0fs skip_dark=%@ rearm_absent=%.0fs rearm_weak=%.0fs",
+        appendEventLog(String(format: "service_started version=%@ pid=%d locked=%@ absent=%.0fs docked_absent=%.0fs input_grace=%.0fs skip_dark=%@ rearm_absent=%.0fs rearm_weak=%.0fs",
+                              DPDiagnostics.buildVersion,
                               ProcessInfo.processInfo.processIdentifier,
                               screenLocked ? "true" : "false",
                               config.absentLockSec,
@@ -1704,10 +1731,12 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             configLastMtime = mtime
             applyLoadedConfigData(data)
         } else {
-            if let data = try? DPStateFiles.encoder().encode(config) {
-                try? DPStateFiles.writeAtomic(data, toPath: p)
+            do {
+                try DPStateFiles.writeAtomic(DPStateFiles.encoder().encode(config), toPath: p)
                 configLastMtime = (try? fm.attributesOfItem(atPath: p)[.modificationDate]) as? Date
                 configLoadedOnce = true
+            } catch {
+                logCaught("config_init", error)
             }
         }
     }
@@ -1770,8 +1799,10 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             pendingLocalCommand: pendingCmd,
             updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000.0)
         )
-        if let data = try? DPStateFiles.encoder().encode(st) {
-            try? DPStateFiles.writeAtomic(data, toPath: sleepStatePath)
+        do {
+            try DPStateFiles.writeAtomic(DPStateFiles.encoder().encode(st), toPath: sleepStatePath)
+        } catch {
+            logCaught("sleep_state_save", error)
         }
     }
 
@@ -2135,6 +2166,18 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         return true
     }
 
+    private var lastStatusWriteError = ""
+
+    /// Records a caught error at WARN in events.log and the unified log, so a swallowed failure stays diagnosable.
+    private func logCaught(_ component: String, _ error: Error) {
+        logLine(DPDiagnostics.formatCaught(level: "WARN", component: component, error: error))
+    }
+
+    private func logLine(_ line: String) {
+        DPDiagnostics.logger.warning("\(line, privacy: .public)")
+        appendEventLog(line)
+    }
+
     private func appendEventLog(_ message: String) {
         if selfTestMode { return }
         let logPath = stateDir + "/events.log"
@@ -2300,6 +2343,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
                 "timestamp_ms": nowMs,
                 "platform": "macos",
                 "version": DeskPresenceAgentServer.serverVersion,
+                "build_version": DPDiagnostics.buildVersion,
                 "node": resolvedNodeNameLocked(),
                 "proximity_state": proximityState,
                 "enabled": config.enabled,
@@ -2910,6 +2954,8 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         let displaysAsleep = !MacPowerControl.isAnyDisplayAwake()
         let dict: [String: Any] = [
             "timestamp_ms": Int64(now.timeIntervalSince1970 * 1000.0),
+            "version": DeskPresenceAgentServer.serverVersion,
+            "build_version": DPDiagnostics.buildVersion,
             "node": resolvedNodeNameLocked(),
             "enabled": config.enabled,
             "paused_until_ms": config.pausedUntilMs,
@@ -2960,8 +3006,17 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             "thresholds": thresholdsDictLocked()
         ]
 
-        if let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys]) {
-            try? DPStateFiles.writePrivate(data, toPath: stateDir + "/status.json")
+        do {
+            let data = try JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys])
+            try DPStateFiles.writePrivate(data, toPath: stateDir + "/status.json")
+            lastStatusWriteError = ""
+        } catch {
+            // Written every second: log a failure once, not once per tick.
+            let line = DPDiagnostics.formatCaught(level: "WARN", component: "status_write", error: error)
+            if line != lastStatusWriteError {
+                lastStatusWriteError = line
+                logLine(line)
+            }
         }
         let fp = "\(config.enabled)|\(config.pausedUntilMs)|\(screenLocked)|\(displaysAsleep)|\(sm.sleepModeActive)|\(sm.wasPresentAtDesk)|\(lastEvent)|\(sm.flags)"
         if fp != lastSseFingerprint {
@@ -3469,6 +3524,16 @@ func runSelfTest() -> Int32 {
     expect(Set(clearedFiles) == Set(["events.log", "events.log.1"]) && !FileManager.default.fileExists(atPath: histDir + "/events.log.1")
            && afterClear.hasSuffix("] history_cleared source=cli\n") && afterClear.components(separatedBy: "\n").count == 2,
            "--clear-history deletes events.log and events.log.1 and leaves only a history_cleared marker")
+    let serverVersion: String = DeskPresenceAgentServer.serverVersion
+    expect(DPDiagnostics.makeBuildVersion(gitCommit: "0123456789ABCDEF") == serverVersion + "+0123456789ab"
+           && DPDiagnostics.makeBuildVersion(gitCommit: nil) == serverVersion
+           && DPDiagnostics.makeBuildVersion(gitCommit: "not-a-sha") == serverVersion,
+           "Build version carries the git commit only when the build recorded one")
+    let caughtError = NSError(domain: "DeskPresenceSelfTest", code: 1,
+                              userInfo: [NSLocalizedDescriptionKey: "cannot write " + NSHomeDirectory() + "/x\nsecond line"])
+    let caughtLine: String = DPDiagnostics.formatCaught(level: "WARN", component: "status_write", error: caughtError)
+    expect(caughtLine.hasPrefix("WARN status_write: ") && !caughtLine.contains(NSHomeDirectory()) && !caughtLine.contains("\n"),
+           "Caught errors are logged as one LEVEL component line without the home directory")
 
     // 2b) Guardrails: never walk-away lock already-off displays, never re-arm on brief jitter, never wake lit wake-only displays
     expect(DeskPresenceDaemon.shouldSkipWalkAway(skipWhenDisplaysOff: true, displaysAsleep: true),

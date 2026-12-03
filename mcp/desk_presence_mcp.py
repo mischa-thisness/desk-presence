@@ -588,8 +588,11 @@ def clear_event_history(directory: Path) -> List[str]:
     return cleared
 
 
+_event_write_warned = False
+
+
 def _append_event(msg: str) -> None:
-    global _last_event_prune
+    global _last_event_prune, _event_write_warned
     try:
         lp = events_log_path()
         lp.parent.mkdir(parents=True, exist_ok=True)
@@ -605,8 +608,14 @@ def _append_event(msg: str) -> None:
             os.replace(lp, lp.with_name(lp.name + ".1"))
         with lp.open("a", encoding="utf-8") as fh:
             fh.write(f"[{format_event_timestamp(now)}] {msg}\n")
-    except Exception:
-        pass
+    except Exception as e:
+        # Never silent: say once on stderr (the MCP client's log) that events.log cannot be written.
+        if not _event_write_warned:
+            _event_write_warned = True
+            try:
+                sys.stderr.write(f"WARN events_log: {type(e).__name__}: events.log could not be written; further failures are not reported\n")
+            except Exception:
+                pass
 
 
 def _load_secret_bytes() -> Optional[bytes]:
