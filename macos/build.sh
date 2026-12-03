@@ -116,14 +116,21 @@ if launchctl print "$LAUNCH_DOMAIN/$LAUNCH_LABEL" >/dev/null 2>&1; then
     sleep 0.2
   done
 fi
+BOOTSTRAPPED=0
 for _try in {1..4}; do
   if launchctl bootstrap "$LAUNCH_DOMAIN" "$PLIST" 2>/dev/null; then
+    BOOTSTRAPPED=1
     break
   fi
   sleep 1
 done
-if ! launchctl print "$LAUNCH_DOMAIN/$LAUNCH_LABEL" >/dev/null 2>&1; then
-  launchctl bootstrap "$LAUNCH_DOMAIN" "$PLIST"
+if [[ "$BOOTSTRAPPED" -eq 0 ]]; then
+  if launchctl print "$LAUNCH_DOMAIN/$LAUNCH_LABEL" >/dev/null 2>&1; then
+    # The old job never finished tearing down: restart it in place so the new binary runs.
+    launchctl kickstart -k "$LAUNCH_DOMAIN/$LAUNCH_LABEL"
+  else
+    launchctl bootstrap "$LAUNCH_DOMAIN" "$PLIST"
+  fi
 fi
 echo "==> Done! LaunchAgent started (embedded MCP on http://127.0.0.1:18431/mcp)."
 echo "    Note: After rebuilding an ad-hoc signed app, verify permissions & Keychain access with:"
