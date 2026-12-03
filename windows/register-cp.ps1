@@ -19,12 +19,18 @@ Stop-ScheduledTask -TaskName "DeskPresence" -ErrorAction SilentlyContinue
 Stop-Process -Name "DeskPresenceService" -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 1200
 
-Copy-Item -Force $DllSrc $DllDst
-
 # Fresh copy each time, so no stale DLL from an older build stays next to the exe.
 if (Test-Path $InstallDir) { Remove-Item -Recurse -Force $InstallDir }
 New-Item -ItemType Directory -Path $InstallDir | Out-Null
 Copy-Item -Recurse -Force "$SvcSrc\*" $InstallDir
+
+# Create (or take over) C:\ProgramData\DeskPresence with owner Administrators and a SYSTEM + Administrators
+# ACL and sync the shared secret into it, before LogonUI can load the provider. A folder another account
+# prepared beforehand is emptied and recreated (the service prints a warning).
+& $svcExe --sync-system-secret
+if ($LASTEXITCODE -ne 0) { throw "--sync-system-secret failed with exit code $LASTEXITCODE" }
+
+Copy-Item -Force $DllSrc $DllDst
 
 $clsidKey = "HKLM:\SOFTWARE\Classes\CLSID\$Clsid"
 New-Item -Path "$clsidKey\InprocServer32" -Force | Out-Null
@@ -35,10 +41,6 @@ Set-ItemProperty -Path "$clsidKey\InprocServer32" -Name "ThreadingModel" -Value 
 $cpKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\$Clsid"
 New-Item -Path $cpKey -Force | Out-Null
 Set-ItemProperty -Path $cpKey -Name "(default)" -Value "DeskPresence Credential Provider"
-
-# Sync shared secret into C:\ProgramData\DeskPresence (SYSTEM + Administrators ACL)
-& $svcExe --sync-system-secret
-if ($LASTEXITCODE -ne 0) { throw "--sync-system-secret failed with exit code $LASTEXITCODE" }
 
 # Install elevated interactive Scheduled Task for DeskPresenceService (runs hidden at logon).
 # The task starts the installed exe directly under a headless console host: no PowerShell host stays

@@ -860,25 +860,103 @@ internal static class CredentialVault
     public static string SystemSecretPath => Path.Combine(ProgramDataDir, "secret.hex");
     public static string CpLogPath => Path.Combine(ProgramDataDir, "cp.log");
 
-    public static void EnsureProgramDataPermissions(string userSecretPath)
+    private static readonly SecurityIdentifier SystemSid = new(WellKnownSidType.LocalSystemSid, null);
+    private static readonly SecurityIdentifier AdminsSid = new(WellKnownSidType.BuiltinAdministratorsSid, null);
+
+    private static readonly Lazy<SecurityIdentifier?> ElevatedSelfSid = new(() =>
     {
-        Directory.CreateDirectory(ProgramDataDir);
-        var di = new DirectoryInfo(ProgramDataDir);
+        if (!ElevationGuard.IsElevated) return null;
+        try { using var me = WindowsIdentity.GetCurrent(); return me.User; }
+        catch { return null; }
+    });
+
+    /// <summary>
+    /// Only SYSTEM and BUILTIN\Administrators (or the elevated administrator running this, whose files an older
+    /// install may have left behind) may own the folder that holds the secret and credential.
+    /// </summary>
+    internal static bool IsTrustedOwner(SecurityIdentifier? owner) => IsTrustedOwner(owner, ElevatedSelfSid.Value);
+
+    internal static bool IsTrustedOwner(SecurityIdentifier? owner, SecurityIdentifier? elevatedSelf)
+        => owner != null && (owner.Equals(SystemSid) || owner.Equals(AdminsSid) || (elevatedSelf != null && owner.Equals(elevatedSelf)));
+
+    /// <summary>
+    /// Why an existing data folder cannot be trusted, or null when it can: the folder (or anything in it) is a
+    /// junction/symlink, is owned by someone other than SYSTEM/Administrators, cannot be inspected, or contains a
+    /// subfolder (DeskPresence never creates one). A standard user can create C:\ProgramData\DeskPresence before
+    /// the install and would stay its owner (implicit WRITE_DAC) after the DACL is replaced.
+    /// </summary>
+    internal static string? UntrustedDataDirReason(string dir)
+    {
+        try
+        {
+            if (ElevationGuard.IsReparsePoint(dir)) return "folder_is_reparse_point";
+            var di = new DirectoryInfo(dir);
+            if (!IsTrustedOwner(di.GetAccessControl(AccessControlSections.Owner).GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier))
+                return "folder_owner_untrusted";
+            foreach (var entry in di.EnumerateFileSystemInfos("*", new EnumerationOptions { AttributesToSkip = 0, RecurseSubdirectories = false }))
+            {
+                if ((entry.Attributes & FileAttributes.ReparsePoint) != 0) return $"reparse_point:{entry.Name}";
+                if (entry is DirectoryInfo) return $"unexpected_subfolder:{entry.Name}";
+                var owner = ((FileInfo)entry).GetAccessControl(AccessControlSections.Owner).GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
+                if (!IsTrustedOwner(owner)) return $"file_owner_untrusted:{entry.Name}";
+            }
+            return null;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or InvalidOperationException)
+        {
+            return $"uninspectable:{ex.GetType().Name}";
+        }
+    }
+
+    private static DirectorySecurity BuildDataDirSecurity()
+    {
         var sec = new DirectorySecurity();
+        sec.SetOwner(AdminsSid);
         sec.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-        sec.AddAccessRule(new FileSystemAccessRule(
-            new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
-            FileSystemRights.FullControl,
-            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
-            PropagationFlags.None,
-            AccessControlType.Allow));
-        sec.AddAccessRule(new FileSystemAccessRule(
-            new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
-            FileSystemRights.FullControl,
-            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
-            PropagationFlags.None,
-            AccessControlType.Allow));
-        di.SetAccessControl(sec);
+        foreach (var sid in new[] { SystemSid, AdminsSid })
+        {
+            sec.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+        }
+        return sec;
+    }
+
+    /// <summary>
+    /// Creates (or repairs) C:\ProgramData\DeskPresence with owner Administrators and a protected SYSTEM +
+    /// Administrators DACL, then syncs the system copy of the secret. A folder that a non-administrator could have
+    /// prepared is emptied first (its links removed, never followed), so a stored credential is never written where
+    /// someone else can read it. Returns a warning for the user when that happened, otherwise null. Throws when
+    /// the folder still cannot be trusted afterwards (nothing is written then).
+    /// </summary>
+    public static string? EnsureProgramDataPermissions(string userSecretPath)
+    {
+        string? warning = null;
+        if (Directory.Exists(ProgramDataDir) || ElevationGuard.IsReparsePoint(ProgramDataDir))
+        {
+            string? reason = UntrustedDataDirReason(ProgramDataDir);
+            if (reason != null)
+            {
+                ResetUntrustedDataDir();
+                warning = $"{ProgramDataDir} was not exclusively controlled by SYSTEM/Administrators ({reason}); it was emptied and recreated. "
+                          + "Run --set-unlock-password again, and change the Windows password if one had been stored there.";
+            }
+        }
+
+        var di = new DirectoryInfo(ProgramDataDir);
+        di.Create(BuildDataDirSecurity()); // atomic owner + DACL for a new folder; no-op when it exists
+        di.SetAccessControl(BuildDataDirSecurity());
+        foreach (var file in di.EnumerateFiles())
+        {
+            // Explicit ACEs on existing files are dropped; they keep only what the folder now grants.
+            var fsec = new FileSecurity();
+            fsec.SetAccessRuleProtection(isProtected: false, preserveInheritance: false);
+            file.SetAccessControl(fsec);
+        }
+        string? still = UntrustedDataDirReason(ProgramDataDir);
+        if (still != null)
+            throw new UnauthorizedAccessException(
+                $"{ProgramDataDir} is not exclusively controlled by SYSTEM/Administrators ({still}). In an Admin PowerShell run "
+                + $"'takeown /f \"{ProgramDataDir}\" /r /a' and delete the folder, then retry.");
 
         if (File.Exists(userSecretPath))
         {
@@ -888,10 +966,51 @@ internal static class CredentialVault
             string? canonical = CanonicalSecretHex(File.ReadAllText(userSecretPath));
             if (canonical == null)
                 throw new InvalidDataException($"{userSecretPath} does not contain exactly 64 hex characters; the system copy was not updated.");
-            string tmp = SystemSecretPath + ".tmp";
-            File.WriteAllText(tmp, canonical + "\n", Encoding.ASCII);
-            File.Move(tmp, SystemSecretPath, overwrite: true);
+            ReplaceFileWithNew(SystemSecretPath, Encoding.ASCII.GetBytes(canonical + "\n"));
         }
+        return warning;
+    }
+
+    private static void ResetUntrustedDataDir()
+    {
+        if (ElevationGuard.IsReparsePoint(ProgramDataDir))
+        {
+            Directory.Delete(ProgramDataDir); // removes the junction/symlink itself, never its target
+            return;
+        }
+        // Take the folder over first so its contents can be removed even if the old owner restricted them.
+        new DirectoryInfo(ProgramDataDir).SetAccessControl(BuildDataDirSecurity());
+        foreach (var entry in new DirectoryInfo(ProgramDataDir).EnumerateFileSystemInfos("*", new EnumerationOptions { AttributesToSkip = 0 }))
+        {
+            if (entry is DirectoryInfo sub)
+            {
+                // A linked subfolder is unlinked; a real one is removed with its contents (links inside are not followed).
+                if ((sub.Attributes & FileAttributes.ReparsePoint) != 0) sub.Delete();
+                else sub.Delete(recursive: true);
+            }
+            else
+            {
+                entry.Attributes = FileAttributes.Normal;
+                entry.Delete();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Writes <paramref name="data"/> to a brand-new file next to <paramref name="path"/> and moves it over the old
+    /// one: an existing file (or a link planted in its place) is replaced, never opened, so the result always has
+    /// the folder's inherited owner and ACL.
+    /// </summary>
+    internal static void ReplaceFileWithNew(string path, byte[] data)
+    {
+        string tmp = path + ".tmp";
+        File.Delete(tmp);
+        using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        {
+            fs.Write(data, 0, data.Length);
+            fs.Flush(flushToDisk: true);
+        }
+        File.Move(tmp, path, overwrite: true);
     }
 
     /// <summary>Lower-case 64-character hex form of a secret.hex file's text, or null when it is not a 256-bit key.</summary>
@@ -910,7 +1029,9 @@ internal static class CredentialVault
         try
         {
             byte[] cipher = ProtectedData.Protect(plain, secretEntropy, DataProtectionScope.LocalMachine);
-            File.WriteAllBytes(CredPath, cipher);
+            string? untrusted = UntrustedDataDirReason(ProgramDataDir);
+            if (untrusted != null) throw new UnauthorizedAccessException($"{ProgramDataDir} is not trusted ({untrusted}); the credential was not written.");
+            ReplaceFileWithNew(CredPath, cipher);
         }
         finally
         {
@@ -1221,8 +1342,12 @@ public static class Program
         }
         if (args.Contains("--sync-system-secret"))
         {
-            try { CredentialVault.EnsureProgramDataPermissions(SecretPath); }
-            catch (InvalidDataException ex)
+            try
+            {
+                string? warning = CredentialVault.EnsureProgramDataPermissions(SecretPath);
+                if (warning != null) Console.Error.WriteLine($"WARNING: {warning}");
+            }
+            catch (Exception ex) when (ex is InvalidDataException or UnauthorizedAccessException or IOException)
             {
                 Console.Error.WriteLine(ex.Message);
                 return 1;
@@ -1246,7 +1371,11 @@ public static class Program
         // Daemon mode
         if (ignoredEnv.Length > 0)
             AppendEventLog($"elevated_env_overrides_ignored names={string.Join(",", ignoredEnv)}");
-        try { CredentialVault.EnsureProgramDataPermissions(SecretPath); }
+        try
+        {
+            string? warning = CredentialVault.EnsureProgramDataPermissions(SecretPath);
+            if (warning != null) AppendEventLog($"programdata_untrusted_reset: {warning}");
+        }
         catch { /* Non-elevated run: skip ProgramData ACL sync */ }
 
         LoadPersistedSleepState();
@@ -1658,6 +1787,37 @@ public static class Program
             finally { try { Directory.Delete(guardRoot, recursive: true); } catch { } }
         }
         {
+            var someUser = new SecurityIdentifier("S-1-5-21-1000000000-2000000000-3000000000-1001");
+            var otherUser = new SecurityIdentifier("S-1-5-21-1000000000-2000000000-3000000000-1002");
+            Expect(CredentialVault.IsTrustedOwner(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), null)
+                   && CredentialVault.IsTrustedOwner(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), null)
+                   && !CredentialVault.IsTrustedOwner(someUser, null) && !CredentialVault.IsTrustedOwner(someUser, otherUser)
+                   && CredentialVault.IsTrustedOwner(someUser, someUser) && !CredentialVault.IsTrustedOwner(null, someUser),
+                "ProgramData folder must be owned by SYSTEM/Administrators (a folder pre-created by another user is not trusted)");
+
+            string vaultRoot = Path.Combine(Path.GetTempPath(), "desk-presence-selftest-vault-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(vaultRoot);
+                string? reason = CredentialVault.UntrustedDataDirReason(vaultRoot);
+                // Unelevated, the folder belongs to this user (untrusted); elevated it belongs to Administrators.
+                Expect(ElevationGuard.IsElevated ? reason == null : reason == "folder_owner_untrusted",
+                    $"A data folder owned by a non-administrator is detected ({reason ?? "trusted"})");
+
+                string target = Path.Combine(vaultRoot, "victim.txt");
+                string cred = Path.Combine(vaultRoot, "cred.dpapi");
+                File.WriteAllText(target, "keep");
+                bool linked = false;
+                try { File.CreateSymbolicLink(cred, target); linked = true; } catch (Exception) { File.WriteAllText(cred, "old"); }
+                CredentialVault.ReplaceFileWithNew(cred, new byte[] { 1, 2, 3 });
+                Expect(File.ReadAllText(target) == "keep" && !ElevationGuard.IsReparsePoint(cred)
+                       && File.ReadAllBytes(cred).SequenceEqual(new byte[] { 1, 2, 3 }) && !File.Exists(cred + ".tmp"),
+                    linked ? "Credential writes replace a planted symlink instead of writing through it"
+                           : "Credential writes replace the existing file with a new one");
+            }
+            finally { try { Directory.Delete(vaultRoot, recursive: true); } catch { } }
+        }
+        {
             string? fxDir = FindRepoFixtureDir(Path.Combine("tests", "fixtures", "config"));
             if (fxDir == null)
             {
@@ -2040,7 +2200,8 @@ public static class Program
         }
         Win32.CloseHandle(token);
 
-        CredentialVault.EnsureProgramDataPermissions(SecretPath);
+        string? dataDirWarning = CredentialVault.EnsureProgramDataPermissions(SecretPath);
+        if (dataDirWarning != null) Console.Error.WriteLine($"WARNING: {dataDirWarning}");
         CredentialVault.SaveEncryptedCredential(domain, user, pw, sid, _secret);
         Console.WriteLine($"Verified & saved DPAPI-encrypted unlock credential for {domain}\\{user} (SID {sid}) to {CredentialVault.CredPath}.");
         return 0;
@@ -2070,7 +2231,8 @@ public static class Program
         }
         Win32.CloseHandle(token);
 
-        CredentialVault.EnsureProgramDataPermissions(SecretPath);
+        string? dataDirWarning = CredentialVault.EnsureProgramDataPermissions(SecretPath);
+        if (dataDirWarning != null) Console.Error.WriteLine($"WARNING: {dataDirWarning}");
         CredentialVault.SaveEncryptedCredential(domain, user, pw, sid, _secret);
         Console.WriteLine($"Verified via LogonUserW & saved DPAPI-encrypted unlock credential for {domain}\\{user} (SID {sid}).");
         return 0;
