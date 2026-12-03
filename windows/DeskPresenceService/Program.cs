@@ -502,6 +502,70 @@ internal static class Win32
         }
     }
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetNamedPipeServerSessionId(Microsoft.Win32.SafeHandles.SafePipeHandle pipe, out uint serverSessionId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetNamedPipeServerProcessId(Microsoft.Win32.SafeHandles.SafePipeHandle pipe, out uint serverProcessId);
+
+    [DllImport("advapi32.dll")]
+    private static extern uint GetSecurityInfo(Microsoft.Win32.SafeHandles.SafePipeHandle handle, int objectType, int securityInfo,
+        out IntPtr ppsidOwner, IntPtr ppsidGroup, IntPtr ppDacl, IntPtr ppSacl, out IntPtr ppSecurityDescriptor);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr LocalFree(IntPtr hMem);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool QueryFullProcessImageNameW(IntPtr hProcess, int dwFlags, StringBuilder lpExeName, ref int lpdwSize);
+
+    private const int SE_KERNEL_OBJECT = 6;
+    private const int OWNER_SECURITY_INFORMATION = 0x1;
+    private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+
+    /// <summary>
+    /// Checks who serves the Credential Provider pipe before anything signed is sent: it must run in the given session,
+    /// the pipe object must be owned by SYSTEM or Administrators, and the serving process must be
+    /// %SystemRoot%\System32\LogonUI.exe. Returns null when trusted, otherwise a short reason.
+    /// </summary>
+    public static string? CpPipeServerProblem(Microsoft.Win32.SafeHandles.SafePipeHandle pipe, int expectedSession)
+    {
+        if (!GetNamedPipeServerSessionId(pipe, out uint serverSession)) return "session_unknown";
+        if (serverSession != (uint)expectedSession) return "session_mismatch";
+
+        uint rc = GetSecurityInfo(pipe, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION,
+            out IntPtr owner, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, out IntPtr sd);
+        if (rc != 0 || owner == IntPtr.Zero) return "owner_unreadable";
+        try
+        {
+            if (!Program.IsTrustedCpPipeOwner(new SecurityIdentifier(owner))) return "owner_untrusted";
+        }
+        finally
+        {
+            LocalFree(sd);
+        }
+
+        if (!GetNamedPipeServerProcessId(pipe, out uint pid)) return "pid_unknown";
+        string? image = null;
+        IntPtr hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (hProc != IntPtr.Zero)
+        {
+            try
+            {
+                var sb = new StringBuilder(1024);
+                int size = sb.Capacity;
+                if (QueryFullProcessImageNameW(hProc, 0, sb, ref size)) image = sb.ToString(0, size);
+            }
+            finally
+            {
+                CloseHandle(hProc);
+            }
+        }
+        return Program.IsLogonUiImage(image, Environment.SystemDirectory) ? null : "not_logonui";
+    }
+
     /// <summary>
     /// True when this process's session is the one at the physical console and Windows does not report it unlocked.
     /// A session left behind by Fast User Switching (disconnected) or a remote session is never treated as the
@@ -1235,15 +1299,36 @@ public static class Program
                    && DPProtocol.VerifyPayload(secret, payload, epoch + 60) == null && DPProtocol.VerifyPayload(secret, payload, epoch - 60) == null,
                 "Receiver replay window is +/-1 bucket (a frame two buckets old is rejected)");
 
+            const string nonce = "00112233445566778899aabbccddeeff";
+            Expect(DPProtocol.TryParsePipeChallenge("DP2-CHALLENGE:1:" + nonce + "\n", out int chSession, out string chNonce)
+                   && chSession == 1 && chNonce == nonce
+                   && !DPProtocol.TryParsePipeChallenge("ERR_NOT_CONSOLE", out _, out _)
+                   && !DPProtocol.TryParsePipeChallenge("DP2-CHALLENGE:1:" + nonce.ToUpperInvariant(), out _, out _)
+                   && !DPProtocol.TryParsePipeChallenge("DP2-CHALLENGE:1:" + nonce[..30], out _, out _)
+                   && !DPProtocol.TryParsePipeChallenge("DP2-CHALLENGE:-1:" + nonce, out _, out _)
+                   && !DPProtocol.TryParsePipeChallenge("DP2-CHALLENGE:1:" + nonce + ":x", out _, out _),
+                "Pipe challenge DP2-CHALLENGE:<session>:<32 lowercase hex nonce> parses strictly");
+            string unlockFrame = Encoding.ASCII.GetString(DPProtocol.BuildPipeCommand(secret, "UNLOCK", 1, nonce));
+            Expect(unlockFrame == "DP2-UNLOCK:1:" + nonce + ":6E0E0B1AB98A852D1546DB3AA5F69E9A680ACF234A830CF568269E1D7F468CF7\n",
+                "Pipe command DP2 vector (HMAC-SHA256 over verb, session id and the provider's nonce)");
             foreach (var verb in new[] { "UNLOCK", "WAKE", "SLEEP" })
             {
-                string line = Encoding.ASCII.GetString(DPProtocol.BuildPipeCommand(secret, verb)).Trim();
-                var parts = line.Split(':');
-                Expect(parts.Length == 3 && parts[0] == $"DP1-{verb}" && parts[2].Length == 64,
-                    $"Pipe command token DP1-{verb}");
+                var parts = Encoding.ASCII.GetString(DPProtocol.BuildPipeCommand(secret, verb, 7, nonce)).Trim().Split(':');
+                Expect(parts.Length == 4 && parts[0] == $"DP2-{verb}" && parts[1] == "7" && parts[2] == nonce && parts[3].Length == 64,
+                    $"Pipe command token DP2-{verb}");
             }
             Expect(DPProtocol.PipeNameForSession(3) == "DeskPresenceCP-3",
                 "CP pipe name is bound to the LogonUI session (DeskPresenceCP-<session id>)");
+            Expect(IsTrustedCpPipeOwner(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null))
+                   && IsTrustedCpPipeOwner(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null))
+                   && !IsTrustedCpPipeOwner(new SecurityIdentifier(WellKnownSidType.NetworkServiceSid, null))
+                   && !IsTrustedCpPipeOwner(new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null)),
+                "CP pipe server must be owned by SYSTEM or Administrators (a squatter's pipe is refused)");
+            Expect(IsLogonUiImage(@"C:\Windows\System32\LogonUI.exe", @"C:\WINDOWS\system32")
+                   && !IsLogonUiImage(@"C:\Users\Public\LogonUI.exe", @"C:\WINDOWS\system32")
+                   && !IsLogonUiImage(@"C:\Windows\System32\cmd.exe", @"C:\WINDOWS\system32")
+                   && !IsLogonUiImage(null, @"C:\WINDOWS\system32"),
+                "CP pipe server process must be %SystemRoot%\\System32\\LogonUI.exe");
         }
 
         // Legacy v1 config.json backwards-compatible decoding
@@ -3020,16 +3105,31 @@ public static class Program
         try
         {
             // The CP's pipe is per LogonUI session; the CP also refuses clients from other sessions.
-            string pipeName = DPProtocol.PipeNameForSession(System.Diagnostics.Process.GetCurrentProcess().SessionId);
-            using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut);
+            int session = System.Diagnostics.Process.GetCurrentProcess().SessionId;
+            string pipeName = DPProtocol.PipeNameForSession(session);
+            // Identification only: whoever serves this pipe may see who connected but can never impersonate
+            // this elevated client.
+            using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut,
+                PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
             pipe.Connect(2500);
-            byte[] token = DPProtocol.BuildPipeCommand(secret, verb);
+
+            // Only talk to the real provider: LogonUI.exe from System32, in this session, owning the pipe as
+            // SYSTEM/Administrators. A process that grabbed the pipe name gets nothing signed.
+            string? untrusted = Win32.CpPipeServerProblem(pipe.SafePipeHandle, session);
+            if (untrusted != null) return $"cp_pipe_server_untrusted:{untrusted}";
+
+            // DP2: the provider speaks first with a fresh nonce; the signed command answers exactly that nonce.
+            string? challenge = ReadPipeLine(pipe, 2000);
+            if (challenge == null) return "cp_no_challenge_update_cp_dll";
+            if (!DPProtocol.TryParsePipeChallenge(challenge, out int challengeSession, out string nonce))
+                return $"cp:{challenge}"; // a refusal (ERR_SESSION, ERR_NOT_CONSOLE, ...) instead of a challenge
+            if (challengeSession != session) return "cp_challenge_session_mismatch";
+
+            byte[] token = DPProtocol.BuildPipeCommand(secret, verb, session, nonce);
             pipe.Write(token, 0, token.Length);
             pipe.Flush();
 
-            byte[] resp = new byte[64];
-            int n = pipe.Read(resp, 0, resp.Length);
-            string reply = Encoding.ASCII.GetString(resp, 0, n).Trim();
+            string? reply = ReadPipeLine(pipe, 5000);
             return string.IsNullOrEmpty(reply) ? "cp_no_reply" : $"cp:{reply}";
         }
         catch (TimeoutException)
@@ -3039,6 +3139,50 @@ public static class Program
         catch (Exception ex)
         {
             return $"cp_pipe_error:{ex.Message}";
+        }
+    }
+
+    /// <summary>Reads one newline-terminated ASCII line (at most 256 bytes); null when nothing arrived in time.</summary>
+    private static string? ReadPipeLine(PipeStream pipe, int timeoutMs)
+    {
+        using var cts = new CancellationTokenSource(timeoutMs);
+        byte[] buf = new byte[256];
+        int len = 0;
+        try
+        {
+            while (len < buf.Length)
+            {
+                int n = pipe.ReadAsync(buf.AsMemory(len), cts.Token).AsTask().GetAwaiter().GetResult();
+                if (n == 0) break;
+                len += n;
+                if (Array.IndexOf(buf, (byte)'\n', 0, len) >= 0) break;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (IOException)
+        {
+        }
+        return len == 0 ? null : Encoding.ASCII.GetString(buf, 0, len).Trim();
+    }
+
+    /// <summary>The Credential Provider's pipe must be owned by SYSTEM or Administrators (whoever created it first).</summary>
+    internal static bool IsTrustedCpPipeOwner(SecurityIdentifier owner)
+        => owner.IsWellKnown(WellKnownSidType.LocalSystemSid) || owner.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid);
+
+    /// <summary>True when the image path is LogonUI.exe in the Windows system directory.</summary>
+    internal static bool IsLogonUiImage(string? imagePath, string systemDirectory)
+    {
+        if (string.IsNullOrEmpty(imagePath)) return false;
+        try
+        {
+            return string.Equals(Path.GetFullPath(imagePath), Path.GetFullPath(Path.Combine(systemDirectory, "LogonUI.exe")),
+                StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
         }
     }
 

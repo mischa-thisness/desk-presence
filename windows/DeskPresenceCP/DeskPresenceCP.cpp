@@ -3,8 +3,9 @@
 // Coexists cleanly with Windows Hello / TPM / PIN / Password; activates on both
 // CPUS_UNLOCK_WORKSTATION and CPUS_LOGON (Windows 10/11 uses CPUS_LOGON for lock screens
 // when Fast User Switching is enabled) ONLY when DeskPresenceService delivers an
-// HMAC-SHA256 authenticated command (DP1-UNLOCK / DP1-WAKE / DP1-SLEEP) over an
-// ACL-restricted named pipe (SYSTEM + Administrators only). Returns 0 tiles at idle/boot.
+// HMAC-SHA256 authenticated answer (DP2-UNLOCK / DP2-WAKE / DP2-SLEEP) to a fresh per-connection
+// challenge over an ACL-restricted, local-only named pipe (SYSTEM + Administrators only) that
+// LogonUI keeps owning while it listens. Returns 0 tiles at idle/boot.
 // Every command is bound to LogonUI's own session: the pipe name carries the session id,
 // the client must run in that session, the session must be the active console session,
 // and an UNLOCK tile is only offered when that session belongs to the stored user.
@@ -287,33 +288,46 @@ static bool ComputeHmacSha256(const std::vector<uint8_t>& key, const std::string
     return ok;
 }
 
-static bool VerifyPipeCommand(const std::string& line, const std::vector<uint8_t>& secret, std::string& verbOut) {
-    // Expected: DP1-<VERB>:<unix_ts>:<64_hex_hmac>  where <VERB> in {UNLOCK, WAKE, SLEEP}
+// Fresh per-connection challenge nonce: 16 random bytes as 32 lowercase hex characters.
+static bool MakeNonceHex(std::string& out) {
+    uint8_t raw[16]{};
+    if (BCryptGenRandom(nullptr, raw, sizeof(raw), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) return false;
+    static const char* kHex = "0123456789abcdef";
+    out.clear();
+    for (uint8_t b : raw) {
+        out.push_back(kHex[(b >> 4) & 0xF]);
+        out.push_back(kHex[b & 0xF]);
+    }
+    SecureZeroMemory(raw, sizeof(raw));
+    return true;
+}
+
+static bool VerifyPipeCommand(const std::string& line, const std::vector<uint8_t>& secret,
+                              DWORD expectedSession, const std::string& expectedNonce, std::string& verbOut) {
+    // Expected: DP2-<VERB>:<session_id>:<nonce>:<64_hex_hmac>  where <VERB> in {UNLOCK, WAKE, SLEEP},
+    // <session_id> is this LogonUI's session and <nonce> the challenge sent on this connection.
+    // HMAC-SHA256 covers "DP2-<VERB>:<session_id>:<nonce>", so a frame is only valid once, here.
     std::string trimmed = line;
     while (!trimmed.empty() && (trimmed.back() == '\n' || trimmed.back() == '\r')) trimmed.pop_back();
-    if (trimmed.rfind("DP1-", 0) != 0) return false;
+    if (trimmed.rfind("DP2-", 0) != 0) return false;
 
-    size_t firstColon = trimmed.find(':');
-    if (firstColon == std::string::npos || firstColon <= 4) return false;
-    size_t secondColon = trimmed.find(':', firstColon + 1);
-    if (secondColon == std::string::npos) return false;
+    size_t c1 = trimmed.find(':');
+    if (c1 == std::string::npos || c1 <= 4) return false;
+    size_t c2 = trimmed.find(':', c1 + 1);
+    if (c2 == std::string::npos) return false;
+    size_t c3 = trimmed.find(':', c2 + 1);
+    if (c3 == std::string::npos || trimmed.find(':', c3 + 1) != std::string::npos) return false;
 
-    std::string verb = trimmed.substr(4, firstColon - 4);
+    std::string verb = trimmed.substr(4, c1 - 4);
     if (verb != "UNLOCK" && verb != "WAKE" && verb != "SLEEP") return false;
-
-    std::string tsStr = trimmed.substr(firstColon + 1, secondColon - firstColon - 1);
-    std::string macHex = trimmed.substr(secondColon + 1);
-    long long ts = 0;
-    try { ts = std::stoll(tsStr); } catch (...) { return false; }
-
-    long long now = static_cast<long long>(std::time(nullptr));
-    if (std::llabs(now - ts) > 15) return false;
+    if (trimmed.substr(c1 + 1, c2 - c1 - 1) != std::to_string(expectedSession)) return false;
+    if (expectedNonce.empty() || trimmed.substr(c2 + 1, c3 - c2 - 1) != expectedNonce) return false;
 
     std::vector<uint8_t> gotMac;
-    if (!ParseHex(macHex, gotMac) || gotMac.size() != 32) return false;
+    if (!ParseHex(trimmed.substr(c3 + 1), gotMac) || gotMac.size() != 32) return false;
 
     uint8_t expected[32]{};
-    std::string msg = trimmed.substr(0, secondColon);
+    std::string msg = trimmed.substr(0, c3);
     if (!ComputeHmacSha256(secret, msg, expected)) return false;
 
     uint8_t diff = 0;
@@ -844,48 +858,104 @@ private:
         }
         SECURITY_ATTRIBUTES sa{ sizeof(SECURITY_ATTRIBUTES), pSD, FALSE };
 
+        // The first instance must be ours (FILE_FLAG_FIRST_PIPE_INSTANCE): if another process already
+        // holds the name, its security descriptor would govern every instance and it would receive the
+        // daemon's commands, so refuse to serve and retry. After that, the next instance is always created
+        // before the served one is closed, so the name is never free while this provider listens.
+        HANDLE hPipe = INVALID_HANDLE_VALUE;
+        bool loggedNameInUse = false;
         while (WaitForSingleObject(m_hStopEvent, 0) != WAIT_OBJECT_0) {
-            HANDLE hPipe = CreateNamedPipeW(
-                Paths().pipeName.c_str(),
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                2, 256, 256, 0, &sa);
             if (hPipe == INVALID_HANDLE_VALUE) {
-                if (WaitForSingleObject(m_hStopEvent, 500) == WAIT_OBJECT_0) break;
-                continue;
+                hPipe = CreatePipeInstance(&sa, true);
+                if (hPipe == INVALID_HANDLE_VALUE) {
+                    if (!loggedNameInUse) {
+                        LogCp("CreateNamedPipe(first instance) failed: err=%lu (pipe name held by another process?)", GetLastError());
+                        loggedNameInUse = true;
+                    }
+                    if (WaitForSingleObject(m_hStopEvent, 500) == WAIT_OBJECT_0) break;
+                    continue;
+                }
+                loggedNameInUse = false;
             }
 
             OVERLAPPED ov{};
             ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
             BOOL connected = ConnectNamedPipe(hPipe, &ov);
+            bool stopping = false;
             if (!connected) {
                 DWORD err = GetLastError();
                 if (err == ERROR_IO_PENDING) {
                     HANDLE waits[2] = { m_hStopEvent, ov.hEvent };
                     DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+                    DWORD dummy = 0;
                     if (wr == WAIT_OBJECT_0) {
                         CancelIoEx(hPipe, &ov);
-                        CloseHandle(ov.hEvent);
-                        CloseHandle(hPipe);
-                        break;
+                        GetOverlappedResult(hPipe, &ov, &dummy, TRUE);
+                        stopping = true;
+                    } else {
+                        connected = GetOverlappedResult(hPipe, &ov, &dummy, FALSE);
                     }
-                    DWORD dummy = 0;
-                    connected = GetOverlappedResult(hPipe, &ov, &dummy, FALSE);
                 } else if (err == ERROR_PIPE_CONNECTED) {
                     connected = TRUE;
                 }
             }
             CloseHandle(ov.hEvent);
+            if (stopping) break;
 
             if (connected) {
+                // Keep the name owned: open the next listening instance before this one is closed.
+                HANDLE hNext = CreatePipeInstance(&sa, false);
                 HandlePipeClient(hPipe);
                 FlushFileBuffers(hPipe);
                 DisconnectNamedPipe(hPipe);
+                CloseHandle(hPipe);
+                hPipe = hNext; // INVALID_HANDLE_VALUE -> re-created as a first instance on the next pass
+            } else {
+                CloseHandle(hPipe);
+                hPipe = INVALID_HANDLE_VALUE;
             }
-            CloseHandle(hPipe);
         }
 
+        if (hPipe != INVALID_HANDLE_VALUE) CloseHandle(hPipe);
         LocalFree(pSD);
+    }
+
+    static HANDLE CreatePipeInstance(SECURITY_ATTRIBUTES* sa, bool firstInstance) {
+        return CreateNamedPipeW(
+            Paths().pipeName.c_str(),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | (firstInstance ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            2, 256, 256, 0, sa);
+    }
+
+    // Reads one newline-terminated line (bounded) within timeoutMs; false when nothing arrived.
+    bool ReadPipeLine(HANDLE hPipe, std::string& out, DWORD timeoutMs) {
+        out.clear();
+        const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+        char buf[256];
+        while (out.size() < sizeof(buf) && out.find('\n') == std::string::npos) {
+            const ULONGLONG now = GetTickCount64();
+            if (now >= deadline) break;
+            OVERLAPPED ov{};
+            ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (!ov.hEvent) break;
+            DWORD bytesRead = 0;
+            BOOL ok = ReadFile(hPipe, buf, static_cast<DWORD>(sizeof(buf)), &bytesRead, &ov);
+            if (!ok && GetLastError() == ERROR_IO_PENDING) {
+                HANDLE waits[2] = { m_hStopEvent, ov.hEvent };
+                if (WaitForMultipleObjects(2, waits, FALSE, static_cast<DWORD>(deadline - now)) == WAIT_OBJECT_0 + 1) {
+                    ok = GetOverlappedResult(hPipe, &ov, &bytesRead, FALSE);
+                } else {
+                    CancelIoEx(hPipe, &ov);
+                    GetOverlappedResult(hPipe, &ov, &bytesRead, TRUE);
+                    ok = FALSE;
+                }
+            }
+            CloseHandle(ov.hEvent);
+            if (!ok || bytesRead == 0) break;
+            out.append(buf, bytesRead);
+        }
+        return !out.empty();
     }
 
     static void WritePipeReply(HANDLE hPipe, const std::string& reply) {
@@ -916,29 +986,24 @@ private:
             return;
         }
 
-        char buf[256]{};
-        DWORD bytesRead = 0;
-        OVERLAPPED ov{};
-        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        BOOL ok = ReadFile(hPipe, buf, sizeof(buf) - 1, &bytesRead, &ov);
-        if (!ok && GetLastError() == ERROR_IO_PENDING) {
-            HANDLE waits[2] = { m_hStopEvent, ov.hEvent };
-            if (WaitForMultipleObjects(2, waits, FALSE, 2000) == WAIT_OBJECT_0 + 1) {
-                ok = GetOverlappedResult(hPipe, &ov, &bytesRead, FALSE);
-            } else {
-                CancelIoEx(hPipe, &ov);
-            }
+        // DP2 challenge: a fresh nonce per connection, so a captured frame cannot be replayed.
+        std::string nonce;
+        if (!MakeNonceHex(nonce)) {
+            LogCp("Pipe: ERR_RNG");
+            WritePipeReply(hPipe, "ERR_RNG\n");
+            return;
         }
-        CloseHandle(ov.hEvent);
-        if (!ok || bytesRead == 0) return;
+        WritePipeReply(hPipe, "DP2-CHALLENGE:" + std::to_string(ownSession) + ":" + nonce + "\n");
 
-        std::string line(buf, bytesRead);
+        std::string line;
+        if (!ReadPipeLine(hPipe, line, 2000)) return;
+
         std::vector<uint8_t> secret;
         std::string reply = "ERR_NO_SECRET\n";
 
         if (LoadSecret32(secret)) {
             std::string verb;
-            if (!VerifyPipeCommand(line, secret, verb)) {
+            if (!VerifyPipeCommand(line, secret, ownSession, nonce, verb)) {
                 LogCp("Pipe: ERR_BAD_TOKEN");
                 reply = "ERR_BAD_TOKEN\n";
             } else if (verb == "WAKE") {

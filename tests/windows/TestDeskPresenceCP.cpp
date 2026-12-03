@@ -174,10 +174,8 @@ static std::string ToHexUpper(const uint8_t* data, size_t len) {
     return out;
 }
 
-static std::string SignPipeCommand(const std::vector<uint8_t>& secret, const std::string& verb) {
-    long long ts = static_cast<long long>(std::time(nullptr));
-    std::string prefix = "DP1-" + verb + ":" + std::to_string(ts);
-
+// Signs "<prefix>" and returns "<prefix>:<HMAC-SHA256 hex>\n".
+static std::string SignFrame(const std::vector<uint8_t>& secret, const std::string& prefix) {
     BCRYPT_ALG_HANDLE hAlg = nullptr;
     BCRYPT_HASH_HANDLE hHash = nullptr;
     uint8_t mac[32]{};
@@ -193,7 +191,26 @@ static std::string SignPipeCommand(const std::vector<uint8_t>& secret, const std
 
 static std::wstring g_pipePath;
 
-static std::string SendPipe(const std::string& payload) {
+static std::string ReadLineFromPipe(HANDLE hPipe) {
+    std::string out;
+    char buf[256];
+    while (out.size() < sizeof(buf) && out.find('\n') == std::string::npos) {
+        DWORD read = 0;
+        if (!ReadFile(hPipe, buf, sizeof(buf), &read, nullptr) || read == 0) break;
+        out.append(buf, read);
+    }
+    while (!out.empty() && (out.back() == '\r' || out.back() == '\n')) out.pop_back();
+    return out;
+}
+
+// How a test client deviates from the DP2 protocol.
+enum class Tamper { None, WrongSession, WrongNonce, BadMac, ReplayLastFrame, LegacyDp1 };
+static std::string g_lastFrame;
+
+// Connects like DeskPresenceService: reads the provider's DP2 challenge, answers it with a signed
+// frame (possibly tampered) and returns the provider's reply. When the provider sends a refusal
+// instead of a challenge (ERR_SESSION, ERR_NOT_CONSOLE), that refusal is returned.
+static std::string SendCommand(const std::vector<uint8_t>& secret, const std::string& verb, Tamper tamper = Tamper::None) {
     HANDLE hPipe = INVALID_HANDLE_VALUE;
     for (int i = 0; i < 40; ++i) {
         hPipe = CreateFileW(g_pipePath.c_str(), GENERIC_READ | GENERIC_WRITE,
@@ -203,18 +220,36 @@ static std::string SendPipe(const std::string& payload) {
     }
     if (hPipe == INVALID_HANDLE_VALUE) return "CONNECT_FAILED";
 
+    const std::string challenge = ReadLineFromPipe(hPipe);
+    const std::string kPrefix = "DP2-CHALLENGE:";
+    size_t sep = challenge.find(':', kPrefix.size());
+    if (challenge.rfind(kPrefix, 0) != 0 || sep == std::string::npos) {
+        CloseHandle(hPipe);
+        return challenge;
+    }
+    unsigned long session = std::stoul(challenge.substr(kPrefix.size(), sep - kPrefix.size()));
+    std::string nonce = challenge.substr(sep + 1);
+
+    if (tamper == Tamper::WrongSession) session += 1;
+    if (tamper == Tamper::WrongNonce && !nonce.empty()) nonce[0] = (nonce[0] == '0') ? '1' : '0';
+
+    std::string frame;
+    if (tamper == Tamper::ReplayLastFrame) {
+        frame = g_lastFrame;
+    } else if (tamper == Tamper::LegacyDp1) {
+        frame = SignFrame(secret, "DP1-" + verb + ":" + std::to_string(static_cast<long long>(std::time(nullptr))));
+    } else {
+        frame = SignFrame(secret, "DP2-" + verb + ":" + std::to_string(session) + ":" + nonce);
+        if (tamper == Tamper::BadMac) frame[frame.size() - 2] = (frame[frame.size() - 2] == '0') ? '1' : '0';
+    }
+    if (tamper == Tamper::None) g_lastFrame = frame;
+
     DWORD written = 0;
-    WriteFile(hPipe, payload.data(), static_cast<DWORD>(payload.size()), &written, nullptr);
+    WriteFile(hPipe, frame.data(), static_cast<DWORD>(frame.size()), &written, nullptr);
     FlushFileBuffers(hPipe);
-
-    char resp[128]{};
-    DWORD read = 0;
-    ReadFile(hPipe, resp, sizeof(resp) - 1, &read, nullptr);
+    std::string reply = ReadLineFromPipe(hPipe);
     CloseHandle(hPipe);
-
-    std::string out(resp, read);
-    while (!out.empty() && (out.back() == '\r' || out.back() == '\n')) out.pop_back();
-    return out;
+    return reply;
 }
 
 static std::wstring ReadRelativeUnicode(const BYTE* base, size_t cb, const UNICODE_STRING& u) {
@@ -419,17 +454,37 @@ int wmain(int argc, wchar_t** argv) {
            && cnt == 0 && defIdx == CREDENTIAL_PROVIDER_NO_DEFAULT && autoLogon == FALSE,
            "Idle GetCredentialCount returns 0 tiles (Windows Hello untouched)");
 
-    // Pipe security: forged token rejected
-    std::string badReply = SendPipe("DP1-UNLOCK:1795910400:0000000000000000000000000000000000000000000000000000000000000000\n");
-    Expect(badReply == "ERR_BAD_TOKEN", "Pipe rejects forged/stale token (ERR_BAD_TOKEN)");
+    // Pipe security: every frame that does not answer this connection's challenge is rejected
+    Expect(SendCommand(secretBytes, "UNLOCK", Tamper::BadMac) == "ERR_BAD_TOKEN", "Pipe rejects a forged HMAC (ERR_BAD_TOKEN)");
+    Expect(SendCommand(secretBytes, "UNLOCK", Tamper::LegacyDp1) == "ERR_BAD_TOKEN",
+           "Pipe rejects a legacy DP1 timestamp frame (no challenge nonce)");
+    Expect(SendCommand(secretBytes, "UNLOCK", Tamper::WrongNonce) == "ERR_BAD_TOKEN",
+           "Pipe rejects a frame signed for another nonce");
+    Expect(SendCommand(secretBytes, "UNLOCK", Tamper::WrongSession) == "ERR_BAD_TOKEN",
+           "Pipe rejects a frame signed for another session");
+    Expect(mockEvents->ChangedCount() == 0, "Rejected frames never trigger CredentialsChanged");
 
     // Valid WAKE command
-    std::string wakeReply = SendPipe(SignPipeCommand(secretBytes, "WAKE"));
-    Expect(wakeReply == "OK_WOKEN", "Pipe handles signed DP1-WAKE (OK_WOKEN)");
+    std::string wakeReply = SendCommand(secretBytes, "WAKE");
+    Expect(wakeReply == "OK_WOKEN", "Pipe handles signed DP2-WAKE (OK_WOKEN)");
+
+    // Replaying a frame that was accepted on an earlier connection fails: the nonce is per connection.
+    Expect(SendCommand(secretBytes, "WAKE", Tamper::ReplayLastFrame) == "ERR_BAD_TOKEN",
+           "Pipe rejects a replayed DP2 frame (fresh nonce per connection)");
+
+    // The provider keeps owning the pipe name between clients, so nobody can create a first instance.
+    {
+        HANDLE squat = CreateNamedPipeW(g_pipePath.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, PIPE_UNLIMITED_INSTANCES, 256, 256, 0, nullptr);
+        DWORD squatErr = GetLastError();
+        Expect(squat == INVALID_HANDLE_VALUE && squatErr == ERROR_ACCESS_DENIED,
+               "Pipe name stays owned by the provider between clients (FILE_FLAG_FIRST_PIPE_INSTANCE fails)");
+        if (squat != INVALID_HANDLE_VALUE) CloseHandle(squat);
+    }
 
     // Valid UNLOCK command
-    std::string unlockReply = SendPipe(SignPipeCommand(secretBytes, "UNLOCK"));
-    Expect(unlockReply == "OK_TRIGGERED", "Pipe handles signed DP1-UNLOCK (OK_TRIGGERED)");
+    std::string unlockReply = SendCommand(secretBytes, "UNLOCK");
+    Expect(unlockReply == "OK_TRIGGERED", "Pipe handles signed DP2-UNLOCK (OK_TRIGGERED)");
     Expect(mockEvents->WaitForChanged(2000) && mockEvents->LastContext() == kCtx,
            "CredentialsChanged(upAdviseContext) callback fired");
 
@@ -502,7 +557,11 @@ int wmain(int argc, wchar_t** argv) {
     // (MessageType KerbInteractiveLogon). The user array lists another account first, so
     // the tile must be bound to the SID stored with the credential, not to index 0.
     {
-        Sleep(1100); // fresh pipe timestamp, distinct from pass 1's UNLOCK command
+        // Another process grabbed the pipe name first: the provider must not serve under a name it
+        // does not own (FILE_FLAG_FIRST_PIPE_INSTANCE) and only starts listening once it is gone.
+        HANDLE squatter = CreateNamedPipeW(g_pipePath.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, PIPE_UNLIMITED_INSTANCES, 256, 256, 0, nullptr);
+        Expect(squatter != INVALID_HANDLE_VALUE, "[LOGON] a squatter holds the pipe name before the provider starts");
         const std::wstring otherSid = L"S-1-5-21-111111111-222222222-333333333-1002";
 
         ICredentialProvider* pProvLogon = nullptr;
@@ -523,6 +582,11 @@ int wmain(int argc, wchar_t** argv) {
             auto* logonEvents = new MockEvents();
             const UINT_PTR kCtxLogon = 0x4302;
             Expect(SUCCEEDED(pProvLogon->Advise(logonEvents, kCtxLogon)), "[LOGON] Advise() starts pipe thread");
+            if (squatter != INVALID_HANDLE_VALUE) {
+                Sleep(800); // the provider's first-instance attempt fails while the squatter holds the name
+                CloseHandle(squatter);
+                squatter = INVALID_HANDLE_VALUE;
+            }
 
             // Negative session-binding cases: every one must be refused without offering a tile.
             auto expectNoTile = [&](const char* name) {
@@ -535,13 +599,13 @@ int wmain(int argc, wchar_t** argv) {
 
             // LogonUI's session belongs to another user (their lock screen while ours is in the background).
             SetEnvironmentVariableW(L"DESKPRESENCE_CP_TEST_SESSION_USER_SID", otherSid.c_str());
-            Expect(SendPipe(SignPipeCommand(secretBytes, "UNLOCK")) == "ERR_SESSION_USER",
+            Expect(SendCommand(secretBytes, "UNLOCK") == "ERR_SESSION_USER",
                    "[LOGON] UNLOCK refused when LogonUI's session belongs to another user (ERR_SESSION_USER)");
             expectNoTile("[LOGON] no tile and no CredentialsChanged for another user's session");
 
             // Switch user / Other user screen: a fresh session nobody is logged on to.
             SetEnvironmentVariableW(L"DESKPRESENCE_CP_TEST_SESSION_USER_SID", L"none");
-            Expect(SendPipe(SignPipeCommand(secretBytes, "UNLOCK")) == "ERR_SESSION_USER",
+            Expect(SendCommand(secretBytes, "UNLOCK") == "ERR_SESSION_USER",
                    "[LOGON] UNLOCK refused on a Switch-user logon screen (no session owner)");
             expectNoTile("[LOGON] no tile on a Switch-user logon screen");
             SetEnvironmentVariableW(L"DESKPRESENCE_CP_TEST_SESSION_USER_SID", testSid.c_str());
@@ -549,9 +613,9 @@ int wmain(int argc, wchar_t** argv) {
             // LogonUI is not on the physical console (remote / RDP logon screen): refuse every verb.
             const std::wstring otherConsole = std::to_wstring(ownSession + 1000);
             SetEnvironmentVariableW(L"DESKPRESENCE_CP_TEST_CONSOLE_SESSION", otherConsole.c_str());
-            Expect(SendPipe(SignPipeCommand(secretBytes, "UNLOCK")) == "ERR_NOT_CONSOLE",
+            Expect(SendCommand(secretBytes, "UNLOCK") == "ERR_NOT_CONSOLE",
                    "[LOGON] UNLOCK refused when LogonUI's session is not the console session (ERR_NOT_CONSOLE)");
-            Expect(SendPipe(SignPipeCommand(secretBytes, "WAKE")) == "ERR_NOT_CONSOLE",
+            Expect(SendCommand(secretBytes, "WAKE") == "ERR_NOT_CONSOLE",
                    "[LOGON] WAKE refused when LogonUI's session is not the console session");
             expectNoTile("[LOGON] no tile for a non-console session");
             SetEnvironmentVariableW(L"DESKPRESENCE_CP_TEST_CONSOLE_SESSION", ownSessionStr.c_str());
@@ -561,7 +625,7 @@ int wmain(int argc, wchar_t** argv) {
                 auto* strangers = new MockUserArray({ otherSid });
                 pSetUsersLogon->SetUserArray(strangers);
                 strangers->Release();
-                Expect(SendPipe(SignPipeCommand(secretBytes, "UNLOCK")) == "ERR_NO_TILE_USER",
+                Expect(SendCommand(secretBytes, "UNLOCK") == "ERR_NO_TILE_USER",
                        "[LOGON] UNLOCK refused when the stored SID is not in the user array (no index-0 fallback)");
                 expectNoTile("[LOGON] no tile bound to another user's SID");
                 auto* logonUsersAgain = new MockUserArray({ otherSid, testSid });
@@ -569,8 +633,8 @@ int wmain(int argc, wchar_t** argv) {
                 logonUsersAgain->Release();
             }
 
-            std::string logonReply = SendPipe(SignPipeCommand(secretBytes, "UNLOCK"));
-            Expect(logonReply == "OK_TRIGGERED", "[LOGON] Pipe handles signed DP1-UNLOCK (OK_TRIGGERED)");
+            std::string logonReply = SendCommand(secretBytes, "UNLOCK");
+            Expect(logonReply == "OK_TRIGGERED", "[LOGON] Pipe handles signed DP2-UNLOCK (OK_TRIGGERED)");
             Expect(logonEvents->WaitForChanged(2000) && logonEvents->LastContext() == kCtxLogon,
                    "[LOGON] CredentialsChanged(upAdviseContext) callback fired");
 
@@ -618,7 +682,13 @@ int wmain(int argc, wchar_t** argv) {
             logonEvents->Release();
             if (pSetUsersLogon) pSetUsersLogon->Release();
             pProvLogon->Release();
+
+            std::ifstream lf(logPath.c_str());
+            std::string logContent((std::istreambuf_iterator<char>(lf)), std::istreambuf_iterator<char>());
+            Expect(logContent.find("CreateNamedPipe(first instance) failed") != std::string::npos,
+                   "[LOGON] provider refused to serve while another process held the pipe name");
         }
+        if (squatter != INVALID_HANDLE_VALUE) CloseHandle(squatter);
     }
 
     pFactory->Release();

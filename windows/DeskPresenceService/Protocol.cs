@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -105,18 +106,34 @@ public static class DPProtocol
     /// (\\.\pipe\DeskPresenceCP-&lt;session id&gt;). A daemon only ever connects to its own session's pipe.
     public static string PipeNameForSession(int sessionId) => $"DeskPresenceCP-{sessionId}";
 
-    /// Builds a signed 1-time pipe command token verified by DeskPresenceCP.dll inside LogonUI.exe.
-    /// Supported verbs: "UNLOCK", "WAKE", "SLEEP".
-    public static byte[] BuildPipeCommand(byte[] secret, string verb)
+    /// Length of the lowercase hex nonce in a DP2 pipe challenge (16 random bytes from the provider).
+    public const int PipeNonceHexLen = 32;
+
+    /// Parses the challenge the Credential Provider sends first on every pipe connection:
+    /// <c>DP2-CHALLENGE:&lt;session id&gt;:&lt;32 lowercase hex nonce&gt;</c>. Anything else (for example an
+    /// ERR_SESSION / ERR_NOT_CONSOLE refusal, or nothing from an outdated DLL) is not a challenge.
+    public static bool TryParsePipeChallenge(string line, out int sessionId, out string nonceHex)
     {
-        long ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        string prefix = $"DP1-{verb}:{ts}";
-        byte[] msg = Encoding.ASCII.GetBytes(prefix);
-        byte[] mac = HMACSHA256.HashData(secret, msg);
-        string line = $"{prefix}:{Convert.ToHexString(mac)}\n";
-        return Encoding.ASCII.GetBytes(line);
+        sessionId = -1;
+        nonceHex = "";
+        string[] parts = line.Trim().Split(':');
+        if (parts.Length != 3 || parts[0] != "DP2-CHALLENGE") return false;
+        if (parts[1].Length is 0 or > 10 || !parts[1].All(char.IsAsciiDigit)
+            || !int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out int session)) return false;
+        if (parts[2].Length != PipeNonceHexLen || !parts[2].All(char.IsAsciiHexDigitLower)) return false;
+        sessionId = session;
+        nonceHex = parts[2];
+        return true;
     }
 
-    /// Builds a signed 1-time pipe unlock token verified by DeskPresenceCP.dll inside LogonUI.exe.
-    public static byte[] BuildPipeUnlockToken(byte[] secret) => BuildPipeCommand(secret, "UNLOCK");
+    /// Builds the signed answer to one pipe challenge, verified by DeskPresenceCP.dll inside LogonUI.exe:
+    /// <c>DP2-&lt;VERB&gt;:&lt;session id&gt;:&lt;nonce&gt;:&lt;HMAC-SHA256 hex&gt;</c>, HMAC over the part before the last colon.
+    /// The provider issues a fresh nonce per connection, so a frame is valid only on the connection it answers.
+    /// Supported verbs: "UNLOCK", "WAKE", "SLEEP".
+    public static byte[] BuildPipeCommand(byte[] secret, string verb, int sessionId, string nonceHex)
+    {
+        string prefix = $"DP2-{verb}:{sessionId.ToString(CultureInfo.InvariantCulture)}:{nonceHex}";
+        byte[] mac = HMACSHA256.HashData(secret, Encoding.ASCII.GetBytes(prefix));
+        return Encoding.ASCII.GetBytes($"{prefix}:{Convert.ToHexString(mac)}\n");
+    }
 }

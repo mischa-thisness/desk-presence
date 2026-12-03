@@ -35,10 +35,14 @@ Cross-platform cryptographically authenticated BLE proximity protocol across thr
 Used locally between `DeskPresenceService.exe` and `DeskPresenceCP.dll` inside `LogonUI.exe` (ACL restricted to `SYSTEM` + `BUILTIN\Administrators`):
 - Pipe name: `DeskPresenceCP-<session id>`, where the session id is that of the `LogonUI.exe` hosting the provider; the daemon connects to the pipe of its own session only.
 - Session binding (provider side): the client's session must equal the provider's session (`ERR_SESSION`), the provider's session must be the active console session (`ERR_NOT_CONSOLE`), and `UNLOCK` additionally requires that session to be owned by the stored credential's user (`ERR_SESSION_USER`) and that user to be in LogonUI's user array when one is supplied (`ERR_NO_TILE_USER`).
-- Frame format: `DP1-<VERB>:<unix_epoch_sec>:<64_hex_hmac_sha256>\n`
+- Pipe creation: the provider creates the first instance with `FILE_FLAG_FIRST_PIPE_INSTANCE` (if another process already holds the name it does not serve and retries) and `PIPE_REJECT_REMOTE_CLIENTS`, and always opens the next listening instance before closing a served one, so the name is never free while LogonUI listens.
+- Challenge (provider to daemon, first line on every connection): `DP2-CHALLENGE:<session_id>:<nonce>\n`, where `<nonce>` is 16 random bytes as 32 lowercase hex characters, fresh per connection. A refusal (`ERR_SESSION`, `ERR_NOT_CONSOLE`) is sent instead of a challenge.
+- Frame format (daemon to provider): `DP2-<VERB>:<session_id>:<nonce>:<64_hex_hmac_sha256>\n`
 - Supported verbs: `UNLOCK`, `WAKE`, `SLEEP`
-- HMAC input: ASCII bytes of `DP1-<VERB>:<unix_epoch_sec>` keyed with the same 32-byte `secret.hex`
-- Replay window: `|now - unix_epoch_sec| <= 15s`, verified in constant time via Windows CNG `BCrypt`.
+- HMAC input: ASCII bytes of `DP2-<VERB>:<session_id>:<nonce>` keyed with the same 32-byte `secret.hex`, verified in constant time via Windows CNG `BCrypt`. The provider accepts a frame only for its own session id and the nonce it issued on that connection, so a captured frame cannot be replayed. Test vector: key `0123456789abcdef` x4 (hex), `DP2-UNLOCK:1:00112233445566778899aabbccddeeff` gives `6E0E0B1AB98A852D1546DB3AA5F69E9A680ACF234A830CF568269E1D7F468CF7`.
+- Replies: `OK_TRIGGERED`, `OK_WOKEN`, `OK_SLEPT`, `ERR_BAD_TOKEN`, `ERR_NO_SECRET`, `ERR_NO_CRED`, `ERR_NO_EVENTS`, plus the session-binding refusals above.
+- Daemon side: connects with `TokenImpersonationLevel.Identification` (the server can never impersonate the elevated daemon) and, before reading the challenge, requires the server to run in its own session (`GetNamedPipeServerSessionId`), the pipe object to be owned by `SYSTEM` or `BUILTIN\Administrators`, and the server process to be `%SystemRoot%\System32\LogonUI.exe` (`GetNamedPipeServerProcessId`); otherwise nothing is sent (`cp_pipe_server_untrusted:<reason>`).
+- Compatibility: `DP1-<VERB>:<unix_epoch_sec>:<hmac>` timestamp frames are no longer accepted. The daemon and `DeskPresenceCP.dll` must be updated together; an older DLL never sends a challenge (the daemon reports `cp_no_challenge_update_cp_dll`), and an older daemon gets `ERR_BAD_TOKEN`.
 
 ## Default Proximity & Hysteresis Thresholds (Configurable)
 - **Phone Dock-Unlock (Android)**:
