@@ -542,6 +542,9 @@ int wmain(int argc, wchar_t** argv) {
                "cp.log recorded V2 GetUserSid + ReportResult diagnostics");
         Expect(logContent.find("SuperSecretTestPass") == std::string::npos,
                "cp.log contains ZERO plaintext password leakage");
+        Expect(logContent.find("TestUser") == std::string::npos && logContent.find("TESTHOST") == std::string::npos
+               && logContent.find("S-1-5-21-111111111") == std::string::npos,
+               "cp.log records no account name, domain or SID");
     }
 
     // Clean teardown & COM refcount leak check

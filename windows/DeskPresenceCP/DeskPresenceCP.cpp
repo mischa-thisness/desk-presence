@@ -154,15 +154,6 @@ static void LogCp(const char* fmt, ...) {
     CloseHandle(h);
 }
 
-static std::string WideToUtf8(const std::wstring& w) {
-    if (w.empty()) return {};
-    int needed = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    if (needed <= 0) return {};
-    std::string out(static_cast<size_t>(needed), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), &out[0], needed, nullptr, nullptr);
-    return out;
-}
-
 // ---------------------------------------------------------------------------
 // Winlogon Desktop Display Wake / Curtain Dismissal / Display Sleep Helpers
 // ---------------------------------------------------------------------------
@@ -645,7 +636,6 @@ public:
         BYTE* rgb = nullptr;
         DWORD cb = 0;
         HRESULT hr = PackKerbLogon(m_cred, m_usage, &rgb, &cb);
-        std::string userLog = WideToUtf8(m_cred.domain) + "\\" + WideToUtf8(m_cred.username);
         m_cred.Clear(); // Wipe password immediately after packing
         if (FAILED(hr)) {
             LogCp("DeskCredential::GetSerialization: PackKerbLogon failed hr=0x%08lX", hr);
@@ -657,8 +647,9 @@ public:
         pcpcs->cbSerialization = cb;
         pcpcs->rgbSerialization = rgb;
         *pcpgsr = CPGSR_RETURN_CREDENTIAL_FINISHED;
-        LogCp("DeskCredential::GetSerialization: OK user=%s usage=%d pkg=%lu bytes=%lu",
-            userLog.c_str(), static_cast<int>(m_usage), authPkg, cb);
+        // cp.log never records the account name or SID (it is served to local agents as cp_log_tail).
+        LogCp("DeskCredential::GetSerialization: OK usage=%d pkg=%lu bytes=%lu",
+            static_cast<int>(m_usage), authPkg, cb);
         return S_OK;
     }
 
@@ -681,7 +672,7 @@ public:
             return S_FALSE;
         }
         HRESULT hr = SHStrDupW(m_userSid.c_str(), ppszSid);
-        LogCp("DeskCredential::GetUserSid: sid=%s hr=0x%08lX", WideToUtf8(m_userSid).c_str(), hr);
+        LogCp("DeskCredential::GetUserSid: sid=set hr=0x%08lX", hr);
         return hr;
     }
 
@@ -1139,11 +1130,10 @@ private:
 
                     if (!sessionOk) {
                         LogCp("Pipe UNLOCK: ERR_SESSION_USER session=%lu owner=%s stored=%s",
-                            ownSession, WideToUtf8(sessionSid).c_str(), WideToUtf8(credSid).c_str());
+                            ownSession, sessionSid.empty() ? "none" : "other", credSid.empty() ? "unresolved" : "set");
                         reply = "ERR_SESSION_USER\n";
                     } else if (!tileOk) {
-                        LogCp("Pipe UNLOCK: ERR_NO_TILE_USER stored=%s not in LogonUI user array",
-                            WideToUtf8(credSid).c_str());
+                        LogCp("Pipe UNLOCK: ERR_NO_TILE_USER stored user not in LogonUI user array");
                         reply = "ERR_NO_TILE_USER\n";
                     } else {
                         // Wake display & lift Windows 11 Lock Screen curtain on Winlogon desktop first
@@ -1168,8 +1158,8 @@ private:
                                 ctx = m_upAdviseContext;
                             }
                         }
-                        LogCp("Pipe UNLOCK: cred ready user=%s sid=%s session=%lu",
-                            WideToUtf8(cred.username).c_str(), WideToUtf8(targetSid).c_str(), ownSession);
+                        LogCp("Pipe UNLOCK: cred ready tile=%s session=%lu",
+                            targetSid.empty() ? "none" : "set", ownSession);
                         if (stopping) {
                             LogCp("Pipe UNLOCK: ERR_STOPPING (UnAdvise in progress)");
                             reply = "ERR_STOPPING\n";
