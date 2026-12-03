@@ -2,7 +2,9 @@ package us.thisness.deskbeacon;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.admin.DevicePolicyManager;
 import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -10,6 +12,7 @@ import android.content.pm.PackageManager;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
+import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.LinearLayout;
@@ -33,6 +36,7 @@ public class MainActivity extends Activity {
 
     private TextView statusView;
     private Button sleepToggleBtn;
+    private Button adminBtn;
 
     private final BroadcastReceiver updateReceiver = new BroadcastReceiver() {
         @Override
@@ -96,6 +100,22 @@ public class MainActivity extends Activity {
         btnRow.addView(reloadBtn);
 
         root.addView(btnRow);
+
+        // Device admin (force-lock policy only) lets the service lock the phone when it leaves the dock
+        // after its screen went off while the extended lock timeout was applied. Without it the phone
+        // can wake unlocked away from the desk; see README "Android" for details.
+        adminBtn = new Button(this);
+        adminBtn.setAllCaps(false);
+        adminBtn.setText("Enable re-lock when lifted off the dock (device admin)");
+        adminBtn.setOnClickListener(v -> {
+            Intent i = new Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN);
+            i.putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, new ComponentName(this, DeskAdminReceiver.class));
+            i.putExtra(DevicePolicyManager.EXTRA_ADD_EXPLANATION,
+                    "Only the lock-screen policy is used: DeskBeacon locks the phone when it leaves the desk "
+                            + "after its screen went off while it was kept unlocked on the dock.");
+            startActivity(i);
+        });
+        root.addView(adminBtn);
 
         statusView = new TextView(this);
         statusView.setTypeface(Typeface.MONOSPACE);
@@ -161,8 +181,15 @@ public class MainActivity extends Activity {
         sleepToggleBtn.setBackground(bg);
     }
 
+    private void updateAdminButtonUi() {
+        DevicePolicyManager dpm = (DevicePolicyManager) getSystemService(DEVICE_POLICY_SERVICE);
+        boolean active = dpm != null && dpm.isAdminActive(new ComponentName(this, DeskAdminReceiver.class));
+        adminBtn.setVisibility(active ? View.GONE : View.VISIBLE);
+    }
+
     private void refreshStatusText() {
         updateSleepButtonUi();
+        updateAdminButtonUi();
         if (!DeskBeaconService.hasBluetoothPermissions(this)) {
             statusView.setText("DeskBeacon needs the Nearby devices permission to advertise.\n"
                     + "Allow it when asked, or in Settings > Apps > DeskBeacon > Permissions.");

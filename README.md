@@ -39,7 +39,7 @@ Licensed under the [MIT License](LICENSE).
   - Mutes all audio outputs (CoreAudio on macOS & WASAPI COM on Windows), powers off all monitors, holds a system-only sleep assertion so BLE scanning stays live, and blocks accidental monitor wakes via OS display watchdogs until toggled off.
 
 - **Walk-Away Lock, Walk-Back Wake/Unlock & Wireless-Dock Stay-Unlocked:**
-  - **Android (`DeskBeacon`):** Extends phone lock timeout (`24h`) while wirelessly docked near either workstation (with 5-minute full-battery trickle hysteresis canceled immediately by `TYPE_SIGNIFICANT_MOTION`), restoring the phone's own lock-after-timeout (recorded before extending, and restored on the next start if the app was killed or the phone rebooted while extended) when lifted off the dock or out of range without calling `DevicePolicyManager.lockNow()` by default — keeping Android Extend Unlock, Face Unlock, and Fingerprint intact (optional `"forceLockOnUndock": true` for strict shared-office lockdown).
+  - **Android (`DeskBeacon`):** Extends phone lock timeout (`24h`) while wirelessly docked near either workstation (with 5-minute full-battery trickle hysteresis canceled immediately by `TYPE_SIGNIFICANT_MOTION`), restoring the phone's own lock-after-timeout (recorded before extending, and restored on the next start if the app was killed or the phone rebooted while extended) when lifted off the dock or out of range without calling `DevicePolicyManager.lockNow()` in general — keeping Android Extend Unlock, Face Unlock, and Fingerprint intact. The one exception: if the screen went off while the extension was applied, Android has already scheduled the lock 24 h out and restoring the setting does not reschedule it, so with device admin active (button in the app) the phone is locked when it leaves (`"relockAfterDockedSleep"`, default `true`). Without device admin that phone stays unlocked until it is woken, and `status.json` reports `relock_needs_device_admin`. Optional `"forceLockOnUndock": true` locks on every screen-off undock for strict shared-office lockdown.
   - **macOS (`DeskPresence.app`):** Native `SACLockScreenImmediate` + `pmset displaysleepnow` walk-away lock, `IOPMAssertionDeclareUserActivity` display wake, and optional stock Keychain + Accessibility unlock (zero PAM / zero `authdb` modifications; main-thread `UCKeyTranslate` safe on macOS 14+).
   - **Windows 11 (`DeskPresenceService` + `DeskPresenceCP.dll`):** WinRT BLE daemon paired with a native C++20 Credential Provider V2 (`ICredentialProviderSetUserArray` + `ICredentialProviderCredential2::GetUserSid`, handling both `CPUS_UNLOCK_WORKSTATION` and Windows 10/11 Fast-User-Switching `CPUS_LOGON` with 0 tiles at boot/idle — Windows Hello, TPM, PIN, and Password stay completely untouched).
 
@@ -228,9 +228,12 @@ adb install -r -g android/dist/DeskBeacon.apk
 # once and allow the prompts; on Android 14+ the beacon service cannot start until Nearby devices is granted.
 # Optional: grant WRITE_SECURE_SETTINGS for wireless-dock extended lock timeout
 adb shell pm grant us.thisness.deskbeacon android.permission.WRITE_SECURE_SETTINGS
-# Optional: activate device admin, needed only for "forceLockOnUndock": true
+# Recommended with WRITE_SECURE_SETTINGS: activate device admin (force-lock policy only), so a phone
+# lifted off the dock after its screen went off is locked instead of waking unlocked. The app's
+# "Enable re-lock when lifted off the dock" button does the same on the phone.
 adb shell dpm set-active-admin us.thisness.deskbeacon/.DeskAdminReceiver
 ```
+DeskBeacon `config.json` keys (`/sdcard/Android/data/us.thisness.deskbeacon/files/config.json`): `extendedTimeoutMs` (default `86400000`, clamped to 60 s–24 h), `normalTimeoutMs` (only used when the phone's own lock-after-timeout could not be recorded; default `5000`, max `1800000`), `relockAfterDockedSleep` (default `true`), `forceLockOnUndock` (default `false`). Manual test plan for the dock → lift → power-button path: `tests/android/dock-relock.md`.
 Long-press the home screen → **Widgets** → **DeskBeacon** → drag **Desk Sleep** onto the home screen (or add the **Desk Sleep** Quick Settings tile).
 
 #### macOS (`mac-workstation`)

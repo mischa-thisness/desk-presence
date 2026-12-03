@@ -66,6 +66,10 @@ public class DeskBeaconService extends Service {
     private static final String KEY_EXT_ACTIVE = "lock_ext_active";
     private static final String KEY_EXT_ORIG_TIMEOUT = "lock_ext_orig_timeout_ms";   // -1 = unknown
     private static final String KEY_EXT_ORIG_STAY_ON = "lock_ext_orig_stay_on";      // -1 = not changed by us
+    // The screen went off while extended and the phone was unlocked: keyguard has armed its delayed
+    // lock with the extended value, and writing the short timeout back does not re-arm it.
+    private static final String KEY_EXT_SLEPT_UNLOCKED = "lock_ext_slept_unlocked";
+    private static final int MIN_EXTENDED_TIMEOUT_MS = 60_000;
 
     private static final String SETTING_LOCK_AFTER_TIMEOUT = "lock_screen_lock_after_timeout";
     private static final int DEFAULT_EXTENDED_TIMEOUT_MS = 86_400_000;
@@ -171,6 +175,10 @@ public class DeskBeaconService extends Service {
     private long trickleHysteresisMs = 300_000L; // 5 min when >= 98% & stationary
     private boolean keepScreenAwakeFallback = false;
     private boolean forceLockOnUndock = false;   // Opt-in only: dpm.lockNow() enforces PIN & disables biometrics/Extend Unlock
+    // With device admin active: lockNow() when the extension ends while the screen is off, the phone is
+    // still unlocked and the screen went off during the extension (the only case where it would otherwise
+    // wake unlocked away from the desk).
+    private boolean relockAfterDockedSleep = true;
     private String macNodeName = "mac-workstation";
     private String windowsNodeName = "win-workstation";
 
@@ -185,6 +193,7 @@ public class DeskBeaconService extends Service {
     private boolean deviceUnlocked = false;
     private boolean screenOn = false;
     private boolean dockUnlockActive = false;
+    private boolean relockNeedsDeviceAdmin = false;  // an undock left an armed long timeout we could not cancel (sticky until admin is active)
     private boolean advertisingActive = false;
     private boolean advertisingStarting = false;
     private boolean scanningActive = false;
@@ -288,6 +297,7 @@ public class DeskBeaconService extends Service {
                 case Intent.ACTION_SCREEN_OFF:
                 case Intent.ACTION_USER_PRESENT:
                     updateScreenAndLockState();
+                    trackScreenOffWhileExtended(action);
                     evaluateState("screen_or_lock");
                     if (Intent.ACTION_SCREEN_ON.equals(action)) {
                         refreshAdvertisement(true);
@@ -587,16 +597,24 @@ public class DeskBeaconService extends Service {
             if (obj.has("enabled")) enabled = obj.getBoolean("enabled");
             if (obj.has("dockUnlockRssiDbm")) dockUnlockRssiDbm = obj.getInt("dockUnlockRssiDbm");
             if (obj.has("peerStaleMs")) peerStaleMs = obj.getLong("peerStaleMs");
-            if (obj.has("extendedTimeoutMs")) extendedTimeoutMs = obj.getInt("extendedTimeoutMs");
-            if (obj.has("normalTimeoutMs")) normalTimeoutMs = obj.getInt("normalTimeoutMs");
+            // Clamped: config.json sits in app-specific external storage, so cap how long it can keep the phone unlocked.
+            if (obj.has("extendedTimeoutMs")) extendedTimeoutMs = clamp(obj.getInt("extendedTimeoutMs"),
+                    MIN_EXTENDED_TIMEOUT_MS, DEFAULT_EXTENDED_TIMEOUT_MS);
+            if (obj.has("normalTimeoutMs")) normalTimeoutMs = clamp(obj.getInt("normalTimeoutMs"),
+                    0, MAX_NORMAL_TIMEOUT_MS);
             if (obj.has("trickleHysteresisMs")) trickleHysteresisMs = obj.getLong("trickleHysteresisMs");
             if (obj.has("keepScreenAwakeFallback")) keepScreenAwakeFallback = obj.getBoolean("keepScreenAwakeFallback");
             if (obj.has("forceLockOnUndock")) forceLockOnUndock = obj.getBoolean("forceLockOnUndock");
+            if (obj.has("relockAfterDockedSleep")) relockAfterDockedSleep = obj.getBoolean("relockAfterDockedSleep");
             if (obj.has("macNodeName")) macNodeName = obj.optString("macNodeName", macNodeName);
             if (obj.has("windowsNodeName")) windowsNodeName = obj.optString("windowsNodeName", windowsNodeName);
         } catch (Exception e) {
             Log.w(TAG, "Invalid config.json: " + e.getMessage());
         }
+    }
+
+    private static int clamp(int v, int lo, int hi) {
+        return Math.max(lo, Math.min(hi, v));
     }
 
     private void saveConfigOverride(String key, boolean val) {
@@ -912,6 +930,24 @@ public class DeskBeaconService extends Service {
         }
     }
 
+    /**
+     * Keyguard arms its delayed lock at screen-off using the timeout in force at that moment. Remember
+     * (persistently, so a restart still knows) when that happened during an extension with the phone
+     * unlocked; waking the screen cancels the armed lock, so it clears the mark.
+     */
+    private void trackScreenOffWhileExtended(String action) {
+        if (Intent.ACTION_SCREEN_OFF.equals(action)) {
+            if (dockUnlockActive && deviceUnlocked) {
+                dpPrefs(this).edit().putBoolean(KEY_EXT_SLEPT_UNLOCKED, true).commit();
+            }
+        } else {
+            SharedPreferences p = dpPrefs(this);
+            if (p.getBoolean(KEY_EXT_SLEPT_UNLOCKED, false)) {
+                p.edit().putBoolean(KEY_EXT_SLEPT_UNLOCKED, false).apply();
+            }
+        }
+    }
+
     /** True while an extend is recorded on disk, i.e. the user's own lock settings still have to be put back. */
     private boolean isDockUnlockRecorded() {
         return dpPrefs(this).getBoolean(KEY_EXT_ACTIVE, false);
@@ -966,6 +1002,7 @@ public class DeskBeaconService extends Service {
         p.edit()
                 .remove(KEY_EXT_ORIG_TIMEOUT)
                 .remove(KEY_EXT_ORIG_STAY_ON)
+                .remove(KEY_EXT_SLEPT_UNLOCKED)
                 .putBoolean(KEY_EXT_ACTIVE, false)
                 .commit();
         Log.i(TAG, "Lock settings restored (lock_after_timeout=" + restore + "ms"
@@ -1014,16 +1051,36 @@ public class DeskBeaconService extends Service {
                 }
                 dockUnlockActive = true;
             } else {
+                boolean sleptUnlocked = dpPrefs(this).getBoolean(KEY_EXT_SLEPT_UNLOCKED, false);
                 restoreOriginalLockSettings();
                 dockUnlockActive = false;
-                // Do NOT call dpm.lockNow() by default: on Android 13-17 it sets
+                boolean screenOff = powerManager != null && !powerManager.isInteractive();
+                boolean stillUnlocked = keyguardManager != null && !keyguardManager.isDeviceLocked();
+                // Do NOT call dpm.lockNow() in general: on Android 13-17 it sets
                 // STRONG_AUTH_REQUIRED_AFTER_DPM_LOCK_NOW, killing Extend Unlock (TrustAgents)
-                // and disabling Face Unlock / Fingerprint (forcing manual PIN entry).
-                // Reverting lock_screen_lock_after_timeout to normalTimeoutMs preserves both
-                // Extend Unlock and normal biometric unlock; dpm.lockNow() is strictly opt-in.
-                if (forceLockOnUndock && lockIfScreenOff && powerManager != null && !powerManager.isInteractive() && isAdminActive()) {
+                // and disabling Face Unlock / Fingerprint (forcing manual PIN entry) for the next unlock.
+                // Restoring lock_screen_lock_after_timeout keeps both, and is enough whenever the screen
+                // is on (keyguard reads the value at the next screen-off). It is NOT enough when the screen
+                // went off during the extension: keyguard has already armed its delayed lock with the
+                // extended value and the restored setting does not re-arm it, so the phone would wake
+                // unlocked away from the desk. Only that case is locked by default (device admin needed).
+                boolean armedLongLock = sleptUnlocked && screenOff && stillUnlocked;
+                if (forceLockOnUndock && lockIfScreenOff && screenOff && isAdminActive()) {
                     Log.i(TAG, "Screen is off on undock/departure (forceLockOnUndock=true) -> dpm.lockNow()");
                     dpm.lockNow();
+                    relockNeedsDeviceAdmin = false;
+                } else if (armedLongLock && relockAfterDockedSleep) {
+                    if (isAdminActive()) {
+                        Log.i(TAG, "Extension ended after the screen went off unlocked -> dpm.lockNow()");
+                        dpm.lockNow();
+                        relockNeedsDeviceAdmin = false;
+                    } else {
+                        // Cannot cancel keyguard's armed delayed lock without device admin; surface it.
+                        Log.w(TAG, "Extension ended after the screen went off unlocked; device admin inactive, "
+                                + "so a wake before the extended timeout runs out finds the phone unlocked");
+                        relockNeedsDeviceAdmin = true;
+                        lastError = "relock_needs_device_admin";
+                    }
                 }
             }
         } catch (Exception e) {
@@ -1146,6 +1203,8 @@ public class DeskBeaconService extends Service {
             obj.put("normal_timeout_ms", normalTimeoutMs);
             obj.put("keep_screen_awake_fallback", keepScreenAwakeFallback);
             obj.put("force_lock_on_undock", forceLockOnUndock);
+            obj.put("relock_after_docked_sleep", relockAfterDockedSleep);
+            obj.put("relock_needs_device_admin", relockNeedsDeviceAdmin && !isAdminActive());
             obj.put("current_lock_after_timeout_ms",
                     Settings.Secure.getInt(getContentResolver(), "lock_screen_lock_after_timeout", -1));
             obj.put("last_error", lastError);
