@@ -1,5 +1,6 @@
 package us.thisness.deskbeacon;
 
+import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -91,6 +92,10 @@ public class DeskBeaconService extends Service {
     public static final String ACTION_SET_SLEEP_MODE = "us.thisness.deskbeacon.SET_SLEEP_MODE";
     public static final String EXTRA_SLEEP_MODE = "sleep_mode";
     public static final String ACTION_STATUS_UPDATED = "us.thisness.deskbeacon.STATUS_UPDATED";
+    // Private, package-scoped broadcast fired by AlarmManager at each 30 s time-bucket boundary.
+    private static final String ACTION_BUCKET_ALARM = "us.thisness.deskbeacon.BUCKET_ALARM";
+    private static final long BUCKET_MS = 30_000L;
+    private static final long BUCKET_ALARM_OFFSET_MS = 500L;   // fire just after the boundary, never just before
 
     public static void start(Context ctx) {
         Intent i = new Intent(ctx, DeskBeaconService.class);
@@ -231,6 +236,9 @@ public class DeskBeaconService extends Service {
     private DevicePolicyManager dpm;
     private ComponentName adminComponent;
     private SensorManager sensorManager;
+    private AlarmManager alarmManager;
+    private PendingIntent bucketAlarmIntent;
+    private boolean bucketAlarmsExact = false;
     private Sensor sigMotionSensor;
     private FileObserver seedObserver;
 
@@ -332,6 +340,12 @@ public class DeskBeaconService extends Service {
                         stopScanning();
                     }
                     break;
+                case ACTION_BUCKET_ALARM:
+                    // AlarmManager holds a wakelock until onReceive returns, so the advertisement is rotated
+                    // even while the CPU would otherwise be suspended (the Handler tick does not run then).
+                    runTick();
+                    scheduleBucketAlarm();
+                    break;
             }
         }
     };
@@ -339,20 +353,61 @@ public class DeskBeaconService extends Service {
     private final Runnable periodicTick = new Runnable() {
         @Override
         public void run() {
-            try {
-                ingestSeedSecretIfPresent();
-                loadConfig();
-                pollBatterySticky();
-                updateScreenAndLockState();
-                evaluateState("tick");
-                refreshAdvertisement(false);
-                writeStatusJson();
-            } catch (Exception e) {
-                Log.e(TAG, "Tick error", e);
-            }
+            runTick();
             handler.postDelayed(this, 5_000L);
         }
     };
+
+    private void runTick() {
+        try {
+            ingestSeedSecretIfPresent();
+            loadConfig();
+            pollBatterySticky();
+            updateScreenAndLockState();
+            evaluateState("tick");
+            refreshAdvertisement(false);
+            writeStatusJson();
+        } catch (Exception e) {
+            Log.e(TAG, "Tick error", e);
+        }
+    }
+
+    /**
+     * The 5 s Handler tick uses uptime and stops while the CPU is suspended (screen off, no scan results), so the
+     * advertised time bucket would go stale and workstations would reject the beacon after two buckets. A wake-up
+     * alarm just after every 30 s bucket boundary rotates it regardless. Exact while-idle alarms are used when the
+     * user granted "Alarms &amp; reminders" (SCHEDULE_EXACT_ALARM); otherwise an inexact while-idle alarm, which
+     * Android may deliver up to about 20 s late, still lands inside the bucket that keeps the beacon valid.
+     */
+    private void scheduleBucketAlarm() {
+        if (alarmManager == null || bucketAlarmIntent == null) return;
+        long nowMs = System.currentTimeMillis();
+        long delayMs = (nowMs / BUCKET_MS + 1) * BUCKET_MS + BUCKET_ALARM_OFFSET_MS - nowMs;
+        long triggerAt = SystemClock.elapsedRealtime() + delayMs;
+        boolean exact = alarmManager.canScheduleExactAlarms();
+        try {
+            if (exact) {
+                alarmManager.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, bucketAlarmIntent);
+            } else {
+                alarmManager.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, bucketAlarmIntent);
+            }
+        } catch (SecurityException e) {
+            // The exact-alarm grant was revoked between the check and the call.
+            exact = false;
+            try {
+                alarmManager.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, bucketAlarmIntent);
+            } catch (RuntimeException e2) {
+                Log.e(TAG, "Bucket alarm could not be scheduled", e2);
+            }
+        }
+        bucketAlarmsExact = exact;
+    }
+
+    private void cancelBucketAlarm() {
+        if (alarmManager != null && bucketAlarmIntent != null) {
+            try { alarmManager.cancel(bucketAlarmIntent); } catch (RuntimeException ignored) {}
+        }
+    }
 
     @Override
     public void onCreate() {
@@ -409,6 +464,12 @@ public class DeskBeaconService extends Service {
         SleepModeTileService.requestSync(this);
 
         handler.postDelayed(periodicTick, 5_000L);
+
+        alarmManager = (AlarmManager) getSystemService(ALARM_SERVICE);
+        bucketAlarmIntent = PendingIntent.getBroadcast(this, 0,
+                new Intent(ACTION_BUCKET_ALARM).setPackage(getPackageName()),
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        scheduleBucketAlarm();
     }
 
     @Override
@@ -487,6 +548,7 @@ public class DeskBeaconService extends Service {
     @Override
     public void onDestroy() {
         handler.removeCallbacks(periodicTick);
+        cancelBucketAlarm();
         if (seedObserver != null) {
             seedObserver.stopWatching();
             seedObserver = null;
@@ -518,6 +580,7 @@ public class DeskBeaconService extends Service {
         f.addAction(Intent.ACTION_SCREEN_OFF);
         f.addAction(Intent.ACTION_USER_PRESENT);
         f.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
+        f.addAction(ACTION_BUCKET_ALARM);
         registerReceiver(systemReceiver, f, Context.RECEIVER_NOT_EXPORTED);
     }
 
@@ -1336,6 +1399,7 @@ public class DeskBeaconService extends Service {
             obj.put("near_desk_window_ms", nearDeskWindowMs);
             obj.put("advertising_paused_no_desk", !advertisingAllowed());
             obj.put("scanning", scanningActive);
+            obj.put("bucket_alarms_exact", bucketAlarmsExact);
             obj.put("has_write_secure_settings", hasWriteSecureSettings());
             obj.put("device_admin_active", isAdminActive());
             obj.put("battery_level", batteryLevel);

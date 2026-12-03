@@ -244,6 +244,11 @@ adb shell pm grant us.thisness.deskbeacon android.permission.WRITE_SECURE_SETTIN
 # lifted off the dock after its screen went off is locked instead of waking unlocked. The app's
 # "Enable re-lock when lifted off the dock" button does the same on the phone.
 adb shell dpm set-active-admin us.thisness.deskbeacon/.DeskAdminReceiver
+# Optional (Android 14+ does not grant it by default): exact wake-up alarms, so the beacon's 30 s time
+# bucket is rotated on time while the phone sleeps. Without it an inexact alarm is used, which can be
+# up to ~20 s late but still keeps the beacon valid. Same as Settings > Apps > Special app access >
+# Alarms & reminders. status.json reports bucket_alarms_exact.
+adb shell appops set us.thisness.deskbeacon SCHEDULE_EXACT_ALARM allow
 ```
 DeskBeacon `config.json` keys (`/sdcard/Android/data/us.thisness.deskbeacon/files/config.json`): `extendedTimeoutMs` (default `86400000`, clamped to 60 s–24 h), `normalTimeoutMs` (only used when the phone's own lock-after-timeout could not be recorded; default `5000`, max `1800000`), `relockAfterDockedSleep` (default `true`), `forceLockOnUndock` (default `false`), `dockUnlockRssiDbm` (default `-78`, clamped to -100…-30), `peerStaleMs` (default `20000`, 2–120 s), `trickleHysteresisMs` (default `300000`, max 30 min), `advertiseOnlyNearDesk` (default `false`; when `true` the phone only advertises while it has heard a verified workstation beacon within `nearDeskWindowMs`, default `900000`, clamped to 1 min–24 h, so it is not broadcasting a recognisable beacon away from the desk; walk-back can then take a few seconds longer because the phone's screen-off scan has to hear a workstation first). Files over 64 KiB are ignored. Manual test plan for the dock → lift → power-button path: `tests/android/dock-relock.md`.
 Long-press the home screen → **Widgets** → **DeskBeacon** → drag **Desk Sleep** onto the home screen (or add the **Desk Sleep** Quick Settings tile).
