@@ -12,9 +12,10 @@
 - **Live SSE State Stream:** `http://127.0.0.1:18431/api/v1/events`
 - **Agent Discovery Manifest:** `http://127.0.0.1:18431/.well-known/agent.json`
 
-## MCP Tools (10)
+## MCP Tools (11)
 - `presence_status` (read-only): Live proximity state, smoothed BLE RSSI, last verified beacon age, lock/sleep mode, peers, thresholds, and guardrails
 - `presence_events` (read-only): Recent proximity transitions, lock/unlock/wake/sleep events, and anomaly logs
+- `presence_clear_history`: Delete the stored presence history (refused unless the file-only `agent_allow_clear_history: true` [default `false`] is set; requires `confirm: true`; history older than `event_retention_days` is dropped automatically)
 - `presence_sleep_mode`: `get` / `enable` / `disable` / `toggle` Bedtime Sleep Mode (mute all audio + keep displays dark while keeping BLE scanning awake)
 - `presence_pause`: `status` / `pause` (optional `duration_minutes`) / `resume` proximity automation
 - `presence_thresholds`: Inspect or tune RSSI hysteresis thresholds (`lock_rssi_dbm`, `unlock_rssi_dbm`, `desk_present_rssi_dbm`), hold/grace/absent timers, and dark-display policies
@@ -37,7 +38,7 @@
 
 ## Key Documentation
 - [README.md](README.md): Overview, AI/MCP quickstart, platform builds, configuration, and security model
-- [mcp/README.md](mcp/README.md): MCP client configs, 10 tools, REST/SSE API, and safety guardrails
+- [mcp/README.md](mcp/README.md): MCP client configs, 11 tools, REST/SSE API, and safety guardrails
 - [skills/desk-presence/SKILL.md](skills/desk-presence/SKILL.md): Portable cross-agent skill instructions
 - [protocol/PROTOCOL.md](protocol/PROTOCOL.md): 15-byte HMAC-SHA256 BLE wire format, Windows pipe protocol, and test vectors
 - [config/config.example.json](config/config.example.json): Shared `~/.config/desk-presence/config.json` schema

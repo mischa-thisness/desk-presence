@@ -113,6 +113,17 @@ file back with an empty command. Readers also accept the PascalCase (`SleepModeA
 UTF-8 text, one event per line: `[YYYY-MM-DDTHH:MM:SS.fffZ] <event>` with a culture-invariant UTC
 timestamp. Rotated to `events.log.1` at 1 MiB.
 
+Retention: every writer drops lines whose timestamp is older than `event_retention_days` (config,
+default 14, clamped to 1-365) from `events.log` and `events.log.1` at least once an hour, and deletes a
+file with no line left. The comparison is on the timestamp text, so older local-time lines
+(`[YYYY-MM-DD HH:MM:SS]`) expire by date too; lines without a leading date are kept. Retention is not
+applied before `config.json` has been read successfully, so a longer configured window is never cut to
+the default.
+
+Purge: `--clear-history` (both daemons and the Python server) and the MCP tool `presence_clear_history`
+(file-only opt-in `agent_allow_clear_history`, `confirm: true`) delete both files and then append one
+`history_cleared source=cli|agent` line.
+
 ## Interoperability tests
 
 `tests/fixtures/config/` holds config files in every key style and encoding that has been written in

@@ -86,6 +86,7 @@ Generate client snippets automatically with `python3 mcp/desk_presence_mcp.py --
 |---|---:|---:|---|
 | `presence_status` | Yes | No | Unified proximity state, EMA RSSI, beacon age, lock/sleep mode, peers, thresholds, guardrails |
 | `presence_events` | Yes | No | Recent proximity transitions, lock/unlock/wake/sleep events, and anomaly logs |
+| `presence_clear_history` | No | Yes | Delete the stored presence history (`events.log`, `events.log.1`); refused unless the on-disk `agent_allow_clear_history: true` is set, and requires `confirm: true` |
 | `presence_sleep_mode` | No | Yes | `get` / `enable` / `disable` / `toggle` Bedtime Sleep Mode (mute audio + keep displays dark) |
 | `presence_pause` | No | Yes | `status` / `pause` (indefinite or `duration_minutes` auto-resume) / `resume` auto-lock |
 | `presence_thresholds` | No | Yes | Read or calibrate RSSI hysteresis (`lock_rssi_dbm`, `unlock_rssi_dbm`, `desk_present_rssi_dbm`) & timers |
@@ -291,6 +292,8 @@ Both macOS and Windows daemons and `mcp/desk_presence_mcp.py` share a unified co
 | `agent_allow_unlock` | `false` | Opt-in gate for AI-triggered workstation unlock (also requires explicit `confirm: true`) |
 | `agent_unlock_requires_proximity` | `true` | Agent unlock additionally needs a fresh verified phone beacon at unlock range; set `false` only if you really want unlock without the phone nearby |
 | `agent_remote_token` | `""` | Leave blank for loopback-only; set a strong secret to authorize remote `Bearer` clients |
+| `event_retention_days` | `14` | Presence history kept in `events.log` / `events.log.1`, in days (`1`-`365`); older lines are dropped at least hourly. File-only |
+| `agent_allow_clear_history` | `false` | Lets agents delete the presence history through `presence_clear_history` (with `confirm: true`). File-only; `--clear-history` always works for you |
 
 ### Environment Variables
 
@@ -314,7 +317,18 @@ The per-install token that local clients present is not a `config.json` key: it 
 
 If `config.json` stops parsing (a trailing comma, a missing quote), the daemons keep running on the last good config, log `config_parse_error` to `events.log`, report it under `issues` in `presence_diagnostics`, and refuse every save, so the file is never replaced by defaults. Mutating tools (`presence_pause`, `presence_thresholds`, `presence_peers`, `presence_config`) return `config_parse_error` until the file is fixed.
 
-Security guardrails are **file-only**: `agent_allow_unlock`, `agent_allow_lock`, `agent_mcp_enabled`, `agent_mcp_port`, `agent_unlock_requires_proximity`, `walk_back_auto_unlock_enabled`, `walk_back_require_phone_unlocked`, `walk_back_phone_unlocked_within_sec`, `sleep_mode_auto_unlock_on_wake` (and all tokens) can only be changed by editing `config.json`; `presence_config` and `POST /api/v1/config` reject them with `guardrail_file_only`.
+Security guardrails are **file-only**: `agent_allow_unlock`, `agent_allow_lock`, `agent_mcp_enabled`, `agent_mcp_port`, `agent_unlock_requires_proximity`, `walk_back_auto_unlock_enabled`, `walk_back_require_phone_unlocked`, `walk_back_phone_unlocked_within_sec`, `sleep_mode_auto_unlock_on_wake`, `event_retention_days`, `agent_allow_clear_history` (and all tokens) can only be changed by editing `config.json`; `presence_config` and `POST /api/v1/config` reject them with `guardrail_file_only`.
+
+### Privacy: what is stored locally
+
+DeskPresence keeps a local record of when you were at your desk. Nothing leaves the machine, but other local software that can read your files, or that holds the agent token, can read it:
+
+- `events.log` (and the rotated `events.log.1`): timestamped lock, unlock, walk-away, walk-back, Sleep Mode and agent events. Lines older than `event_retention_days` (default 14) are removed at least hourly, and each file rotates at 1 MiB.
+- `status.json`: the live state (idle seconds, lock state, phone signal strength and flags), overwritten every second.
+- macOS only: the LaunchAgent `stdout.log` / `stderr.log`, emptied when they pass 1 MiB or are older than the retention window.
+- Windows only: `C:\ProgramData\DeskPresence\cp.log` (Credential Provider diagnostics, truncated at 64 KB; it never records the account name or SID).
+
+Delete the history at any time with `desk-presence --clear-history` (macOS), `DeskPresenceService.exe --clear-history` (Windows) or `python3 mcp/desk_presence_mcp.py --clear-history`; a single `history_cleared` line is kept so the purge itself is visible. Agents can only do the same through `presence_clear_history` after you set `"agent_allow_clear_history": true` in `config.json`, because `events.log` is also the record of what agents did.
 
 ---
 
@@ -336,7 +350,7 @@ This project — including its native platform implementations, embedded & stdio
 
 ## Documentation
 
-- [mcp/README.md](mcp/README.md) — Streamable HTTP & stdio MCP setup, 10 tools, 4 resources, 3 prompts, REST/SSE API, and guardrails.
+- [mcp/README.md](mcp/README.md) — Streamable HTTP & stdio MCP setup, 11 tools, 4 resources, 3 prompts, REST/SSE API, and guardrails.
 - [llms.txt](llms.txt) — Concise machine-readable index for LLMs and autonomous coding agents.
 - [AGENTS.md](AGENTS.md) — Coding-agent quick workspace context and invariants.
 - [skills/desk-presence/SKILL.md](skills/desk-presence/SKILL.md) — Drop-in portable AI agent skill.

@@ -60,6 +60,10 @@ public sealed class DeskConfig
     public bool AgentAllowUnlock { get; set; } = false;
     public bool AgentUnlockRequiresProximity { get; set; } = true;
     public string AgentRemoteToken { get; set; } = "";
+    /// <summary>events.log lines older than this are dropped (clamped to 1..365 when applied). File-only.</summary>
+    public int EventRetentionDays { get; set; } = 14;
+    /// <summary>File-only guardrail: lets presence_clear_history(confirm=true) delete the presence history.</summary>
+    public bool AgentAllowClearHistory { get; set; } = false;
 }
 
 public sealed class PersistedSleepState
@@ -1438,6 +1442,15 @@ public static class Program
         {
             return await RunTestUnlock();
         }
+        if (args.Contains("--clear-history"))
+        {
+            var cleared = ClearEventHistory(EventsLogPath);
+            AppendEventLog("history_cleared source=cli");
+            Console.WriteLine(cleared.Count == 0
+                ? $"No presence history to clear in {UserConfigDir}."
+                : $"Cleared presence history in {UserConfigDir}: {string.Join(", ", cleared)}.");
+            return 0;
+        }
         if (args.Contains("--clear-unlock-password"))
         {
             CredentialVault.ClearCredential();
@@ -1579,6 +1592,7 @@ public static class Program
               --set-unlock-password        Verify via LogonUserW & store DPAPI unlock credential (+ SID)
               --set-unlock-password-stdin  Read password from stdin, verify & store DPAPI credential
               --clear-unlock-password      Delete DPAPI unlock credential
+              --clear-history              Delete the presence history (events.log, events.log.1)
               --sync-system-secret         Copy secret.hex to C:\ProgramData\DeskPresence (ACL locked)
               --mcp-config [client]        Print MCP client JSON (http|stdio|claude|cursor|antigravity|codex|vscode)
               --include-token              With --mcp-config: embed the per-install agent_token instead of a placeholder
@@ -1844,6 +1858,44 @@ public static class Program
                 Expect(canonCfg.ContainsKey("walk_back_phone_unlocked_within_sec") && canonCfg.ContainsKey("agent_mcp_port")
                        && canonCfg["peers"]![0]!["node_id"]!.GetValue<int>() == 2 && !canonCfg.ContainsKey("NodeName"),
                     "config.json is written with canonical snake_case keys (protocol/config.schema.json)");
+
+                // Presence history retention (event_retention_days) and purge.
+                var retCfg = DeserializeConfigFlexible("""{"EventRetentionDays":30,"agent_allow_clear_history":true}""");
+                Expect(new DeskConfig().EventRetentionDays == 14 && !new DeskConfig().AgentAllowClearHistory
+                       && retCfg.EventRetentionDays == 30 && retCfg.AgentAllowClearHistory
+                       && canonCfg.ContainsKey("event_retention_days") && canonCfg.ContainsKey("agent_allow_clear_history")
+                       && IsFileOnlyConfigKey("event_retention_days") && IsFileOnlyConfigKey("AgentAllowClearHistory"),
+                    "event_retention_days / agent_allow_clear_history decode in every key style and are file-only");
+                var histNow = new DateTime(2026, 11, 29, 0, 0, 0, DateTimeKind.Utc);
+                string histCutoff = EventRetentionCutoff(histNow, 14);
+                Expect(histCutoff == "2026-11-15T00:00:00.000Z" && ClampRetentionDays(0) == 1 && ClampRetentionDays(9999) == 365,
+                    "event_retention_days is clamped to 1..365 and maps to an ISO-8601 cutoff");
+                Expect(IsExpiredEventLine("[2026-11-14T23:59:59.999Z] screen_locked", histCutoff)
+                       && !IsExpiredEventLine("[2026-11-15T00:00:00.000Z] screen_unlocked", histCutoff)
+                       && IsExpiredEventLine("[2026-01-02 08:00:00] legacy local-format line", histCutoff)
+                       && !IsExpiredEventLine("no timestamp here", histCutoff)
+                       && !IsExpiredEventLine("[not-a-date] x", histCutoff),
+                    "events.log lines older than the retention window expire; lines without a date are kept");
+                string histDir = Path.Combine(Path.GetTempPath(), "desk-presence-selftest-history-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(histDir);
+                try
+                {
+                    string histLog = Path.Combine(histDir, "events.log");
+                    File.WriteAllText(histLog + ".1", "[2026-10-01T00:00:00.000Z] old_a\r\n[2026-10-02T00:00:00.000Z] old_b\r\n");
+                    File.WriteAllText(histLog, "[2026-11-01T00:00:00.000Z] old_c\r\n[2026-11-27T12:00:00.000Z] recent\r\n");
+                    int pruned = PruneEventHistory(histLog, histNow, 14);
+                    Expect(pruned == 3 && File.ReadAllText(histLog) == "[2026-11-27T12:00:00.000Z] recent\n" && !File.Exists(histLog + ".1"),
+                        "Retention drops expired lines and deletes a fully expired events.log.1");
+                    File.WriteAllText(histLog + ".1", "x\n");
+                    var cleared = ClearEventHistory(histLog);
+                    Expect(cleared.Count == 2 && cleared.Contains("events.log") && cleared.Contains("events.log.1")
+                           && !File.Exists(histLog) && !File.Exists(histLog + ".1"),
+                        "--clear-history deletes events.log and events.log.1");
+                }
+                finally
+                {
+                    try { Directory.Delete(histDir, recursive: true); } catch (IOException) { }
+                }
 
                 var legacyFile = JsonNode.Parse("""{"Enabled":true,"LockRssiDbm":-86.5,"UserNote":"keep me","Peers":[{"Id":"p1","NodeId":2}]}""")!.AsObject();
                 var legacyCfg = DeserializeConfigFlexible(legacyFile.ToJsonString());
@@ -2246,6 +2298,18 @@ public static class Program
             _config.AgentAllowUnlock = false;
             _config.AgentUnlockRequiresProximity = true;
 
+            // Presence history purge: off by default, file-only opt-in, then confirm=true (never a string).
+            string clearDefault = PostTool("presence_clear_history", """{"confirm":true}""");
+            string clearViaConfig = PostTool("presence_config", """{"action":"set","updates":{"agent_allow_clear_history":true,"event_retention_days":365}}""");
+            bool clearOptInBefore = _config.AgentAllowClearHistory;
+            _config.AgentAllowClearHistory = true;
+            string clearNoConfirm = PostTool("presence_clear_history", """{"confirm":"true"}""");
+            string clearOk = PostTool("presence_clear_history", """{"confirm":true}""");
+            _config.AgentAllowClearHistory = false;
+            Expect(!clearOptInBefore && clearDefault.Contains("clear_history_disabled_by_guardrail") && clearViaConfig.Contains("guardrail_file_only")
+                   && clearNoConfirm.Contains("confirmation_required") && clearOk.Contains("retention_days"),
+                "presence_clear_history needs the file-only agent_allow_clear_history opt-in and confirm=true");
+
             // Tool annotations: everything that is not read-only is flagged destructive so clients ask before running it.
             bool annotationsOk = true;
             int mutatingTools = 0;
@@ -2257,7 +2321,7 @@ public static class Program
                 if (!ro) mutatingTools++;
                 if (ro == destructive) annotationsOk = false;
             }
-            Expect(annotationsOk && mutatingTools == 6,
+            Expect(annotationsOk && mutatingTools == 7,
                 "Every state-changing MCP tool carries destructiveHint=true and read-only tools do not");
 
             // Free text planted through the API is bounded and reduced to one clean line before agents see it.
@@ -2583,6 +2647,8 @@ public static class Program
             cfg.AgentAllowUnlock = GetBool(map, "agentallowunlock", cfg.AgentAllowUnlock);
             cfg.AgentUnlockRequiresProximity = GetBool(map, "agentunlockrequiresproximity", cfg.AgentUnlockRequiresProximity);
             cfg.AgentRemoteToken = GetStr(map, "agentremotetoken", cfg.AgentRemoteToken);
+            cfg.EventRetentionDays = GetInt(map, "eventretentiondays", cfg.EventRetentionDays);
+            cfg.AgentAllowClearHistory = GetBool(map, "agentallowclearhistory", cfg.AgentAllowClearHistory);
 
             if (map.TryGetValue("peers", out var peersNode) && peersNode is JsonArray arr)
             {
@@ -3671,7 +3737,19 @@ public static class Program
             if (StateDirProblem(UserConfigDir) != null) return;
             // Elevated, an events.log that is itself a link is dropped rather than appended through.
             if (ElevationGuard.IsElevated && ElevationGuard.IsReparsePoint(EventsLogPath)) File.Delete(EventsLogPath);
-            if (File.Exists(EventsLogPath) && new FileInfo(EventsLogPath).Length > 1_048_576)
+            // Retention (event_retention_days) is applied at most hourly, and only once config.json has been read so a
+            // longer configured window is never cut to the default.
+            DateTime nowUtc = DateTime.UtcNow;
+            bool prune;
+            int retention;
+            lock (Sync)
+            {
+                prune = _configLoadedOnce && nowUtc - _lastEventPruneUtc >= TimeSpan.FromHours(1);
+                if (prune) _lastEventPruneUtc = nowUtc;
+                retention = _config.EventRetentionDays;
+            }
+            if (prune) PruneEventHistory(EventsLogPath, nowUtc, retention);
+            if (File.Exists(EventsLogPath) && new FileInfo(EventsLogPath).Length > EventLogMaxBytes)
             {
                 var backup = EventsLogPath + ".1";
                 if (File.Exists(backup)) File.Delete(backup);
@@ -3680,6 +3758,101 @@ public static class Program
             File.AppendAllText(EventsLogPath, $"[{FormatEventTimestamp(DateTime.UtcNow)}] {message}{Environment.NewLine}");
         }
         catch { }
+    }
+
+    // Presence history (events.log) retention and purge, see protocol/state-files.md.
+    internal const long EventLogMaxBytes = 1_048_576;
+    private static DateTime _lastEventPruneUtc = DateTime.MinValue;
+
+    /// <summary>event_retention_days as applied: 1..365 days.</summary>
+    internal static int ClampRetentionDays(int days) => Math.Clamp(days, 1, 365);
+
+    /// <summary>Lines whose timestamp sorts before this string (same format as events.log) have expired.</summary>
+    internal static string EventRetentionCutoff(DateTime nowUtc, int retentionDays)
+        => FormatEventTimestamp(nowUtc.AddDays(-ClampRetentionDays(retentionDays)));
+
+    /// <summary>True when an events.log line ("[&lt;ISO-8601 UTC&gt;] message") is older than <paramref name="cutoff"/>.
+    /// Lines without a recognizable leading date are kept.</summary>
+    internal static bool IsExpiredEventLine(string line, string cutoff)
+    {
+        if (!line.StartsWith('[')) return false;
+        int close = line.IndexOf(']');
+        if (close < 11) return false;
+        string stamp = line.Substring(1, close - 1).Replace(' ', 'T');
+        for (int i = 0; i < 10; i++)
+        {
+            char ch = stamp[i];
+            bool ok = (i == 4 || i == 7) ? ch == '-' : ch is >= '0' and <= '9';
+            if (!ok) return false;
+        }
+        return string.CompareOrdinal(stamp, cutoff) < 0;
+    }
+
+    /// <summary>Drops expired lines from <paramref name="logPath"/> and its ".1" backup, deleting a file with nothing
+    /// left. Returns the number of lines removed.</summary>
+    internal static int PruneEventHistory(string logPath, DateTime nowUtc, int retentionDays)
+    {
+        string cutoff = EventRetentionCutoff(nowUtc, retentionDays);
+        int removed = 0;
+        foreach (string path in new[] { logPath + ".1", logPath })
+        {
+            try
+            {
+                if (!File.Exists(path)) continue;
+                if (ElevationGuard.IsElevated && ElevationGuard.IsReparsePoint(path)) { File.Delete(path); continue; }
+                var lines = File.ReadAllLines(path).Where(l => !string.IsNullOrWhiteSpace(l)).ToList();
+                var kept = lines.Where(l => !IsExpiredEventLine(l, cutoff)).ToList();
+                if (kept.Count == lines.Count) continue;
+                removed += lines.Count - kept.Count;
+                if (kept.Count == 0) File.Delete(path);
+                else WriteAllTextAtomic(path, string.Join("\n", kept) + "\n");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+        return removed;
+    }
+
+    /// <summary>Deletes the presence history (<paramref name="logPath"/> and its ".1" backup). Returns the names that existed.</summary>
+    internal static List<string> ClearEventHistory(string logPath)
+    {
+        var cleared = new List<string>();
+        foreach (string path in new[] { logPath, logPath + ".1" })
+        {
+            try
+            {
+                if (!File.Exists(path)) continue;
+                File.Delete(path);
+                cleared.Add(Path.GetFileName(path));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+        return cleared;
+    }
+
+    /// <summary>presence_clear_history: deletes the presence history, only after the on-disk opt-in
+    /// (agent_allow_clear_history) and an explicit confirm=true. A history_cleared marker line is kept.</summary>
+    internal static (bool Ok, JsonObject Result) HandleClearHistory(bool confirm)
+    {
+        int retention;
+        lock (Sync)
+        {
+            if (!_config.AgentAllowClearHistory)
+                return (false, new JsonObject
+                {
+                    ["ok"] = false,
+                    ["error"] = "clear_history_disabled_by_guardrail",
+                    ["hint"] = "Agents cannot delete the presence history by default. Opt in by editing agent_allow_clear_history=true in %USERPROFILE%\\.config\\desk-presence\\config.json on disk, or run DeskPresenceService.exe --clear-history yourself."
+                });
+            if (!confirm)
+                return (false, new JsonObject { ["ok"] = false, ["error"] = "confirmation_required", ["hint"] = "Pass confirm=true explicitly to delete the presence history." });
+            retention = ClampRetentionDays(_config.EventRetentionDays);
+        }
+        // The self-test never touches the real state directory.
+        var cleared = _selfTestMode ? new List<string>() : ClearEventHistory(EventsLogPath);
+        AppendEventLog("history_cleared source=agent");
+        var files = new JsonArray();
+        foreach (var f in cleared) files.Add(f);
+        return (true, new JsonObject { ["ok"] = true, ["cleared"] = true, ["files"] = files, ["retention_days"] = retention });
     }
 
     /// <summary>Culture-independent ISO-8601 UTC timestamp used for events.log lines.</summary>
@@ -4398,7 +4571,9 @@ public static class Program
         "walk_back_auto_unlock_enabled",
         "walk_back_require_phone_unlocked",
         "walk_back_phone_unlocked_within_sec",
-        "sleep_mode_auto_unlock_on_wake"
+        "sleep_mode_auto_unlock_on_wake",
+        "event_retention_days",
+        "agent_allow_clear_history"
     };
 
     /// <summary>The only keys presence_config(action=set) accepts (explicit allow-list of tunables).</summary>

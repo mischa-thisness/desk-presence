@@ -14,7 +14,7 @@ namespace DeskPresence;
 /// <summary>
 /// Embedded AI Agent &amp; Model Context Protocol (MCP) server inside DeskPresenceService (:18431).
 /// Exposes:
-///   - POST/GET/DELETE /mcp (Streamable HTTP MCP JSON-RPC 2.0: 10 tools, 4 resources, 3 prompts)
+///   - POST/GET/DELETE /mcp (Streamable HTTP MCP JSON-RPC 2.0: 11 tools, 4 resources, 3 prompts)
 ///   - GET  /api/v1/{status|events|history|peers|config|diagnostics} (REST + live SSE stream)
 ///   - POST /api/v1/{tool/&lt;name&gt;|sleep-mode|pause|thresholds|power|peers|verify-packet|config}
 ///   - GET  /openapi.json (OpenAPI 3.1.0 schema)
@@ -916,6 +916,9 @@ public sealed class AgentServer : IDisposable
             "presence_events" => (true, Program.GetRecentEventsNode(
                 args["limit"]?.GetValue<int>() ?? 50,
                 args["filter"]?.GetValue<string>())),
+            // Only a JSON true confirms; a "true" string or 1 does not.
+            "presence_clear_history" => Program.HandleClearHistory(
+                args["confirm"] is JsonValue cv && cv.GetValueKind() == JsonValueKind.True),
             "presence_sleep_mode" => Program.HandleSleepModeAction(args["action"]?.GetValue<string>() ?? "get"),
             "presence_pause" => Program.HandlePauseAction(
                 args["action"]?.GetValue<string>() ?? "status",
@@ -973,6 +976,10 @@ public sealed class AgentServer : IDisposable
                 ["filter"] = new JsonObject { ["type"] = "string" }
             },
             readOnly: true),
+        ToolDef("presence_clear_history", "Delete Presence History",
+            "Delete the locally stored presence history (events.log and its rotated copy). Refused unless agent_allow_clear_history=true is set in config.json on disk; requires confirm=true. A history_cleared marker line is kept. How long history is kept is set by event_retention_days (file-only).",
+            new JsonObject { ["confirm"] = new JsonObject { ["type"] = "boolean" } },
+            required: new[] { "confirm" }, destructive: true),
         ToolDef("presence_sleep_mode", "Control Bedtime Sleep Mode",
             "Inspect or control Bedtime Sleep Mode (mutes all audio outputs, powers off displays, keeps BLE awake, blocks accidental display wake).",
             new JsonObject

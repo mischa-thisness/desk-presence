@@ -3,7 +3,7 @@ import Darwin
 
 // MARK: - Embedded AI Agent & Model Context Protocol (MCP) Server for macOS DeskPresence (:18431)
 // Exact 1:1 parity with Windows AgentServer.cs & Python mcp/desk_presence_mcp.py:
-//   - POST/GET/DELETE /mcp (Streamable HTTP MCP JSON-RPC 2.0: 10 tools, 4 resources, 3 prompts)
+//   - POST/GET/DELETE /mcp (Streamable HTTP MCP JSON-RPC 2.0: 11 tools, 4 resources, 3 prompts)
 //   - GET  /api/v1/{status|events|history|peers|config|diagnostics} (REST + live SSE stream)
 //   - POST /api/v1/{tool/<name>|sleep-mode|pause|thresholds|power|peers|verify-packet|config}
 //   - GET  /openapi.json (OpenAPI 3.1.0 schema)
@@ -15,6 +15,7 @@ protocol DeskPresenceAgentBackend: AnyObject {
     func getAgentRemoteToken() -> String
     func buildLiveStatusDict(includePeers: Bool) -> [String: Any]
     func getRecentEventsDict(limit: Int, filter: String?) -> [String: Any]
+    func handleClearHistory(confirm: Bool) -> (Bool, [String: Any])
     func handleSleepModeAction(_ action: String) -> (Bool, [String: Any])
     func handlePauseAction(_ action: String, durationMinutes: Double?) -> (Bool, [String: Any])
     func handleThresholdsAction(_ args: [String: Any]) -> (Bool, [String: Any])
@@ -922,6 +923,9 @@ final class DeskPresenceAgentServer: @unchecked Sendable {
             let lim = (args["limit"] as? Int) ?? (args["limit"] as? NSNumber)?.intValue ?? 50
             let flt = args["filter"] as? String
             return (true, be.getRecentEventsDict(limit: lim, filter: flt))
+        case "presence_clear_history":
+            // Only a JSON true confirms; a "true" string or 1 does not.
+            return be.handleClearHistory(confirm: (args["confirm"] as? Bool) ?? false)
         case "presence_sleep_mode":
             return be.handleSleepModeAction(args["action"] as? String ?? "get")
         case "presence_pause":
@@ -995,6 +999,9 @@ final class DeskPresenceAgentServer: @unchecked Sendable {
                         "limit": ["type": "integer", "minimum": 1, "maximum": 200],
                         "filter": ["type": "string"]
                     ], readOnly: true),
+            toolDef(name: "presence_clear_history", title: "Delete Presence History",
+                    desc: "Delete the locally stored presence history (events.log and its rotated copy). Refused unless agent_allow_clear_history=true is set in config.json on disk; requires confirm=true. A history_cleared marker line is kept. How long history is kept is set by event_retention_days (file-only).",
+                    props: ["confirm": ["type": "boolean"]], required: ["confirm"], destructive: true),
             toolDef(name: "presence_sleep_mode", title: "Control Bedtime Sleep Mode",
                     desc: "Inspect or control Bedtime Sleep Mode (mutes all audio outputs, sleeps displays, keeps BLE awake, blocks accidental display wake).",
                     props: ["action": ["type": "string", "enum": ["get", "enable", "disable", "toggle"]]],

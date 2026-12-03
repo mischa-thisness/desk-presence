@@ -53,6 +53,8 @@
     "agent_allow_lock": { "type": "boolean", "default": true, "description": "File-only guardrail." },
     "agent_allow_unlock": { "type": "boolean", "default": false, "description": "File-only guardrail." },
     "agent_unlock_requires_proximity": { "type": "boolean", "default": true, "description": "File-only guardrail." },
-    "agent_remote_token": { "type": "string", "default": "", "description": "Bearer token for non-loopback clients. A secret: never returned by any API." }
+    "agent_remote_token": { "type": "string", "default": "", "description": "Bearer token for non-loopback clients. A secret: never returned by any API." },
+    "event_retention_days": { "type": "integer", "minimum": 1, "maximum": 365, "default": 14, "description": "File-only. Days of presence history kept in events.log / events.log.1 (protocol/state-files.md)." },
+    "agent_allow_clear_history": { "type": "boolean", "default": false, "description": "File-only guardrail: lets presence_clear_history delete the presence history." }
   }
 }

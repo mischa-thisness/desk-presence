@@ -90,6 +90,106 @@ enum DPStateFiles {
         }
     }
 
+    // MARK: Presence history (events.log) retention and purge, see protocol/state-files.md
+
+    /// events.log rotates to events.log.1 above this size; the LaunchAgent stdout/stderr logs are emptied above it.
+    static let eventLogMaxBytes = 1_048_576
+
+    /// event_retention_days as applied: 1...365 days.
+    static func clampRetentionDays(_ days: Int) -> Int {
+        max(1, min(365, days))
+    }
+
+    /// Lines whose timestamp sorts before this string (same format as events.log) have expired.
+    static func eventRetentionCutoff(now: Date, retentionDays: Int) -> String {
+        DeskPresenceDaemon.formatEventTimestamp(now.addingTimeInterval(-Double(clampRetentionDays(retentionDays)) * 86_400.0))
+    }
+
+    /// True when an events.log line ("[<ISO-8601 UTC>] message") is older than `cutoff`. Lines without a
+    /// recognizable leading date are kept.
+    static func isExpiredEventLine(_ line: String, cutoff: String) -> Bool {
+        guard line.hasPrefix("["), let close = line.firstIndex(of: "]") else { return false }
+        let stamp: String = line[line.index(after: line.startIndex)..<close].replacingOccurrences(of: " ", with: "T")
+        let datePart = Array(stamp.prefix(10))
+        guard datePart.count == 10 else { return false }
+        for (i, ch) in datePart.enumerated() {
+            if i == 4 || i == 7 {
+                if ch != "-" { return false }
+            } else if !(ch.isASCII && ch.isNumber) {
+                return false
+            }
+        }
+        return stamp < cutoff
+    }
+
+    /// Drops expired lines from events.log and events.log.1 in `dir` (deleting a file with nothing left) and
+    /// empties a LaunchAgent stdout/stderr log that is too large or older than the retention window.
+    /// Returns the number of event lines removed.
+    @discardableResult
+    static func pruneEventHistory(inDir dir: String, now: Date, retentionDays: Int) -> Int {
+        let cutoff = eventRetentionCutoff(now: now, retentionDays: retentionDays)
+        let cutoffDate = now.addingTimeInterval(-Double(clampRetentionDays(retentionDays)) * 86_400.0)
+        var removed = 0
+        for name in ["events.log.1", "events.log"] {
+            let path = dir + "/" + name
+            guard let data = FileManager.default.contents(atPath: path) else { continue }
+            let lines: [String] = String(decoding: stripBOM(data), as: UTF8.self)
+                .split(whereSeparator: { $0 == "\n" || $0 == "\r\n" })
+                .map { String($0) }
+            let kept = lines.filter { !isExpiredEventLine($0, cutoff: cutoff) }
+            if kept.count == lines.count { continue }
+            removed += lines.count - kept.count
+            if kept.isEmpty {
+                try? FileManager.default.removeItem(atPath: path)
+            } else {
+                try? writePrivate(Data((kept.joined(separator: "\n") + "\n").utf8), toPath: path)
+            }
+        }
+        for name in ["stdout.log", "stderr.log"] {
+            let path = dir + "/" + name
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: path) else { continue }
+            let size = (attrs[.size] as? NSNumber)?.intValue ?? 0
+            let mtime = (attrs[.modificationDate] as? Date) ?? now
+            if size > eventLogMaxBytes || (size > 0 && mtime < cutoffDate) {
+                Darwin.truncate(path, 0)
+            }
+        }
+        return removed
+    }
+
+    /// Deletes the presence history in `dir` (events.log, events.log.1) and empties the LaunchAgent
+    /// stdout/stderr logs. Returns the names of the files that held data.
+    static func clearEventHistory(inDir dir: String) -> [String] {
+        var cleared: [String] = []
+        for name in ["events.log", "events.log.1"] {
+            let path = dir + "/" + name
+            if FileManager.default.fileExists(atPath: path), (try? FileManager.default.removeItem(atPath: path)) != nil {
+                cleared.append(name)
+            }
+        }
+        for name in ["stdout.log", "stderr.log"] {
+            let path = dir + "/" + name
+            let size = ((try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? NSNumber)?.intValue ?? 0
+            if size > 0 && Darwin.truncate(path, 0) == 0 {
+                cleared.append(name)
+            }
+        }
+        return cleared
+    }
+
+    /// Appends one timestamped line to events.log in `dir` (used by CLI commands; the daemon has its own writer).
+    static func appendEventLine(_ message: String, inDir dir: String) {
+        let path = dir + "/events.log"
+        let data = Data("[\(DeskPresenceDaemon.formatEventTimestamp(Date()))] \(message)\n".utf8)
+        if FileManager.default.fileExists(atPath: path), let fh = FileHandle(forWritingAtPath: path) {
+            _ = try? fh.seekToEnd()
+            try? fh.write(contentsOf: data)
+            try? fh.close()
+        } else {
+            try? writePrivate(data, toPath: path)
+        }
+    }
+
     /// Why `secret.hex` must not be used, or nil when it may be read (or is missing, which callers report
     /// separately). Following a symlink is allowed, but the file itself must be a regular file owned by the
     /// current user; group/other bits are removed first and the key is refused if that fails.
@@ -258,6 +358,10 @@ struct DeskConfig: Codable {
     var agentAllowUnlock: Bool = false
     var agentUnlockRequiresProximity: Bool = true
     var agentRemoteToken: String = ""
+    /// events.log lines older than this are dropped (clamped to 1...365 when applied). File-only.
+    var eventRetentionDays: Int = 14
+    /// File-only guardrail: lets presence_clear_history(confirm=true) delete the presence history.
+    var agentAllowClearHistory: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case nodeName, enabled, walkAwayLockEnabled, walkBackWakeEnabled, walkBackAutoUnlockEnabled
@@ -268,6 +372,7 @@ struct DeskConfig: Codable {
         case skipWalkAwayWhenDisplaysOff, rearmAbsentSec, rearmWeakHoldSec
         case sleepModeKeepBleAwake, sleepModeLocksScreen, sleepModeAutoUnlockOnWake
         case pausedUntilMs, peers, agentMcpEnabled, agentMcpPort, agentAllowLock, agentAllowUnlock, agentUnlockRequiresProximity, agentRemoteToken
+        case eventRetentionDays, agentAllowClearHistory
     }
 
     init() {}
@@ -345,6 +450,8 @@ struct DeskConfig: Codable {
         agentAllowUnlock = b("agentallowunlock", d.agentAllowUnlock)
         agentUnlockRequiresProximity = b("agentunlockrequiresproximity", d.agentUnlockRequiresProximity)
         agentRemoteToken = str("agentremotetoken", d.agentRemoteToken)
+        eventRetentionDays = intv("eventretentiondays", d.eventRetentionDays)
+        agentAllowClearHistory = b("agentallowclearhistory", d.agentAllowClearHistory)
     }
 }
 
@@ -1158,6 +1265,8 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
     private var secret: Data = Data()
     /// Why secret.hex was refused (ownership or permissions), reported by diagnostics.
     private var secretFileProblem: String?
+    /// When event_retention_days was last applied to events.log.
+    private var lastEventPruneAt: Date = .distantPast
     private var config = DeskConfig()
     private var configLastMtime: Date? = nil
     // Set while config.json on disk cannot be parsed; the daemon keeps running on the last good config.
@@ -1472,7 +1581,9 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         "walk_back_auto_unlock_enabled",
         "walk_back_require_phone_unlocked",
         "walk_back_phone_unlocked_within_sec",
-        "sleep_mode_auto_unlock_on_wake"
+        "sleep_mode_auto_unlock_on_wake",
+        "event_retention_days",
+        "agent_allow_clear_history"
     ]
 
     /// The only keys presence_config(action=set) accepts (explicit allow-list of tunables).
@@ -1952,9 +2063,16 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         if selfTestMode { return }
         let logPath = stateDir + "/events.log"
         let fm = FileManager.default
+        // Retention (event_retention_days) is applied at most hourly, and only once config.json has been read so
+        // a longer configured window is never cut to the default.
+        let now = Date()
+        if configLoadedOnce && now.timeIntervalSince(lastEventPruneAt) >= 3600 {
+            lastEventPruneAt = now
+            DPStateFiles.pruneEventHistory(inDir: stateDir, now: now, retentionDays: config.eventRetentionDays)
+        }
         if let attrs = try? fm.attributesOfItem(atPath: logPath),
            let size = attrs[.size] as? NSNumber,
-           size.intValue > 1_048_576 {
+           size.intValue > DPStateFiles.eventLogMaxBytes {
             let backup = logPath + ".1"
             try? fm.removeItem(atPath: backup)
             try? fm.moveItem(atPath: logPath, toPath: backup)
@@ -2190,6 +2308,32 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             "filter": filter ?? "",
             "events": entries
         ]
+    }
+
+    /// presence_clear_history: deletes the presence history, only after the on-disk opt-in
+    /// (agent_allow_clear_history) and an explicit confirm=true. A history_cleared marker line is kept.
+    func handleClearHistory(confirm: Bool) -> (Bool, [String: Any]) {
+        return bleQueue.sync {
+            guard config.agentAllowClearHistory else {
+                return (false, [
+                    "ok": false,
+                    "error": "clear_history_disabled_by_guardrail",
+                    "hint": "Agents cannot delete the presence history by default. Opt in by editing agent_allow_clear_history=true in ~/.config/desk-presence/config.json on disk, or run desk-presence --clear-history yourself."
+                ])
+            }
+            guard confirm else {
+                return (false, ["ok": false, "error": "confirmation_required", "hint": "Pass confirm=true explicitly to delete the presence history."])
+            }
+            // The self-test never touches the real state directory.
+            let cleared: [String] = selfTestMode ? [] : DPStateFiles.clearEventHistory(inDir: stateDir)
+            appendEventLog("history_cleared source=agent")
+            return (true, [
+                "ok": true,
+                "cleared": true,
+                "files": cleared,
+                "retention_days": DPStateFiles.clampRetentionDays(config.eventRetentionDays)
+            ])
+        }
     }
 
     func handleSleepModeAction(_ action: String) -> (Bool, [String: Any]) {
@@ -3035,6 +3179,34 @@ func runSelfTest() -> Int32 {
            && secretProblemOk == nil && !secretTightenedAgain && secretDirProblem != nil,
            "A group/world-readable secret.hex is tightened to 0600 before use; a non-regular file is refused")
 
+    // Presence history retention (event_retention_days) and purge.
+    let histNow = Date(timeIntervalSince1970: 1_795_910_400) // 2026-11-29T00:00:00Z
+    let histCutoff: String = DPStateFiles.eventRetentionCutoff(now: histNow, retentionDays: 14)
+    expect(histCutoff == "2026-11-15T00:00:00.000Z" && DPStateFiles.clampRetentionDays(0) == 1 && DPStateFiles.clampRetentionDays(9999) == 365,
+           "event_retention_days is clamped to 1...365 and maps to an ISO-8601 cutoff")
+    expect(DPStateFiles.isExpiredEventLine("[2026-11-14T23:59:59.999Z] screen_locked", cutoff: histCutoff)
+           && !DPStateFiles.isExpiredEventLine("[2026-11-15T00:00:00.000Z] screen_unlocked", cutoff: histCutoff)
+           && DPStateFiles.isExpiredEventLine("[2026-01-02 08:00:00] legacy local-format line", cutoff: histCutoff)
+           && !DPStateFiles.isExpiredEventLine("no timestamp here", cutoff: histCutoff)
+           && !DPStateFiles.isExpiredEventLine("[not-a-date] x", cutoff: histCutoff),
+           "events.log lines older than the retention window expire; lines without a date are kept")
+    let histDir: String = mergeDir + "/history"
+    DPStateFiles.ensurePrivateDirectory(histDir)
+    try? "[2026-10-01T00:00:00.000Z] old_a\n[2026-10-02T00:00:00.000Z] old_b\n".write(toFile: histDir + "/events.log.1", atomically: false, encoding: .utf8)
+    try? "[2026-11-01T00:00:00.000Z] old_c\n[2026-11-27T12:00:00.000Z] recent\n".write(toFile: histDir + "/events.log", atomically: false, encoding: .utf8)
+    let prunedCount: Int = DPStateFiles.pruneEventHistory(inDir: histDir, now: histNow, retentionDays: 14)
+    let prunedText: String = (try? String(contentsOfFile: histDir + "/events.log", encoding: .utf8)) ?? ""
+    expect(prunedCount == 3 && prunedText == "[2026-11-27T12:00:00.000Z] recent\n"
+           && !FileManager.default.fileExists(atPath: histDir + "/events.log.1") && posixMode(histDir + "/events.log") == 0o600,
+           "Retention drops expired lines, deletes a fully expired events.log.1 and rewrites events.log 0600")
+    try? "x\n".write(toFile: histDir + "/events.log.1", atomically: false, encoding: .utf8)
+    let clearedFiles: [String] = DPStateFiles.clearEventHistory(inDir: histDir)
+    DPStateFiles.appendEventLine("history_cleared source=cli", inDir: histDir)
+    let afterClear: String = (try? String(contentsOfFile: histDir + "/events.log", encoding: .utf8)) ?? ""
+    expect(Set(clearedFiles) == Set(["events.log", "events.log.1"]) && !FileManager.default.fileExists(atPath: histDir + "/events.log.1")
+           && afterClear.hasSuffix("] history_cleared source=cli\n") && afterClear.components(separatedBy: "\n").count == 2,
+           "--clear-history deletes events.log and events.log.1 and leaves only a history_cleared marker")
+
     // 2b) Guardrails: never walk-away lock already-off displays, never re-arm on brief jitter, never wake lit wake-only displays
     expect(DeskPresenceDaemon.shouldSkipWalkAway(skipWhenDisplaysOff: true, displaysAsleep: true),
            "Skip walk-away lock when displays are already off")
@@ -3411,6 +3583,19 @@ func runSelfTest() -> Int32 {
                "presence_power_action(unlock) honours on-disk agent_unlock_requires_proximity=false opt-out")
         testDaemon.configureForSelfTest(config: testCfg, secret: sec)
 
+        // Presence history purge: off by default, file-only opt-in, then confirm=true (never a string).
+        let clearDefault: String = callTool("presence_clear_history", #"{"confirm":true}"#)
+        let clearViaConfig: String = callTool("presence_config", #"{"action":"set","updates":{"agent_allow_clear_history":true,"event_retention_days":365}}"#)
+        var clearCfg = testCfg
+        clearCfg.agentAllowClearHistory = true
+        testDaemon.configureForSelfTest(config: clearCfg, secret: sec)
+        let clearNoConfirm: String = callTool("presence_clear_history", #"{"confirm":"true"}"#)
+        let clearOk: String = callTool("presence_clear_history", #"{"confirm":true}"#)
+        testDaemon.configureForSelfTest(config: testCfg, secret: sec)
+        expect(clearDefault.contains("clear_history_disabled_by_guardrail") && clearViaConfig.contains("guardrail_file_only")
+               && clearNoConfirm.contains("confirmation_required") && clearOk.contains("retention_days") && !clearOk.contains("\"isError\":true"),
+               "presence_clear_history needs the file-only agent_allow_clear_history opt-in and confirm=true")
+
         // Tool annotations: everything that is not read-only is flagged destructive so clients ask before running it.
         var annotationsOk = true
         var mutatingTools = 0
@@ -3421,7 +3606,7 @@ func runSelfTest() -> Int32 {
             if !ro { mutatingTools += 1 }
             if ro == destructive { annotationsOk = false }
         }
-        expect(annotationsOk && mutatingTools == 6,
+        expect(annotationsOk && mutatingTools == 7,
                "Every state-changing MCP tool carries destructiveHint=true and read-only tools do not")
 
         // Free text planted through the API is bounded and reduced to one clean line before agents see it.
@@ -3494,6 +3679,7 @@ func runCLIOrDaemon() {
           --set-unlock-password        Verify & store macOS login password in Keychain
           --set-unlock-password-stdin  Read password from stdin, verify & store in Keychain
           --clear-unlock-password      Delete stored password from Keychain
+          --clear-history              Delete the presence history (events.log, events.log.1) and empty the LaunchAgent logs
           --request-accessibility      Prompt for macOS Accessibility permission
           --mcp-config [client]        Print MCP client JSON (http|stdio|claude|cursor|antigravity|codex|vscode)
           --include-token              With --mcp-config: embed the per-install agent_token instead of a placeholder
@@ -3583,6 +3769,13 @@ func runCLIOrDaemon() {
             exit(1)
         }
         storeVerifiedUnlockPassword(pw)
+        return
+    }
+    if args.contains("--clear-history") {
+        let dir = DPStateFiles.stateDir
+        let cleared = DPStateFiles.clearEventHistory(inDir: dir)
+        DPStateFiles.appendEventLine("history_cleared source=cli", inDir: dir)
+        print(cleared.isEmpty ? "No presence history to clear in \(dir)." : "Cleared presence history in \(dir): \(cleared.joined(separator: ", ")).")
         return
     }
     if args.contains("--clear-unlock-password") {
