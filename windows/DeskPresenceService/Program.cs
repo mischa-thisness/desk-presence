@@ -2939,7 +2939,6 @@ public static class Program
     /// <summary>Maximum age of the last verified phone beacon for it to count as "at the desk" for an unlock.</summary>
     internal const double UnlockFreshPacketSec = 2.5;
 
-    /// <summary>Proximity predicate shared by every unlock path: a fresh verified phone beacon at unlock strength (or docked at desk strength).</summary>
     /// <summary>
     /// COR-16 / SEC-5: unlock (and walk-back wake) only for the session at the physical console. consoleSession is
     /// WTSGetActiveConsoleSessionId (0xFFFFFFFF while no session is attached); a lock state Windows reports as
@@ -2949,6 +2948,7 @@ public static class Program
     internal static bool SessionMayAutoUnlock(int ownSession, uint consoleSession, int wtsLockState)
         => consoleSession != 0xFFFFFFFF && ownSession == (int)consoleSession && wtsLockState != Win32.WTS_SESSIONSTATE_UNLOCK;
 
+    /// <summary>Proximity predicate shared by every unlock path: a fresh verified phone beacon at unlock strength (or docked at desk strength).</summary>
     internal static bool IsPhoneInUnlockRange(double ageSec, bool hasRssi, double emaRssi, bool docked, double unlockRssiDbm, double deskPresentRssiDbm)
         => ageSec <= UnlockFreshPacketSec && hasRssi && (emaRssi >= unlockRssiDbm || (docked && emaRssi >= deskPresentRssiDbm));
 

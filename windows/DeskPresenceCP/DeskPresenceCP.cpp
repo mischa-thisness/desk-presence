@@ -433,6 +433,27 @@ static std::wstring SessionUserSid(DWORD sessionId) {
     std::wstring o = ReadTestOverride(L"DESKPRESENCE_CP_TEST_SESSION_USER_SID");
     if (!o.empty()) return o == L"none" ? std::wstring() : o;
 #endif
+    // Exact SID from the session's user token (LogonUI runs as SYSTEM, which holds SeTcbPrivilege).
+    // This also covers accounts whose WTS user/domain names do not resolve via LookupAccountName
+    // (for example Microsoft Entra ID accounts). ERROR_NO_TOKEN means nobody is logged on there.
+    HANDLE hToken = nullptr;
+    if (WTSQueryUserToken(sessionId, &hToken)) {
+        std::wstring sid;
+        DWORD cbUser = 0;
+        GetTokenInformation(hToken, TokenUser, nullptr, 0, &cbUser);
+        if (cbUser) {
+            std::vector<BYTE> tu(cbUser);
+            if (GetTokenInformation(hToken, TokenUser, tu.data(), cbUser, &cbUser)) {
+                LPWSTR sidStr = nullptr;
+                if (ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(tu.data())->User.Sid, &sidStr) && sidStr) {
+                    sid = sidStr;
+                    LocalFree(sidStr);
+                }
+            }
+        }
+        CloseHandle(hToken);
+        if (!sid.empty()) return sid;
+    }
     std::wstring user, domain;
     LPWSTR buf = nullptr;
     DWORD cb = 0;
