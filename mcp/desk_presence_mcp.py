@@ -2496,6 +2496,8 @@ def proxied_stdio_reply(raw_line: str, status: int, body: str) -> Optional[str]:
     text = body.strip()
     if text and _is_jsonrpc_reply(text):
         return text
+    if status == 202 and not text:
+        return None  # accepted with nothing to answer (notifications, client responses, a batch of either)
     try:
         req = json.loads(raw_line)
     except Exception:
@@ -3249,7 +3251,8 @@ def run_self_test() -> int:
                        and proxied_stdio_reply(call_line, 403, rpc_body) == rpc_body
                        and proxied_stdio_reply(note_line, 503, ks_body) is None
                        and proxied_stdio_reply(note_line, 202, "") is None
-                       and proxied_stdio_reply(client_resp_line, 202, "") is None,
+                       and proxied_stdio_reply(client_resp_line, 202, "") is None
+                       and proxied_stdio_reply(json.dumps([json.loads(note_line)]), 202, "") is None,
                        "stdio proxy turns non-JSON-RPC 401/503 daemon answers into JSON-RPC errors with the request id")
                 expect(not _is_loopback_url("http://192.0.2.10:18431") and not _is_loopback_url("http://127.0.0.1.example.com:18431")
                        and _is_loopback_url("http://localhost:18431") and _is_loopback_url("http://[::1]:18431/mcp"),
