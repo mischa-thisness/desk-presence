@@ -1462,6 +1462,9 @@ public static class Program
 
     private static BluetoothLEAdvertisementPublisher? _publisher;
     private static BluetoothLEAdvertisementWatcher? _watcher;
+    // The current watcher's Received/Stopped subscriptions, kept so StopWatcher can remove exactly these.
+    private static Windows.Foundation.TypedEventHandler<BluetoothLEAdvertisementWatcher, BluetoothLEAdvertisementReceivedEventArgs>? _watcherReceivedHandler;
+    private static Windows.Foundation.TypedEventHandler<BluetoothLEAdvertisementWatcher, BluetoothLEAdvertisementWatcherStoppedEventArgs>? _watcherStoppedHandler;
     private static DateTime _lastWatcherRestartAt = DateTime.UtcNow;
     // Restart pacing (see WatcherRecycleIntervalSeconds / BleRestartBackoffSeconds): recycles since the last verified
     // packet, and consecutive start failures of the watcher and the publisher with the earliest next retry.
@@ -4178,9 +4181,14 @@ public static class Program
             };
             var mfgFilter = new BluetoothLEManufacturerData { CompanyId = DPProtocol.CompanyId };
             _watcher.AdvertisementFilter.Advertisement.ManufacturerData.Add(mfgFilter);
-            _watcher.Received += OnAdvReceived;
-            _watcher.Stopped += OnWatcherStopped;
-            _watcher.Start();
+            // The handlers get the watcher they were attached to (not the projected sender), so the
+            // current-watcher check never depends on WinRT wrapper identity.
+            var watcher = _watcher;
+            _watcherReceivedHandler = (_, a) => OnAdvReceived(watcher, a);
+            _watcherStoppedHandler = (_, a) => OnWatcherStopped(watcher, a);
+            watcher.Received += _watcherReceivedHandler;
+            watcher.Stopped += _watcherStoppedHandler;
+            watcher.Start();
             _scanningActive = true;
         }
         catch (Exception ex)
@@ -4200,8 +4208,10 @@ public static class Program
             // never mark the replacement watcher inactive.
             var old = _watcher;
             _watcher = null;
-            old.Received -= OnAdvReceived;
-            old.Stopped -= OnWatcherStopped;
+            if (_watcherReceivedHandler != null) old.Received -= _watcherReceivedHandler;
+            if (_watcherStoppedHandler != null) old.Stopped -= _watcherStoppedHandler;
+            _watcherReceivedHandler = null;
+            _watcherStoppedHandler = null;
             try { old.Stop(); } catch { }
         }
         _scanningActive = false;
