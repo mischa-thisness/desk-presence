@@ -1228,6 +1228,70 @@ def _find_native_cli() -> Optional[str]:
     return None
 
 
+MACOS_LOGIN_FRAMEWORK = "/System/Library/PrivateFrameworks/login.framework/Versions/Current/login"
+
+
+def _macos_lock_function() -> Any:
+    """login.framework's SACLockScreenImmediate, the call the macOS daemon locks with, or None when it cannot be
+    loaded (a future macOS may move it). Resolving it does not lock anything."""
+    try:
+        fn = ctypes.CDLL(MACOS_LOGIN_FRAMEWORK).SACLockScreenImmediate
+    except (OSError, AttributeError):
+        return None
+    fn.argtypes = []
+    fn.restype = ctypes.c_int
+    return fn
+
+
+def _win32_user32() -> Any:
+    """A private user32 handle with explicit prototypes (64-bit HWND/LPARAM), so setting argtypes here never changes
+    the shared ctypes.windll.user32 function objects used elsewhere."""
+    from ctypes import wintypes
+    u = ctypes.WinDLL("user32", use_last_error=True)  # type: ignore[attr-defined]
+    u.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_int, ctypes.c_int,
+                                  ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    u.CreateWindowExW.restype = ctypes.c_void_p
+    u.DefWindowProcW.argtypes = [ctypes.c_void_p, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t]
+    u.DefWindowProcW.restype = ctypes.c_ssize_t
+    u.DestroyWindow.argtypes = [ctypes.c_void_p]
+    u.DestroyWindow.restype = wintypes.BOOL
+    u.GetShellWindow.argtypes = []
+    u.GetShellWindow.restype = ctypes.c_void_p
+    u.SendMessageTimeoutW.argtypes = [ctypes.c_void_p, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t, wintypes.UINT,
+                                      wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)]
+    u.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+    return u
+
+
+_WIN_WM_SYSCOMMAND = 0x0112
+_WIN_SC_MONITORPOWER = 0xF170
+_WIN_MONITOR_OFF = 2
+
+
+def _win32_create_private_window(u: Any) -> Any:
+    WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE = 0x00000080, 0x08000000
+    return u.CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, "STATIC", "", 0, 0, 0, 0, 0, None, None, None, None)
+
+
+def _win32_sleep_displays_only() -> str:
+    """Mirror of the daemon's Win32.SleepDisplaysOnly: SC_MONITORPOWER goes to one private window, never to
+    HWND_BROADCAST, which queues the message in every top-level window and causes display off/on flicker loops."""
+    u = _win32_user32()
+    hwnd = _win32_create_private_window(u)
+    if hwnd:
+        try:
+            u.DefWindowProcW(hwnd, _WIN_WM_SYSCOMMAND, _WIN_SC_MONITORPOWER, _WIN_MONITOR_OFF)
+        finally:
+            u.DestroyWindow(hwnd)
+        return "win32_monitor_off"
+    shell = u.GetShellWindow()
+    if shell:
+        result = ctypes.c_size_t(0)
+        u.SendMessageTimeoutW(shell, _WIN_WM_SYSCOMMAND, _WIN_SC_MONITORPOWER, _WIN_MONITOR_OFF, 0x0002, 1000, ctypes.byref(result))  # SMTO_ABORTIFHUNG
+        return "win32_monitor_off_shell_window"
+    raise OSError("no window available for SC_MONITORPOWER")
+
+
 def _execute_os_power_action(action: str, dry_run: bool = False) -> Tuple[bool, str]:
     if dry_run or os.environ.get("DESK_PRESENCE_DRY_RUN", "") == "1":
         return True, f"dry_run:{action}"
@@ -1239,8 +1303,7 @@ def _execute_os_power_action(action: str, dry_run: bool = False) -> Tuple[bool, 
                 user32.LockWorkStation()
                 return True, "win32_lock_workstation"
             if action == "display_off":
-                user32.PostMessageW(0xFFFF, 0x0112, 0xF170, 2)
-                return True, "win32_monitor_off"
+                return True, _win32_sleep_displays_only()
             if action == "wake":
                 user32.PostMessageW(0xFFFF, 0x0112, 0xF170, -1)
                 return True, "win32_monitor_on"
@@ -1251,8 +1314,13 @@ def _execute_os_power_action(action: str, dry_run: bool = False) -> Tuple[bool, 
                 return False, "start_deskpresence_service_for_cp_unlock"
         elif plat == "macos":
             if action == "lock":
-                subprocess.Popen(["/usr/bin/pmset", "displaysleepnow"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                return True, "macos_displaysleepnow"
+                # Display sleep is not a lock (it only locks when "require password immediately" is set), so it is
+                # never reported as one. Without the private lock call the action fails honestly.
+                lock_fn = _macos_lock_function()
+                if lock_fn is None:
+                    return False, "lock_unavailable"
+                lock_fn()
+                return True, "macos_sac_lock_screen_immediate"
             if action == "display_off":
                 subprocess.Popen(["/usr/bin/pmset", "displaysleepnow"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return True, "macos_displaysleepnow"
@@ -1460,7 +1528,11 @@ def _execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dic
                 return False, {"ok": False, "error": "lock_disabled_by_guardrail", "hint": "Set agent_allow_lock=true in config.json."}
             ok, detail = _execute_os_power_action("lock", dry_run=dry_run)
             _append_event(f"agent_power_lock:{detail}")
-            return ok, {"ok": ok, "action": "lock", "triggered": ok, "detail": detail}
+            res_lock: Dict[str, Any] = {"ok": ok, "action": "lock", "triggered": ok, "detail": detail}
+            if detail == "lock_unavailable":
+                res_lock["error"] = "lock_unavailable"
+                res_lock["hint"] = "No screen-lock primitive is available to the fallback; start the DeskPresence daemon, which can lock."
+            return ok, res_lock
         if act in ("display_off", "wake"):
             ok, detail = _execute_os_power_action(act, dry_run=dry_run)
             _append_event(f"agent_power_{act}:{detail}")
@@ -2997,6 +3069,32 @@ def run_self_test() -> int:
                    and stdio_replies[1].get("result", {}).get("structuredContent", {}).get("error") == "invalid_argument"
                    and stdio_replies[2].get("result") == {},
                    "stdio server answers malformed params and arguments and keeps serving the next message")
+
+            # The fallback lock never reports display sleep as a lock: without a lock primitive it fails with lock_unavailable.
+            saved_platform_fn, saved_lock_fn = current_platform, _macos_lock_function
+            saved_dry = os.environ.get("DESK_PRESENCE_DRY_RUN")
+            try:
+                globals()["current_platform"] = lambda: "macos"
+                globals()["_macos_lock_function"] = lambda: None
+                os.environ.pop("DESK_PRESENCE_DRY_RUN", None)
+                lock_direct = _execute_os_power_action("lock")
+                ok_nolock, res_nolock = execute_standalone_tool("presence_power_action", {"action": "lock"})
+            finally:
+                if saved_dry is not None:
+                    os.environ["DESK_PRESENCE_DRY_RUN"] = saved_dry
+                globals()["current_platform"] = saved_platform_fn
+                globals()["_macos_lock_function"] = saved_lock_fn
+            expect(lock_direct == (False, "lock_unavailable") and not ok_nolock and res_nolock.get("triggered") is False
+                   and res_nolock.get("error") == "lock_unavailable",
+                   "macOS fallback lock without SACLockScreenImmediate fails with lock_unavailable instead of claiming a lock")
+            if current_platform() == "macos":
+                expect(_macos_lock_function() is not None,
+                       "login.framework SACLockScreenImmediate resolves for the fallback lock (resolved only, never called)")
+            elif current_platform() == "windows":
+                u32 = _win32_user32()
+                tmp_hwnd = _win32_create_private_window(u32)
+                expect(bool(tmp_hwnd) and bool(u32.DestroyWindow(tmp_hwnd)),
+                       "display_off has a private window for SC_MONITORPOWER instead of HWND_BROADCAST (created and destroyed only)")
 
             # Daemon port: DESK_PRESENCE_MCP_PORT, then a fresh status.json mcp_port, then agent_mcp_port, then 18431.
             saved_port_env = {k: os.environ.get(k) for k in ("DESK_PRESENCE_MCP_PORT", "DESK_PRESENCE_URL")}

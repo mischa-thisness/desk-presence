@@ -14,6 +14,8 @@ Without `DESK_PRESENCE_URL`, the stdio proxy and `--print-config` pick the daemo
 
 When the daemon cannot be reached, the proxy answers from the offline fallback and does not dial it again for 30 seconds (the first check is a 0.3 s loopback connect, so a stopped daemon no longer costs about 2 s per message on Windows). Proxied requests time out after 5 seconds. A daemon answer that is not JSON-RPC (a `401` for a wrong token, a `503` while `agent_mcp_enabled=false`) reaches the client as a JSON-RPC error with code `-32001`, the daemon's error string as the message and the original request id.
 
+In the offline fallback, `presence_power_action(action="lock")` locks macOS through `SACLockScreenImmediate` (the daemon's lock call) and answers `lock_unavailable` with `ok: false` when it cannot be loaded; it never reports display sleep as a lock. On Windows, `display_off` sends `SC_MONITORPOWER` to a private window like the daemon, not to every window.
+
 ---
 
 ## 1-Step Client Setup
