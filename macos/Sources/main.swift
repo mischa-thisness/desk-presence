@@ -2732,6 +2732,10 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         let localName = (args["local_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let nowEpoch = (args["now_epoch_sec"] as? Int64) ?? (args["now_epoch_sec"] as? NSNumber)?.int64Value ?? Int64(Date().timeIntervalSince1970)
         let maxSkew = max(0, min(5, (args["max_bucket_skew"] as? Int64) ?? (args["max_bucket_skew"] as? NSNumber)?.int64Value ?? DPProtocol.receiverMaxBucketSkew))
+        guard nowEpoch >= 0 && nowEpoch <= DPProtocol.maxBucketEpochSec else {
+            return (false, ["ok": false, "error": "invalid_now_epoch_sec",
+                            "hint": "now_epoch_sec must be between 0 and \(DPProtocol.maxBucketEpochSec) (Unix seconds)."])
+        }
 
         var payload: Data? = nil
         var encoding = ""
@@ -3425,6 +3429,13 @@ func runSelfTest() -> Int32 {
         let skewTwoEarly: Bool = DPProtocol.verifyPayload(secret: sec, payload: payload, nowEpochSec: epoch - 60) == nil
         expect(skewNext && skewPrev && skewTwoLate && skewTwoEarly,
                "Receiver replay window is +/-1 bucket (a frame two buckets old is rejected)")
+        let bucketHuge: UInt32 = DPProtocol.currentBucket(epochSec: 200_000_000_000)
+        let bucketMax: UInt32 = DPProtocol.currentBucket(epochSec: Int64.max)
+        let bucketNeg: UInt32 = DPProtocol.currentBucket(epochSec: -90)
+        let bucketVector: UInt32 = DPProtocol.currentBucket(epochSec: epoch)
+        let farFutureRejected: Bool = DPProtocol.verifyPayload(secret: sec, payload: payload, nowEpochSec: Int64.max) == nil
+        let bucketsClamped: Bool = bucketHuge == UInt32.max && bucketMax == UInt32.max && bucketNeg == 0 && bucketVector == 0x03917280
+        expect(bucketsClamped && farFutureRejected, "currentBucket clamps out-of-range times instead of trapping")
 
         let tagKeyPhone: String = DPProtocol.hexString(of: DPProtocol.bleTagKey(secret: sec, nodeId: DPProtocol.nodePixel))
         let tagKeyWin: String = DPProtocol.hexString(of: DPProtocol.bleTagKey(secret: sec, nodeId: DPProtocol.nodeWindows))
@@ -3908,9 +3919,9 @@ func runSelfTest() -> Int32 {
 
         // Malformed query strings never trap the daemon (an empty key used to index an empty split result).
         let oddQuery: [String: String] = S.parseQuery("&=&a=1&=x&B=%41&&flag")
-        expect(S.parseQuery("=").isEmpty && S.parseQuery("&=&").isEmpty && S.parseQuery("&&").isEmpty
-               && oddQuery == ["a": "1", "b": "A", "flag": ""],
-               "parseQuery ignores empty pairs and empty keys without trapping")
+        let expectedOddQuery: [String: String] = ["a": "1", "b": "A", "flag": ""]
+        let emptyQueriesOk: Bool = S.parseQuery("=").isEmpty && S.parseQuery("&=&").isEmpty && S.parseQuery("&&").isEmpty
+        expect(emptyQueriesOk && oddQuery == expectedOddQuery, "parseQuery ignores empty pairs and empty keys without trapping")
         let (qCode1, _) = httpCall(method: "GET", path: "/api/v1/status?=")
         let (qCode2, _) = httpCall(method: "GET", path: "/api/v1/peers?&=&limit=5&=")
         let (qCode3, _) = httpCall(method: "GET", path: "/api/v1/status")
@@ -3969,6 +3980,14 @@ func runSelfTest() -> Int32 {
         let (vCode, vTxt) = httpCall(method: "POST", path: "/mcp", body: #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"presence_verify_packet","arguments":{"local_name":"DPAraGA5FygPco0VnXK_zR","now_epoch_sec":1795910410}}}"#)
         expect(vCode == 200 && (vTxt.contains("\"valid\":true") || vTxt.contains("\"valid\": true")) && !vTxt.contains(secretHex),
                "POST /mcp presence_verify_packet verifies signed frame without leaking secret")
+        let bigNowTxt: String = httpCall(method: "POST", path: "/mcp", body: #"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"presence_verify_packet","arguments":{"local_name":"DPAQEVA5FygNzbR5_bqR1W","now_epoch_sec":200000000000}}}"#).1
+        let negNowTxt: String = httpCall(method: "POST", path: "/mcp", body: #"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"presence_verify_packet","arguments":{"local_name":"DPAQEVA5FygNzbR5_bqR1W","now_epoch_sec":-1}}}"#).1
+        let (bigRestCode, bigRestTxt) = httpCall(method: "POST", path: "/api/v1/verify-packet", body: #"{"local_name":"DPAQEVA5FygNzbR5_bqR1W","now_epoch_sec":200000000000}"#)
+        let aliveAfterBigNow: Bool = httpCall(method: "GET", path: "/api/v1/status").0 == 200
+        let mcpRejectsBadNow: Bool = bigNowTxt.contains("invalid_now_epoch_sec") && negNowTxt.contains("invalid_now_epoch_sec")
+        let restRejectsBadNow: Bool = bigRestCode == 400 && bigRestTxt.contains("invalid_now_epoch_sec")
+        expect(mcpRejectsBadNow && restRejectsBadNow && aliveAfterBigNow,
+               "presence_verify_packet rejects an out-of-range now_epoch_sec and the daemon keeps running")
 
         let (uCode, uTxt) = httpCall(method: "POST", path: "/mcp", body: #"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"presence_power_action","arguments":{"action":"unlock","confirm":true}}}"#)
         expect(uCode == 200 && uTxt.contains("unlock_disabled_by_guardrail"),

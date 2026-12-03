@@ -49,8 +49,12 @@ enum DPProtocol {
         return out
     }
 
+    /// Latest epoch second whose 30 s bucket still fits the 4-byte wire field.
+    static let maxBucketEpochSec: Int64 = Int64(UInt32.max) * 30 + 29
+
+    /// Clamps to 0...UInt32.max instead of trapping, so a caller-supplied time can never crash the daemon.
     static func currentBucket(epochSec: Int64 = Int64(Date().timeIntervalSince1970)) -> UInt32 {
-        UInt32(max(0, epochSec / 30))
+        UInt32(clamping: epochSec / 30)
     }
 
     // Per-purpose keys derived from secret.hex with HKDF-SHA256 (PROTOCOL.md "Key derivation"). The "v1" in the
