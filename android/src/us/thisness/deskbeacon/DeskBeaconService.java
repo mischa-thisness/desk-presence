@@ -61,6 +61,15 @@ public class DeskBeaconService extends Service {
     private static final String KEY_SLEEP_MODE = "sleep_mode";
     private static final String KEY_SLEEP_MODE_CHANGED_MS = "sleep_mode_changed_ms";
     private static final String KEY_PROXIMAL_PEERS = "proximal_peers";
+    // Dock-unlock bookkeeping, kept in device-protected storage so a restart, crash, reinstall or
+    // reboot while the extended lock timeout is applied can still put the user's own values back.
+    private static final String KEY_EXT_ACTIVE = "lock_ext_active";
+    private static final String KEY_EXT_ORIG_TIMEOUT = "lock_ext_orig_timeout_ms";   // -1 = unknown
+    private static final String KEY_EXT_ORIG_STAY_ON = "lock_ext_orig_stay_on";      // -1 = not changed by us
+
+    private static final String SETTING_LOCK_AFTER_TIMEOUT = "lock_screen_lock_after_timeout";
+    private static final int DEFAULT_EXTENDED_TIMEOUT_MS = 86_400_000;
+    private static final int MAX_NORMAL_TIMEOUT_MS = 1_800_000;  // longest value Android's own picker offers (30 min)
 
     public static final String ACTION_TOGGLE_PAUSE = "us.thisness.deskbeacon.TOGGLE_PAUSE";
     public static final String ACTION_RELOAD_CONFIG = "us.thisness.deskbeacon.RELOAD_CONFIG";
@@ -157,8 +166,8 @@ public class DeskBeaconService extends Service {
     private boolean enabled = true;
     private int dockUnlockRssiDbm = -78;
     private long peerStaleMs = 20_000L;
-    private int extendedTimeoutMs = 86_400_000; // 24 hours
-    private int normalTimeoutMs = 5_000;        // 5 seconds
+    private int extendedTimeoutMs = DEFAULT_EXTENDED_TIMEOUT_MS; // 24 hours
+    private int normalTimeoutMs = 5_000;        // fallback only: used when the phone's own value is unknown
     private long trickleHysteresisMs = 300_000L; // 5 min when >= 98% & stationary
     private boolean keepScreenAwakeFallback = false;
     private boolean forceLockOnUndock = false;   // Opt-in only: dpm.lockNow() enforces PIN & disables biometrics/Extend Unlock
@@ -355,6 +364,7 @@ public class DeskBeaconService extends Service {
         migrateSecretFromDeviceProtectedStorage();
         loadSecret();
         loadConfig();
+        recoverLeftoverDockUnlock();
         registerReceivers();
         pollBatterySticky();
         updateScreenAndLockState();
@@ -452,7 +462,7 @@ public class DeskBeaconService extends Service {
         try { unregisterReceiver(systemReceiver); } catch (Exception ignored) {}
         stopAdvertising();
         stopScanning();
-        if (dockUnlockActive) {
+        if (dockUnlockActive || isDockUnlockRecorded()) {
             applyDockUnlock(false, false);
         }
         super.onDestroy();
@@ -873,6 +883,11 @@ public class DeskBeaconService extends Service {
         } else if (shouldKeepUnlocked) {
             // Re-assert if external actor reset lock_screen_lock_after_timeout
             ensureExtendedSettingApplied();
+        } else if (isDockUnlockRecorded()) {
+            // An earlier extend was recorded but never undone (for example it failed half-way): restore now.
+            Log.i(TAG, "Recorded dock unlock no longer warranted (reason=" + reason + ") -> restoring lock settings");
+            applyDockUnlock(false, true);
+            writeStatusJson();
         }
 
         refreshAdvertisement(false);
@@ -881,11 +896,12 @@ public class DeskBeaconService extends Service {
     private void ensureExtendedSettingApplied() {
         if (!hasWriteSecureSettings()) return;
         try {
-            int cur = Settings.Secure.getInt(getContentResolver(), "lock_screen_lock_after_timeout", -1);
+            int cur = Settings.Secure.getInt(getContentResolver(), SETTING_LOCK_AFTER_TIMEOUT, -1);
             if (cur != extendedTimeoutMs) {
-                Settings.Secure.putInt(getContentResolver(), "lock_screen_lock_after_timeout", extendedTimeoutMs);
+                Settings.Secure.putInt(getContentResolver(), SETTING_LOCK_AFTER_TIMEOUT, extendedTimeoutMs);
             }
             if (keepScreenAwakeFallback) {
+                rememberOriginalStayOn();
                 int stay = Settings.Global.getInt(getContentResolver(), Settings.Global.STAY_ON_WHILE_PLUGGED_IN, 0);
                 if (stay != 4) {
                     Settings.Global.putInt(getContentResolver(), Settings.Global.STAY_ON_WHILE_PLUGGED_IN, 4);
@@ -893,6 +909,91 @@ public class DeskBeaconService extends Service {
             }
         } catch (Exception e) {
             lastError = "settings_write_err:" + e.getMessage();
+        }
+    }
+
+    /** True while an extend is recorded on disk, i.e. the user's own lock settings still have to be put back. */
+    private boolean isDockUnlockRecorded() {
+        return dpPrefs(this).getBoolean(KEY_EXT_ACTIVE, false);
+    }
+
+    /** A value only this app writes: never treat it as the user's own setting. */
+    private boolean isOurExtendedValue(int timeoutMs) {
+        return timeoutMs == extendedTimeoutMs || timeoutMs == DEFAULT_EXTENDED_TIMEOUT_MS
+                || timeoutMs > MAX_NORMAL_TIMEOUT_MS;
+    }
+
+    /**
+     * Records the user's own lock-after-timeout (and stay-awake value, if we are about to change it)
+     * before the first extend. Written synchronously so a crash right after the settings write can
+     * never lose the original.
+     */
+    private void rememberOriginalLockSettings() {
+        SharedPreferences p = dpPrefs(this);
+        if (p.getBoolean(KEY_EXT_ACTIVE, false)) return;  // already recorded by an earlier extend
+        int cur = Settings.Secure.getInt(getContentResolver(), SETTING_LOCK_AFTER_TIMEOUT, -1);
+        // A missing value, or one left behind by a build that did not record originals, is "unknown".
+        int orig = (cur < 0 || isOurExtendedValue(cur)) ? -1 : cur;
+        int origStay = keepScreenAwakeFallback
+                ? Settings.Global.getInt(getContentResolver(), Settings.Global.STAY_ON_WHILE_PLUGGED_IN, 0)
+                : -1;
+        p.edit()
+                .putInt(KEY_EXT_ORIG_TIMEOUT, orig)
+                .putInt(KEY_EXT_ORIG_STAY_ON, origStay)
+                .putBoolean(KEY_EXT_ACTIVE, true)
+                .commit();
+    }
+
+    /** keepScreenAwakeFallback may be switched on while already extended: record STAY_ON before the first write. */
+    private void rememberOriginalStayOn() {
+        SharedPreferences p = dpPrefs(this);
+        if (!p.getBoolean(KEY_EXT_ACTIVE, false) || p.getInt(KEY_EXT_ORIG_STAY_ON, -1) >= 0) return;
+        int stay = Settings.Global.getInt(getContentResolver(), Settings.Global.STAY_ON_WHILE_PLUGGED_IN, 0);
+        if (stay == 4) return;  // already ours; nothing trustworthy to record
+        p.edit().putInt(KEY_EXT_ORIG_STAY_ON, stay).commit();
+    }
+
+    /** Puts back the values recorded before the extend (normalTimeoutMs only if the original is unknown). */
+    private void restoreOriginalLockSettings() {
+        SharedPreferences p = dpPrefs(this);
+        int orig = p.getInt(KEY_EXT_ORIG_TIMEOUT, -1);
+        int restore = orig >= 0 ? orig : normalTimeoutMs;
+        Settings.Secure.putInt(getContentResolver(), SETTING_LOCK_AFTER_TIMEOUT, restore);
+        int origStay = p.getInt(KEY_EXT_ORIG_STAY_ON, -1);
+        if (origStay >= 0) {
+            Settings.Global.putInt(getContentResolver(), Settings.Global.STAY_ON_WHILE_PLUGGED_IN, origStay);
+        }
+        p.edit()
+                .remove(KEY_EXT_ORIG_TIMEOUT)
+                .remove(KEY_EXT_ORIG_STAY_ON)
+                .putBoolean(KEY_EXT_ACTIVE, false)
+                .commit();
+        Log.i(TAG, "Lock settings restored (lock_after_timeout=" + restore + "ms"
+                + (origStay >= 0 ? ", stay_on=" + origStay : "") + ")");
+    }
+
+    /**
+     * Runs once on service start. dockUnlockActive is in-memory only, so after a process kill, crash,
+     * reinstall or reboot while extended the new process would otherwise never undo the 24 h timeout.
+     * Restore first; evaluateState re-extends right away if the phone is still docked near a desk.
+     */
+    private void recoverLeftoverDockUnlock() {
+        if (!hasWriteSecureSettings()) return;
+        try {
+            if (isDockUnlockRecorded()) {
+                Log.i(TAG, "Dock unlock was still recorded at start-up -> restoring lock settings");
+                applyDockUnlock(false, true);
+                return;
+            }
+            int cur = Settings.Secure.getInt(getContentResolver(), SETTING_LOCK_AFTER_TIMEOUT, -1);
+            if (cur >= 0 && isOurExtendedValue(cur)) {
+                // Left by a build that did not record the original value; it is not the user's own.
+                Settings.Secure.putInt(getContentResolver(), SETTING_LOCK_AFTER_TIMEOUT, normalTimeoutMs);
+                Log.i(TAG, "Unrecorded extended lock timeout found at start-up -> reset to " + normalTimeoutMs + "ms");
+            }
+        } catch (Exception e) {
+            lastError = "settings_restore_err:" + e.getMessage();
+            Log.e(TAG, "recoverLeftoverDockUnlock failed", e);
         }
     }
 
@@ -904,20 +1005,16 @@ public class DeskBeaconService extends Service {
         }
         try {
             if (active) {
+                rememberOriginalLockSettings();
                 Settings.Secure.putInt(getContentResolver(),
-                        "lock_screen_lock_after_timeout", extendedTimeoutMs);
+                        SETTING_LOCK_AFTER_TIMEOUT, extendedTimeoutMs);
                 if (keepScreenAwakeFallback) {
                     Settings.Global.putInt(getContentResolver(),
                             Settings.Global.STAY_ON_WHILE_PLUGGED_IN, 4);
                 }
                 dockUnlockActive = true;
             } else {
-                Settings.Secure.putInt(getContentResolver(),
-                        "lock_screen_lock_after_timeout", normalTimeoutMs);
-                if (keepScreenAwakeFallback) {
-                    Settings.Global.putInt(getContentResolver(),
-                            Settings.Global.STAY_ON_WHILE_PLUGGED_IN, 0);
-                }
+                restoreOriginalLockSettings();
                 dockUnlockActive = false;
                 // Do NOT call dpm.lockNow() by default: on Android 13-17 it sets
                 // STRONG_AUTH_REQUIRED_AFTER_DPM_LOCK_NOW, killing Extend Unlock (TrustAgents)
