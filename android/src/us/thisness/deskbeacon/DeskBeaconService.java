@@ -78,6 +78,7 @@ public class DeskBeaconService extends Service {
     private static final int MAX_CONFIG_BYTES = 64 * 1024;
     private static final int MAX_SEED_BYTES = 256;
     private static final int MAX_NODE_NAME_CHARS = 64;
+    private static final long DEFAULT_NEAR_DESK_WINDOW_MS = 900_000L;  // 15 min
 
     private static final String SETTING_LOCK_AFTER_TIMEOUT = "lock_screen_lock_after_timeout";
     private static final int DEFAULT_EXTENDED_TIMEOUT_MS = 86_400_000;
@@ -189,6 +190,12 @@ public class DeskBeaconService extends Service {
     private boolean relockAfterDockedSleep = true;
     private String macNodeName = "mac-workstation";
     private String windowsNodeName = "win-workstation";
+    // Opt-in privacy mode: advertise only while a verified workstation beacon was heard within
+    // nearDeskWindowMs, so the phone is not broadcasting a recognisable beacon away from the desk.
+    // Off by default because the first frames after walking back then wait for the phone's own
+    // (screen-off, low-power) scan to hear a workstation, which can delay walk-back by a few seconds.
+    private boolean advertiseOnlyNearDesk = false;
+    private long nearDeskWindowMs = DEFAULT_NEAR_DESK_WINDOW_MS;
 
     // Live device state
     private boolean sleepMode = false;
@@ -668,6 +675,8 @@ public class DeskBeaconService extends Service {
             if (obj.has("relockAfterDockedSleep")) relockAfterDockedSleep = obj.getBoolean("relockAfterDockedSleep");
             if (obj.has("macNodeName")) macNodeName = boundedName(obj.optString("macNodeName", macNodeName));
             if (obj.has("windowsNodeName")) windowsNodeName = boundedName(obj.optString("windowsNodeName", windowsNodeName));
+            if (obj.has("advertiseOnlyNearDesk")) advertiseOnlyNearDesk = obj.getBoolean("advertiseOnlyNearDesk");
+            if (obj.has("nearDeskWindowMs")) nearDeskWindowMs = clampLong(obj.getLong("nearDeskWindowMs"), 60_000L, 86_400_000L);
         } catch (Exception e) {
             Log.w(TAG, "Invalid config.json: " + e.getMessage());
         }
@@ -777,9 +786,27 @@ public class DeskBeaconService extends Service {
                 .build();
     }
 
+    /** False only in the opt-in advertiseOnlyNearDesk mode while no workstation was heard recently. */
+    private boolean advertisingAllowed() {
+        if (!advertiseOnlyNearDesk) return true;
+        long now = SystemClock.elapsedRealtime();
+        return heardWithin(peerMac, now) || heardWithin(peerWin, now);
+    }
+
+    private boolean heardWithin(PeerState peer, long nowElapsed) {
+        return peer.lastSeenElapsedMs > 0 && (nowElapsed - peer.lastSeenElapsedMs) <= nearDeskWindowMs;
+    }
+
     private void startAdvertising() {
         if (secretKey == null || btAdapter == null || !btAdapter.isEnabled()) return;
         if (advertisingStarting) return;
+        if (!advertisingAllowed()) {
+            if (advertisingActive || currentAdvSet != null) {
+                stopAdvertising();
+                Log.i(TAG, "No workstation heard recently -> advertising paused (advertiseOnlyNearDesk)");
+            }
+            return;
+        }
         if (checkSelfPermission(android.Manifest.permission.BLUETOOTH_ADVERTISE)
                 != PackageManager.PERMISSION_GRANTED) {
             lastError = "missing_bt_advertise_perm";
@@ -817,6 +844,15 @@ public class DeskBeaconService extends Service {
 
     private void refreshAdvertisement(boolean force) {
         if (secretKey == null || advertisingStarting) return;
+        if (!advertisingAllowed()) {
+            if (advertisingActive || currentAdvSet != null) {
+                stopAdvertising();
+                Log.i(TAG, "No workstation heard recently -> advertising paused (advertiseOnlyNearDesk)");
+                writeStatusJson();
+                updateNotification();
+            }
+            return;
+        }
         if (!advertisingActive || currentAdvSet == null) {
             if (btAdapter != null && btAdapter.isEnabled()) startAdvertising();
             return;
@@ -1233,6 +1269,8 @@ public class DeskBeaconService extends Service {
             sb.append("Docked · Stay Unlocked");
         } else if (wirelessDocked) {
             sb.append("Docked · Waiting for laptop BLE");
+        } else if (!advertisingAllowed()) {
+            sb.append("Beacon Idle · No desk nearby");
         } else {
             sb.append("Beacon Active");
         }
@@ -1257,6 +1295,9 @@ public class DeskBeaconService extends Service {
             obj.put("sleep_mode_changed_ms", sleepModeChangedMs);
             obj.put("secret_loaded", secretKey != null);
             obj.put("advertising", advertisingActive);
+            obj.put("advertise_only_near_desk", advertiseOnlyNearDesk);
+            obj.put("near_desk_window_ms", nearDeskWindowMs);
+            obj.put("advertising_paused_no_desk", !advertisingAllowed());
             obj.put("scanning", scanningActive);
             obj.put("has_write_secure_settings", hasWriteSecureSettings());
             obj.put("device_admin_active", isAdminActive());
