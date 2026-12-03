@@ -4048,7 +4048,7 @@ public static class Program
             var mfgFilter = new BluetoothLEManufacturerData { CompanyId = DPProtocol.CompanyId };
             _watcher.AdvertisementFilter.Advertisement.ManufacturerData.Add(mfgFilter);
             _watcher.Received += OnAdvReceived;
-            _watcher.Stopped += (_, _) => { lock (Sync) { _scanningActive = false; } };
+            _watcher.Stopped += OnWatcherStopped;
             _watcher.Start();
             _scanningActive = true;
         }
@@ -4064,10 +4064,27 @@ public static class Program
     {
         if (_watcher != null)
         {
-            try { _watcher.Stop(); } catch { }
+            // Unsubscribe first: the old watcher raises Stopped asynchronously, and that late event must
+            // never mark the replacement watcher inactive.
+            var old = _watcher;
             _watcher = null;
+            old.Received -= OnAdvReceived;
+            old.Stopped -= OnWatcherStopped;
+            try { old.Stop(); } catch { }
         }
         _scanningActive = false;
+    }
+
+    private static void OnWatcherStopped(BluetoothLEAdvertisementWatcher sender, BluetoothLEAdvertisementWatcherStoppedEventArgs args)
+    {
+        lock (Sync)
+        {
+            // Only the current watcher's state counts; events from a replaced watcher are stale.
+            if (!ReferenceEquals(sender, _watcher)) return;
+            _scanningActive = false;
+            if (args.Error != Windows.Devices.Bluetooth.BluetoothError.Success)
+                _lastEvent = $"scan_stopped:{args.Error}";
+        }
     }
 
     private static void OnAdvReceived(BluetoothLEAdvertisementWatcher sender, BluetoothLEAdvertisementReceivedEventArgs args)
@@ -4088,6 +4105,7 @@ public static class Program
 
             lock (Sync)
             {
+                if (!ReferenceEquals(sender, _watcher)) return;
                 var intents = new List<PresenceIntent>();
                 _sm.OnVerifiedPacket(DateTime.UtcNow, rssi, pkt.Value.Flags, _screenLocked, _isSystemSuspended, _config, Probes, intents);
                 ApplyIntentsLocked(intents);
