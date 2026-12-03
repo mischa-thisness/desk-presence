@@ -1980,6 +1980,12 @@ public static class Program
             Expect(ownLockState != Win32.WTS_SESSIONSTATE_UNLOCK || !Win32.IsWorkstationLocked(),
                 "IsWorkstationLocked agrees with an unlocked WTS session state");
         }
+        Expect(SplitAccountName(@"CONTOSO\alice", "PC1", "x") == ("CONTOSO", "alice")
+               && SplitAccountName(@"AzureAD\BobSmith", "PC1", "x") == ("AzureAD", "BobSmith")
+               && SplitAccountName("alice", "PC1", "alice") == ("PC1", "alice")
+               && SplitAccountName(@"CONTOSO\", "PC1", "alice") == ("PC1", "alice")
+               && SplitAccountName(null, "PC1", "alice") == ("PC1", "alice"),
+            "--set-unlock-password verifies and stores the account's own domain (local, domain or Entra ID)");
         int desktopProbes = 0;
         Expect(!IsLockedFromSessionState(Win32.WTS_SESSIONSTATE_UNLOCK, () => { desktopProbes++; return true; })
                && IsLockedFromSessionState(Win32.WTS_SESSIONSTATE_LOCK, () => { desktopProbes++; return false; })
@@ -2740,14 +2746,7 @@ public static class Program
 
     private static int RunSetUnlockPassword()
     {
-        if (_secret.Length != 32)
-        {
-            Console.Error.WriteLine($"Missing 256-bit secret at {SecretPath}");
-            return 1;
-        }
-        string user = Environment.UserName;
-        string domain = Environment.MachineName;
-        string sid = WindowsIdentity.GetCurrent().User?.Value ?? "";
+        if (!CanStoreUnlockCredential(out string domain, out string user, out string sid)) return 1;
         Console.Write($"Enter Windows login password for {domain}\\{user}: ");
         string pw = ReadMaskedLine();
         Console.WriteLine();
@@ -2756,41 +2755,68 @@ public static class Program
             Console.Error.WriteLine("Aborted (empty password).");
             return 1;
         }
-
-        // Verify password against local Windows LSA before saving so typos can never fail lock screen
-        if (!Win32.LogonUserW(user, ".", pw, 2 /* LOGON32_LOGON_INTERACTIVE */, 0, out IntPtr token))
-        {
-            int err = Marshal.GetLastWin32Error();
-            Console.Error.WriteLine($"Windows password verification failed (Win32 error {err}). Credential NOT saved.");
-            return 1;
-        }
-        Win32.CloseHandle(token);
-
-        string? dataDirWarning = CredentialVault.EnsureProgramDataPermissions(SecretPath);
-        if (dataDirWarning != null) Console.Error.WriteLine($"WARNING: {dataDirWarning}");
-        CredentialVault.SaveEncryptedCredential(domain, user, pw, sid, _secret);
-        ResumeAfterRejectedCredential();
-        Console.WriteLine($"Verified & saved DPAPI-encrypted unlock credential for {domain}\\{user} (SID {sid}) to {CredentialVault.CredPath}.");
-        return 0;
+        return VerifyAndStoreUnlockCredential(domain, user, sid, pw);
     }
 
     private static int RunSetUnlockPasswordFromStdin()
     {
-        if (_secret.Length != 32)
+        if (!CanStoreUnlockCredential(out string domain, out string user, out string sid)) return 1;
+        string pw;
+        if (Console.IsInputRedirected)
         {
-            Console.Error.WriteLine($"Missing 256-bit secret at {SecretPath}");
-            return 1;
+            // Piped input is read as UTF-8 (a BOM is accepted), not the console's OEM code page, so a password with
+            // non-ASCII characters reaches LogonUserW unchanged.
+            using var reader = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false), detectEncodingFromByteOrderMarks: true);
+            pw = reader.ReadToEnd();
         }
-        string user = Environment.UserName;
-        string domain = Environment.MachineName;
-        string sid = WindowsIdentity.GetCurrent().User?.Value ?? "";
-        string pw = Console.In.ReadToEnd().TrimEnd('\r', '\n');
+        else
+        {
+            pw = Console.In.ReadToEnd();
+        }
+        pw = pw.TrimEnd('\r', '\n');
         if (string.IsNullOrEmpty(pw))
         {
             Console.Error.WriteLine("Aborted (empty password on stdin).");
             return 1;
         }
-        if (!Win32.LogonUserW(user, ".", pw, 2 /* LOGON32_LOGON_INTERACTIVE */, 0, out IntPtr token))
+        return VerifyAndStoreUnlockCredential(domain, user, sid, pw);
+    }
+
+    /// <summary>The account the credential is stored for, as Windows names it ("DOMAIN\user": the computer name for a
+    /// local account, the NetBIOS domain for a domain account, "AzureAD" for an Entra ID account); false (with a
+    /// message) when the store cannot be written, which needs an elevated prompt.</summary>
+    private static bool CanStoreUnlockCredential(out string domain, out string user, out string sid)
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        (domain, user) = SplitAccountName(identity.Name, Environment.UserDomainName, Environment.UserName);
+        sid = identity.User?.Value ?? "";
+        if (_secret.Length != 32)
+        {
+            Console.Error.WriteLine($"Missing 256-bit secret at {SecretPath}");
+            return false;
+        }
+        if (!ElevationGuard.IsElevated)
+        {
+            Console.Error.WriteLine($"--set-unlock-password writes {CredentialVault.CredPath}, which only Administrators can change. "
+                + "Run it from an elevated prompt (Run as administrator) while signed in as the account to unlock.");
+            return false;
+        }
+        return true;
+    }
+
+    /// <summary>Splits "DOMAIN\user" (WindowsIdentity.Name); falls back to the given parts when there is no backslash.</summary>
+    internal static (string Domain, string User) SplitAccountName(string? accountName, string fallbackDomain, string fallbackUser)
+    {
+        int slash = accountName?.IndexOf('\\') ?? -1;
+        if (slash > 0 && slash < accountName!.Length - 1) return (accountName[..slash], accountName[(slash + 1)..]);
+        return (fallbackDomain, fallbackUser);
+    }
+
+    private static int VerifyAndStoreUnlockCredential(string domain, string user, string sid, string pw)
+    {
+        // Verify against Windows (same domain the Credential Provider will pack) before saving, so a typo or the
+        // wrong account never reaches the lock screen.
+        if (!Win32.LogonUserW(user, domain, pw, 2 /* LOGON32_LOGON_INTERACTIVE */, 0, out IntPtr token))
         {
             int err = Marshal.GetLastWin32Error();
             Console.Error.WriteLine($"Windows password verification failed for {domain}\\{user} (Win32 error {err}). Credential NOT saved.");
@@ -2798,11 +2824,20 @@ public static class Program
         }
         Win32.CloseHandle(token);
 
-        string? dataDirWarning = CredentialVault.EnsureProgramDataPermissions(SecretPath);
-        if (dataDirWarning != null) Console.Error.WriteLine($"WARNING: {dataDirWarning}");
-        CredentialVault.SaveEncryptedCredential(domain, user, pw, sid, _secret);
+        try
+        {
+            string? dataDirWarning = CredentialVault.EnsureProgramDataPermissions(SecretPath);
+            if (dataDirWarning != null) Console.Error.WriteLine($"WARNING: {dataDirWarning}");
+            CredentialVault.SaveEncryptedCredential(domain, user, pw, sid, _secret);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or InvalidDataException or CryptographicException)
+        {
+            Console.Error.WriteLine($"Could not store the unlock credential: {ex.Message}");
+            Console.Error.WriteLine("Run --set-unlock-password from an elevated prompt (Run as administrator). Credential NOT saved.");
+            return 1;
+        }
         ResumeAfterRejectedCredential();
-        Console.WriteLine($"Verified via LogonUserW & saved DPAPI-encrypted unlock credential for {domain}\\{user} (SID {sid}).");
+        Console.WriteLine($"Verified via LogonUserW & saved DPAPI-encrypted unlock credential for {domain}\\{user} (SID {sid}) to {CredentialVault.CredPath}.");
         return 0;
     }
 

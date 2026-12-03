@@ -275,7 +275,9 @@ powershell -ExecutionPolicy Bypass -File .\windows\build.ps1
 #    and create the elevated \DeskPresence Scheduled Task (Admin PowerShell)
 powershell -ExecutionPolicy Bypass -File .\windows\register-cp.ps1
 
-# Optional: store DPAPI-encrypted unlock credential (verified via LogonUserW)
+# Optional: store DPAPI-encrypted unlock credential (verified via LogonUserW). Run it from an elevated
+#    (Admin) PowerShell while signed in as the account to unlock; local, domain and Entra ID accounts are
+#    stored with their own domain. --set-unlock-password-stdin reads a piped password as UTF-8.
 & "$env:ProgramFiles\DeskPresence\DeskPresenceService.exe" --set-unlock-password
 ```
 **After a Windows password change** (including a Microsoft-account password): the first auto-unlock with the old stored password fails once. The Credential Provider then records the rejection in `C:\ProgramData\DeskPresence\cred.rejected`, shows "the stored Windows password was rejected" on the lock screen, drops its tile and refuses further unlocks, so the old password is never resubmitted toward the account-lockout threshold. Walk-backs only wake the displays until you sign in and run `--set-unlock-password` again, which stores the current password and deletes the marker. `presence_status` / `presence_diagnostics` report `credential_state: "rejected"` (issue `stored_credential_rejected`) and `last_unlock_outcome: "credential_rejected"` meanwhile; `--diagnose` shows the NTSTATUS.
