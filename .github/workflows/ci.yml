@@ -7,6 +7,17 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# Least privilege: no job needs to write to the repository, issues or packages.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  # Supersede outdated PR runs; every push to main still runs to completion.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Third-party actions are pinned to full commit SHAs (tag in the comment);
+# Dependabot (.github/dependabot.yml) proposes updates for the pins.
 jobs:
   mcp-and-hygiene:
     name: Python ${{ matrix.python-version }} MCP Self-Test & Zero-PII Hygiene
@@ -17,8 +28,10 @@ jobs:
         # Stated floor (README: Python 3.10+) and the newest release.
         python-version: ['3.10', '3.14']
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ matrix.python-version }}
       - name: Compile & run isolated Python MCP server self-test
@@ -46,10 +59,11 @@ jobs:
                   continue
               if p.as_posix() == ".github/workflows/ci.yml":
                   continue
-              try:
-                  txt = p.read_text(encoding="utf-8")
-              except Exception:
-                  continue
+              data = p.read_bytes()
+              if b"\0" in data[:8192]:
+                  continue  # binary file
+              # Undecodable bytes become U+FFFD instead of hiding the whole file from the scan.
+              txt = data.decode("utf-8", errors="replace")
               for i, line in enumerate(txt.splitlines(), 1):
                   for label, rx in patterns:
                       if rx.search(line):
@@ -62,6 +76,46 @@ jobs:
           print("Zero-PII hygiene scan passed (0 leaks).")
           PY
 
+  gitleaks:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-24.04
+    env:
+      GITLEAKS_VERSION: 8.30.1
+      # sha256 of gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz from the release's checksums file.
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install pinned gitleaks (checksum-verified)
+        run: |
+          set -euo pipefail
+          tarball="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfL -o "$RUNNER_TEMP/$tarball" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$tarball"
+          echo "$GITLEAKS_SHA256  $RUNNER_TEMP/$tarball" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/gitleaks"
+          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP/gitleaks" gitleaks
+          "$RUNNER_TEMP/gitleaks/gitleaks" version
+      - name: Scan the tracked tree
+        run: |
+          set -euo pipefail
+          # Export tracked files only, so .git internals are not scanned.
+          mkdir -p "$RUNNER_TEMP/tree"
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/tree"
+          "$RUNNER_TEMP/gitleaks/gitleaks" dir "$RUNNER_TEMP/tree" \
+            --config .gitleaks.toml --redact --no-banner --verbose --exit-code 1
+      - name: Scan the commits this pull request adds
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/gitleaks/gitleaks" git . \
+            --log-opts="--no-merges ${BASE_SHA}..${HEAD_SHA}" \
+            --config .gitleaks.toml --redact --no-banner --verbose --exit-code 1
+
   macos:
     name: macOS (swiftc + embedded MCP + background-TIS self-test)
     runs-on: macos-15
@@ -69,7 +123,14 @@ jobs:
       # Pinned Xcode so a runner-image update cannot change the compiler under -warnings-as-errors.
       DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.14'
+      - name: Run Python MCP server self-test (macOS code paths)
+        run: python3 mcp/desk_presence_mcp.py --self-test
       - name: Show pinned toolchain
         run: |
           xcodebuild -version
@@ -102,19 +163,42 @@ jobs:
           [[ "$sign_info" == *"flags="*"runtime"* ]] || { echo "Hardened Runtime flag missing" >&2; exit 1; }
       - name: Run macOS --self-test & --diagnose
         run: |
-          ./macos/dist/DeskPresence.app/Contents/MacOS/DeskPresence --self-test
-          ./macos/dist/DeskPresence.app/Contents/MacOS/DeskPresence --diagnose
-          ./macos/dist/DeskPresence.app/Contents/MacOS/DeskPresence --mcp-config http
-          ./macos/dist/DeskPresence.app/Contents/MacOS/DeskPresence --help
+          set -euo pipefail
+          bin=./macos/dist/DeskPresence.app/Contents/MacOS/DeskPresence
+          "$bin" --self-test
+          diag="$("$bin" --diagnose)"
+          printf '%s\n' "$diag"
+          grep -qF '=== DeskPresence macOS Diagnostics ===' <<<"$diag" || { echo "--diagnose printed no report header" >&2; exit 1; }
+          cfg="$("$bin" --mcp-config http)"
+          printf '%s\n' "$cfg"
+          python3 -c 'import json, sys; c = json.loads(sys.argv[1]); assert isinstance(c, dict) and c, "empty MCP config"' "$cfg"
+          "$bin" --help >/dev/null
+      - name: Upload DeskPresence.app (ad-hoc signed, CI build)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: DeskPresence-macos-app
+          path: macos/dist/DeskPresence.app
+          if-no-files-found: error
+          retention-days: 14
 
   windows:
     name: Windows (Service + embedded MCP + V2 CP DLL + COM/Pipe/DPAPI E2E)
     runs-on: windows-2025
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
           global-json-file: global.json
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.14'
+      - name: Run Python MCP server self-test (Windows code paths)
+        shell: pwsh
+        run: |
+          python mcp/desk_presence_mcp.py --self-test
+          if ($LASTEXITCODE -ne 0) { throw "Python MCP self-test failed ($LASTEXITCODE)" }
       - name: Build DeskPresenceService (.NET 10) & DeskPresenceCP.dll (MSVC C++20 /MT)
         shell: pwsh
         run: |
@@ -143,8 +227,24 @@ jobs:
         run: |
           .\windows\publish\service\DeskPresenceService.exe --self-test
           if ($LASTEXITCODE -ne 0) { throw "Service self-test failed" }
-          .\windows\publish\service\DeskPresenceService.exe --mcp-config http
-          .\windows\publish\service\DeskPresenceService.exe --diagnose
+          $cfg = .\windows\publish\service\DeskPresenceService.exe --mcp-config http | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "--mcp-config failed ($LASTEXITCODE)" }
+          Write-Output $cfg
+          $parsed = $cfg | ConvertFrom-Json
+          if ($null -eq $parsed) { throw "--mcp-config printed no JSON object" }
+          $diag = .\windows\publish\service\DeskPresenceService.exe --diagnose | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "--diagnose failed ($LASTEXITCODE)" }
+          Write-Output $diag
+          if ($diag -notmatch [regex]::Escape('=== DeskPresence Windows Diagnostics ===')) { throw "--diagnose printed no report header" }
+      - name: Upload Windows daemon publish folder and DeskPresenceCP.dll
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: DeskPresence-windows-x64
+          path: |
+            windows/publish/service/
+            windows/publish/cp/DeskPresenceCP.dll
+          if-no-files-found: error
+          retention-days: 14
       - name: Compile & run DeskPresenceCP V2 End-to-End COM + Pipe + DPAPI + LSA Test
         shell: pwsh
         run: |
@@ -171,8 +271,10 @@ jobs:
       ANDROID_PLATFORM: android-35
       ANDROID_BUILD_TOOLS: 35.0.0
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: 21
@@ -225,3 +327,10 @@ jobs:
 
           apksigner verify --verbose android/dist/DeskBeacon.apk
           ls -lh android/dist/DeskBeacon.apk
+      - name: Upload DeskBeacon.apk (signed with a throwaway CI key, not for release)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: DeskBeacon-apk-ci-signed
+          path: android/dist/DeskBeacon.apk
+          if-no-files-found: error
+          retention-days: 14

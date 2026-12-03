@@ -1,0 +1,104 @@
+name: CodeQL
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '27 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  analyze:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: actions
+            os: ubuntu-24.04
+            build-mode: none
+          - language: csharp
+            os: ubuntu-24.04
+            build-mode: none
+          - language: java-kotlin
+            os: ubuntu-24.04
+            build-mode: none
+          - language: python
+            os: ubuntu-24.04
+            build-mode: none
+          - language: c-cpp
+            os: windows-2025
+            build-mode: manual
+          - language: swift
+            os: macos-15
+            build-mode: manual
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+
+      # Manual builds mirror the CI compile commands so CodeQL sees exactly the shipped sources.
+      - name: Build DeskPresenceCP.dll for analysis
+        if: matrix.language == 'c-cpp'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          New-Item -ItemType Directory -Force -Path windows\publish\codeql | Out-Null
+          $cmd = "`"$vcvars`" && cl /nologo /O2 /MT /W4 /sdl /guard:cf /EHsc /std:c++20 /LD /DUNICODE /D_UNICODE windows\DeskPresenceCP\DeskPresenceCP.cpp /Fe:windows\publish\codeql\DeskPresenceCP.dll /Fo:windows\publish\codeql\DeskPresenceCP.obj /link /DEF:windows\DeskPresenceCP\DeskPresenceCP.def /IMPLIB:windows\publish\codeql\DeskPresenceCP.lib advapi32.lib bcrypt.lib crypt32.lib ole32.lib secur32.lib shlwapi.lib user32.lib"
+          cmd /c $cmd
+          if ($LASTEXITCODE -ne 0) { throw "DeskPresenceCP.dll build failed ($LASTEXITCODE)" }
+
+      - name: Build DeskPresence for analysis
+        if: matrix.language == 'swift'
+        env:
+          # Same pinned Xcode as the macOS CI job.
+          DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+        run: |
+          set -euo pipefail
+          mkdir -p macos/dist/codeql
+          swiftc -O \
+            -framework AppKit \
+            -framework ApplicationServices \
+            -framework Carbon \
+            -framework CoreAudio \
+            -framework CoreBluetooth \
+            -framework CoreGraphics \
+            -framework CoreImage \
+            -framework CryptoKit \
+            -framework IOKit \
+            -framework LocalAuthentication \
+            -framework OpenDirectory \
+            -framework Security \
+            -o macos/dist/codeql/DeskPresence \
+            macos/Sources/Protocol.swift \
+            macos/Sources/DeskPresenceAgentServer.swift \
+            macos/Sources/PresenceStateMachine.swift \
+            macos/Sources/main.swift
+
+      - name: Perform CodeQL analysis
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:${{ matrix.language }}

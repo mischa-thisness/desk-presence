@@ -62,3 +62,5 @@ export DESKBEACON_KEYSTORE_PASS=...   # signing keystore password; no default (s
 ## Pull Requests
 - Keep changes focused and include self-test coverage for any new guardrail, threshold, or MCP tool.
 - Ensure GitHub Actions CI passes across macOS, Windows, Android, and Python MCP & PII hygiene jobs.
+- CodeQL (`.github/workflows/codeql.yml`) and the gitleaks secret scan must stay clean. Never allowlist a real secret in `.gitleaks.toml`; only published test vectors and placeholders belong there.
+- Workflow actions are pinned to full commit SHAs with the tag in a comment, and the workflow token is read-only. Keep both when adding a step; Dependabot proposes pin updates.

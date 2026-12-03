@@ -1,0 +1,27 @@
+title = "desk-presence gitleaks config"
+
+# Start from gitleaks' built-in rules.
+[extend]
+useDefault = true
+
+# Only exact, published, non-secret values are allowed here. Never add a path
+# allowlist: a real key pasted into a test file must still fail the scan.
+[[allowlists]]
+description = "Published protocol test vectors (protocol/PROTOCOL.md) and self-test placeholders"
+regexes = [
+  # Test shared secret and the HKDF keys derived from it (PROTOCOL.md "Test vectors").
+  '''(?i)0123456789abcdef0123456789abcdef''',
+  '''f57328e4df6438ea155ee4e9fa7a0b8002ff73eae033f970b30813728b27ea6c''',
+  '''21393fd62cae51eb8eb236ab9fc19a77b3707f5e2dfbe160eda10ec52a6286e7''',
+  '''71ff460073da3ed5947d18e9295d555b5294ebf772af6c4f420ab148b3464b65''',
+  '''c32496e89f6e34712c7c4d1f2c41af8e50f6fd080cc68ee961dc70630bd959f9''',
+  # Pipe-command and BLE packet vectors.
+  '''(?i)4C560E13E9BD282839C62BA551AFE964D62D011F9C6D2438FA2994FD45FA05F6''',
+  '''00112233445566778899aabbccddeeff''',
+  '''474d02b68603917280f728d159d72bfcd1''',
+  # Placeholders and self-test-only tokens.
+  '''REPLACE_WITH_CONTENTS_OF_agent_token''',
+  '''super-secret-remote-token-xyz''',
+  '''selftest-remote-token-0123456789abcdef''',
+  '''bom-remote-token''',
+]
