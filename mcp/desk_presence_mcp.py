@@ -29,8 +29,10 @@ import base64
 import ctypes
 import hashlib
 import hmac
+import io
 import http.server
 import json
+import math
 import os
 import platform
 import secrets
@@ -1279,9 +1281,44 @@ def _path_present(p: Path) -> bool:
         return False
 
 
+class _InvalidArgument(Exception):
+    def __init__(self, field: str, expected: str) -> None:
+        super().__init__(field)
+        self.field = field
+        self.expected = expected
+
+
+def _num_arg(args: Dict[str, Any], key: str, default: Any) -> Any:
+    """A finite number from a tool argument (numeric strings are accepted, booleans are not), or `default` when the
+    argument is absent or null. Anything else raises _InvalidArgument instead of an uncaught ValueError."""
+    v = args.get(key)
+    if v is None:
+        return default
+    if isinstance(v, bool):
+        raise _InvalidArgument(key, "number")
+    try:
+        f = float(v)
+    except (TypeError, ValueError, OverflowError):
+        raise _InvalidArgument(key, "number") from None
+    if not math.isfinite(f):
+        raise _InvalidArgument(key, "number")
+    return f
+
+
+def _int_arg(args: Dict[str, Any], key: str, default: Any) -> Any:
+    if args.get(key) is None:
+        return default
+    f = _num_arg(args, key, None)
+    if abs(f) > 2 ** 53:
+        raise _InvalidArgument(key, "integer")
+    return int(f)
+
+
 def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
     try:
         return _execute_standalone_tool(name, args)
+    except _InvalidArgument as e:
+        return False, {"ok": False, "error": "invalid_argument", "field": e.field, "expected": e.expected}
     except ConfigFileError as e:
         _append_event("config_save_refused:config_parse_error")
         return False, {
@@ -1290,6 +1327,10 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
             "detail": sanitize_free_text(str(e), MAX_LOG_LINE_LEN),
             "hint": "config.json is not valid JSON, so it was left untouched. Fix the file on disk and retry.",
         }
+    except Exception as e:  # one bad call must never end the stdio server
+        _append_event(f"tool_failed:{name}:{type(e).__name__}")
+        return False, {"ok": False, "error": "internal_error", "tool": name,
+                       "detail": sanitize_free_text(f"{type(e).__name__}: {e}", MAX_LOG_LINE_LEN)}
 
 
 def _execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
@@ -1300,7 +1341,7 @@ def _execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dic
         return True, standalone_status(bool(args.get("include_peers", True)))
 
     if name == "presence_events":
-        lim = int(args.get("limit", 50) or 50)
+        lim = _int_arg(args, "limit", 50) or 50
         flt = args.get("filter")
         return True, standalone_events(lim, str(flt) if flt is not None else None)
 
@@ -1348,7 +1389,7 @@ def _execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dic
             cfg["enabled"] = False
             dur = args.get("duration_minutes")
             if dur is not None:
-                mins = max(1.0, min(1440.0, float(dur)))
+                mins = max(1.0, min(1440.0, _num_arg(args, "duration_minutes", 0.0)))
                 cfg["paused_until_ms"] = now_ms + int(mins * 60_000)
                 save_config(cfg)
                 _append_event(f"agent_paused_{int(mins)}m")
@@ -1374,9 +1415,12 @@ def _execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dic
         if act != "set":
             return False, {"ok": False, "error": "invalid_action", "allowed": ["get", "set"]}
 
-        new_lock = float(args.get("lock_rssi_dbm", cfg["lock_rssi_dbm"]))
-        new_unlock = float(args.get("unlock_rssi_dbm", cfg["unlock_rssi_dbm"]))
-        new_desk = float(args.get("desk_present_rssi_dbm", cfg["desk_present_rssi_dbm"]))
+        new_lock = _num_arg(args, "lock_rssi_dbm", None)
+        new_unlock = _num_arg(args, "unlock_rssi_dbm", None)
+        new_desk = _num_arg(args, "desk_present_rssi_dbm", None)
+        new_lock = float(cfg["lock_rssi_dbm"]) if new_lock is None else new_lock
+        new_unlock = float(cfg["unlock_rssi_dbm"]) if new_unlock is None else new_unlock
+        new_desk = float(cfg["desk_present_rssi_dbm"]) if new_desk is None else new_desk
         if not (-110.0 <= new_lock <= -40.0 and -100.0 <= new_unlock <= -30.0 and -105.0 <= new_desk <= -35.0):
             return False, {"ok": False, "error": "rssi_out_of_range"}
         if new_lock >= new_unlock:
@@ -1397,8 +1441,9 @@ def _execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dic
             "rearm_weak_hold_sec": (2.0, 300.0),
         }
         for k, (lo, hi) in bounds.items():
-            if k in args and args[k] is not None:
-                cfg[k] = max(lo, min(hi, float(args[k])))
+            v = _num_arg(args, k, None)  # an invalid value aborts before anything is saved
+            if v is not None:
+                cfg[k] = max(lo, min(hi, v))
         if "skip_walk_away_when_displays_off" in args and args["skip_walk_away_when_displays_off"] is not None:
             if not isinstance(args["skip_walk_away_when_displays_off"], bool):
                 return False, {"ok": False, "error": "invalid_value_type", "field": "skip_walk_away_when_displays_off", "expected": "boolean"}
@@ -1466,7 +1511,7 @@ def _execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dic
             if "role" in args and args["role"] is not None:
                 entry["role"] = sanitize_free_text(args["role"], MAX_ROLE_LEN) or "beacon"
             if "node_id" in args and args["node_id"] is not None:
-                entry["node_id"] = max(1, min(255, int(args["node_id"])))
+                entry["node_id"] = max(1, min(255, _int_arg(args, "node_id", 1)))
             if "host" in args and args["host"] is not None:
                 entry["host"] = sanitize_free_text(args["host"], MAX_HOST_LEN)
             if "notes" in args and args["notes"] is not None:
@@ -1494,8 +1539,8 @@ def _execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dic
         return verify_ble_packet(
             packet_hex=args.get("packet_hex"),
             local_name=args.get("local_name"),
-            now_epoch_sec=args.get("now_epoch_sec"),
-            max_bucket_skew=DP_RECEIVER_MAX_BUCKET_SKEW if args.get("max_bucket_skew") is None else int(args["max_bucket_skew"]),
+            now_epoch_sec=_int_arg(args, "now_epoch_sec", None),
+            max_bucket_skew=_int_arg(args, "max_bucket_skew", DP_RECEIVER_MAX_BUCKET_SKEW),
         )
 
     if name == "presence_config":
@@ -1874,7 +1919,11 @@ def handle_standalone_rpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if "id" not in req or method.startswith("notifications/"):
         return None
     rid = req["id"]
-    params = req.get("params") or {}
+    params = req.get("params")
+    if params is None:
+        params = {}
+    elif not isinstance(params, dict):
+        return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "Invalid params: params must be an object"}}
 
     if method == "initialize":
         ver = str(params.get("protocolVersion", "2025-11-25"))
@@ -1957,6 +2006,19 @@ def handle_standalone_rpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             },
         }
     return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+def dispatch_standalone_rpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """handle_standalone_rpc that turns any unexpected exception into a JSON-RPC -32603 reply (requests only), so a
+    single malformed message can never end the stdio loop or an HTTP handler thread without an answer."""
+    try:
+        return handle_standalone_rpc(req)
+    except Exception as e:
+        _append_event(f"rpc_failed:{type(e).__name__}")
+        if "id" not in req or str(req.get("method", "")).startswith("notifications/"):
+            return None
+        return {"jsonrpc": "2.0", "id": req.get("id"),
+                "error": {"code": -32603, "message": sanitize_free_text(f"Internal error: {type(e).__name__}: {e}", MAX_LOG_LINE_LEN)}}
 
 
 # ---------------------------------------------------------------------------
@@ -2260,7 +2322,7 @@ def _make_http_handler(session_id: str, local_token: Optional[str] = None):
                 if not isinstance(req, dict):
                     self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid JSON-RPC request"}}, extra)
                     return
-                resp = handle_standalone_rpc(req)
+                resp = dispatch_standalone_rpc(req)
                 if resp is None:
                     self.send_response(202)
                     self.send_header("Mcp-Session-Id", session_id)
@@ -2406,7 +2468,7 @@ def serve_stdio() -> int:
             sys.stdout.flush()
             continue
 
-        resp = handle_standalone_rpc(req)
+        resp = dispatch_standalone_rpc(req)
         if resp is not None:
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()
@@ -2884,6 +2946,58 @@ def run_self_test() -> int:
                    and authorize_bearer(False, "remote-secret-token", agent_token, "remote-secret-token")
                    and authorize_bearer(True, "remote-secret-token", agent_token, "remote-secret-token"),
                    "Non-loopback requests need agent_remote_token; the per-install token is not accepted remotely")
+            # Malformed arguments and params return errors instead of ending the stdio server.
+            cfg_before_bad_args = (td_path / "config.json").read_text(encoding="utf-8")
+            bad_arg_calls = [
+                ("presence_events", {"limit": "x"}, "limit"),
+                ("presence_events", {"limit": [1]}, "limit"),
+                ("presence_pause", {"action": "pause", "duration_minutes": "soon"}, "duration_minutes"),
+                ("presence_thresholds", {"action": "set", "lock_rssi_dbm": "loud"}, "lock_rssi_dbm"),
+                ("presence_thresholds", {"action": "set", "cooldown_sec": "nan"}, "cooldown_sec"),
+                ("presence_thresholds", {"action": "set", "absent_lock_sec": True}, "absent_lock_sec"),
+                ("presence_peers", {"action": "upsert", "id": "p-bad", "node_id": "two"}, "node_id"),
+                ("presence_verify_packet", {"packet_hex": "00" * 15, "now_epoch_sec": "noon"}, "now_epoch_sec"),
+                ("presence_verify_packet", {"packet_hex": "00" * 15, "max_bucket_skew": {}}, "max_bucket_skew"),
+            ]
+            bad_args_ok = True
+            for tname, targs, field in bad_arg_calls:
+                ok_bad, res_bad = execute_standalone_tool(tname, targs)
+                if ok_bad or res_bad.get("error") != "invalid_argument" or res_bad.get("field") != field:
+                    bad_args_ok = False
+            expect(bad_args_ok and (td_path / "config.json").read_text(encoding="utf-8") == cfg_before_bad_args
+                   and _num_arg({"v": "-80"}, "v", None) == -80.0 and _int_arg({"v": 12.0}, "v", None) == 12,
+                   "Non-numeric tool arguments return invalid_argument and change nothing (numeric strings still parse)")
+            r_list_params = dispatch_standalone_rpc({"jsonrpc": "2.0", "id": 61, "method": "tools/call", "params": ["presence_status"]}) or {}
+            saved_prompt_bodies = PROMPT_BODIES
+            try:
+                globals()["PROMPT_BODIES"] = None  # forces an unexpected exception inside the handler
+                r_internal = dispatch_standalone_rpc({"jsonrpc": "2.0", "id": 62, "method": "prompts/get", "params": {"name": "x"}}) or {}
+                r_internal_note = dispatch_standalone_rpc({"jsonrpc": "2.0", "method": "prompts/get", "params": {"name": "x"}})
+            finally:
+                globals()["PROMPT_BODIES"] = saved_prompt_bodies
+            expect(r_list_params.get("id") == 61 and r_list_params.get("error", {}).get("code") == -32602
+                   and r_internal.get("id") == 62 and r_internal.get("error", {}).get("code") == -32603 and r_internal_note is None,
+                   "Non-object params answer -32602 and an unexpected handler exception answers -32603 with the request id")
+            saved_stdin, saved_stdout = sys.stdin, sys.stdout
+            stdio_out = io.StringIO()
+            try:
+                sys.stdin = io.StringIO("\n".join([
+                    json.dumps({"jsonrpc": "2.0", "id": 63, "method": "initialize", "params": [1, 2]}),
+                    json.dumps({"jsonrpc": "2.0", "id": 64, "method": "tools/call", "params": {"name": "presence_events", "arguments": {"limit": "x"}}}),
+                    json.dumps({"jsonrpc": "2.0", "id": 65, "method": "ping"}),
+                ]) + "\n")
+                sys.stdout = stdio_out
+                stdio_rc = serve_stdio()
+            finally:
+                sys.stdin, sys.stdout = saved_stdin, saved_stdout
+            stdio_replies = [json.loads(x) for x in stdio_out.getvalue().splitlines() if x.strip()]
+            expect(stdio_rc == 0 and [r.get("id") for r in stdio_replies] == [63, 64, 65]
+                   and stdio_replies[0].get("error", {}).get("code") == -32602
+                   and stdio_replies[1].get("result", {}).get("isError") is True
+                   and stdio_replies[1].get("result", {}).get("structuredContent", {}).get("error") == "invalid_argument"
+                   and stdio_replies[2].get("result") == {},
+                   "stdio server answers malformed params and arguments and keeps serving the next message")
+
             # Daemon port: DESK_PRESENCE_MCP_PORT, then a fresh status.json mcp_port, then agent_mcp_port, then 18431.
             saved_port_env = {k: os.environ.get(k) for k in ("DESK_PRESENCE_MCP_PORT", "DESK_PRESENCE_URL")}
             try:
