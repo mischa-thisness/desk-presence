@@ -3161,6 +3161,39 @@ func runSelfTest() -> Int32 {
         let (csrfCode, _) = httpCall(method: "GET", path: "/api/v1/status", origin: "https://evil.example")
         expect(csrfCode == 403, "Browser Origin header rejected with 403 (CSRF protection)")
 
+        // SSE back-pressure: a subscriber that never reads must not block the broadcaster (bleQueue in the
+        // daemon), and is dropped once its bounded backlog overflows.
+        let sseFD: Int32 = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        var sseSmallBuf: Int32 = 4096
+        setsockopt(sseFD, SOL_SOCKET, SO_RCVBUF, &sseSmallBuf, socklen_t(MemoryLayout<Int32>.size))
+        var sseNoSigPipe: Int32 = 1
+        setsockopt(sseFD, SOL_SOCKET, SO_NOSIGPIPE, &sseNoSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        var sseAddr = sockaddr_in()
+        sseAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        sseAddr.sin_family = sa_family_t(AF_INET)
+        sseAddr.sin_port = srv.boundPort.bigEndian
+        sseAddr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let sseConnected: Bool = withUnsafePointer(to: &sseAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(sseFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+            }
+        }
+        let sseReq = Array("GET /api/v1/events HTTP/1.1\r\nHost: 127.0.0.1:\(srv.boundPort)\r\nAuthorization: Bearer \(testToken)\r\n\r\n".utf8)
+        let sseReqSent: Bool = sseConnected && Darwin.send(sseFD, sseReq, sseReq.count, 0) == sseReq.count
+        var sseWait = Date().addingTimeInterval(3.0)
+        while sseReqSent && srv.sseClientCount == 0 && Date() < sseWait { usleep(10_000) }
+        let sseSubscribed: Bool = srv.sseClientCount == 1
+        let ssePayload: String = "{\"pad\":\"" + String(repeating: "x", count: 32_768) + "\"}"
+        let sseBroadcastStart = Date()
+        for _ in 0..<1024 { srv.broadcastSseEvent(event: "status", jsonString: ssePayload) }
+        let sseBroadcastSeconds: Double = Date().timeIntervalSince(sseBroadcastStart)
+        sseWait = Date().addingTimeInterval(5.0)
+        while srv.sseClientCount > 0 && Date() < sseWait { usleep(10_000) }
+        let sseDropped: Bool = srv.sseClientCount == 0
+        if sseFD >= 0 { Darwin.close(sseFD) }
+        expect(sseSubscribed && sseBroadcastSeconds < 1.0 && sseDropped,
+               "SSE broadcast never blocks on a stalled subscriber (\(String(format: "%.3f", sseBroadcastSeconds)) s for 1024 frames) and the subscriber is dropped on backlog overflow")
+
         let hp: UInt16 = srv.boundPort
         let goodHosts: [String] = ["127.0.0.1:\(hp)", "localhost:\(hp)", "LOCALHOST:\(hp)", "[::1]:\(hp)", "192.0.2.10:\(hp)"]
         let badHosts: [String] = ["", "attacker.example:\(hp)", "127.0.0.1.attacker.example:\(hp)", "localhost.:\(hp)", "app.localhost:\(hp)",

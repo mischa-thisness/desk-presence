@@ -26,8 +26,123 @@ protocol DeskPresenceAgentBackend: AnyObject {
     func buildDiagnosticsDict(includeLogs: Bool) -> [String: Any]
 }
 
+/// One live SSE subscriber. The broadcaster only appends frames to a bounded backlog; the bytes are written from
+/// the client's own serial queue on a non-blocking socket. A peer that stops reading therefore never stalls the
+/// caller (writeStatus runs on the BLE state-machine queue): once its backlog exceeds `maxBacklogBytes`, or its
+/// socket accepts nothing for `stallTimeout` seconds, it is dropped.
+final class DeskPresenceSseClient: @unchecked Sendable {
+    static let maxBacklogBytes = 262_144
+    static let stallTimeout: TimeInterval = 10.0
+
+    let fd: Int32
+    private let queue: DispatchQueue
+    private let lock = NSLock()
+    private var frames: [Data] = []
+    private var pendingBytes = 0
+    private var draining = false
+    private var closed = false
+    private let onDead: (DeskPresenceSseClient) -> Void
+
+    init(fd: Int32, onDead: @escaping (DeskPresenceSseClient) -> Void) {
+        self.fd = fd
+        self.onDead = onDead
+        self.queue = DispatchQueue(label: "us.thisness.deskpresence.mcp.sse.\(fd)", qos: .utility)
+    }
+
+    var isClosed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return closed
+    }
+
+    /// Queues a frame without touching the socket. Returns false when the client is closed or its backlog would
+    /// exceed `maxBacklogBytes`; the caller then drops it.
+    func enqueue(_ frame: Data) -> Bool {
+        lock.lock()
+        if closed || pendingBytes + frame.count > Self.maxBacklogBytes {
+            lock.unlock()
+            return false
+        }
+        frames.append(frame)
+        pendingBytes += frame.count
+        let startDrain = !draining
+        draining = true
+        lock.unlock()
+        if startDrain {
+            queue.async { self.drain() }
+        }
+        return true
+    }
+
+    private func drain() {
+        while true {
+            lock.lock()
+            if closed || frames.isEmpty {
+                draining = false
+                lock.unlock()
+                return
+            }
+            let frame = frames.removeFirst()
+            lock.unlock()
+
+            let ok = writeNonBlocking(frame)
+
+            lock.lock()
+            pendingBytes = max(0, pendingBytes - frame.count)
+            lock.unlock()
+            if !ok {
+                onDead(self)
+                return
+            }
+        }
+    }
+
+    private func writeNonBlocking(_ data: Data) -> Bool {
+        return data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return true }
+            var sent = 0
+            var deadline = Date().addingTimeInterval(Self.stallTimeout)
+            while sent < data.count {
+                if isClosed { return false }
+                let n = Darwin.send(fd, base.advanced(by: sent), data.count - sent, 0)
+                if n > 0 {
+                    sent += n
+                    deadline = Date().addingTimeInterval(Self.stallTimeout)
+                    continue
+                }
+                let err = errno
+                guard n < 0, err == EAGAIN || err == EWOULDBLOCK || err == EINTR else { return false }
+                if Date() >= deadline { return false }
+                var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                _ = Darwin.poll(&pfd, 1, 250)
+            }
+            return true
+        }
+    }
+
+    /// Idempotent. Shuts the socket down at once (a drain blocked in poll wakes up and fails) and closes the
+    /// descriptor on the client's own queue, after any drain in progress, so the fd number is never reused
+    /// while a write on it is still running.
+    func shutdownAndClose() {
+        lock.lock()
+        if closed {
+            lock.unlock()
+            return
+        }
+        closed = true
+        frames.removeAll()
+        pendingBytes = 0
+        lock.unlock()
+        Darwin.shutdown(fd, SHUT_RDWR)
+        let cfd = fd
+        queue.async { Darwin.close(cfd) }
+    }
+}
+
 final class DeskPresenceAgentServer: @unchecked Sendable {
     static let serverVersion = "1.2.0"
+    static let maxSseClients = 16
+    static let sseKeepaliveSeconds = 20
     static let defaultPort: UInt16 = 18431
     static let maxRequestBytes = 262_144
     static let supportedProtocols: Set<String> = [
@@ -38,8 +153,11 @@ final class DeskPresenceAgentServer: @unchecked Sendable {
     private let sessionId = "deskpresence-mac-" + UUID().uuidString.prefix(12).lowercased()
     private let acceptQueue = DispatchQueue(label: "us.thisness.deskpresence.mcp.accept", qos: .utility)
     private let clientQueue = DispatchQueue(label: "us.thisness.deskpresence.mcp.client", qos: .utility, attributes: .concurrent)
+    // SSE fan-out and keepalives run here, never on the caller's queue (writeStatus calls in from bleQueue).
+    private let sseQueue = DispatchQueue(label: "us.thisness.deskpresence.mcp.sse", qos: .utility)
     private let sseLock = NSLock()
-    private var sseClients: [Int32] = []
+    private var sseClients: [DeskPresenceSseClient] = []
+    private var sseKeepaliveTimer: DispatchSourceTimer? = nil
     private var listenFD: Int32 = -1
     private var running = false
     private(set) var boundPort: UInt16 = 0
@@ -50,6 +168,11 @@ final class DeskPresenceAgentServer: @unchecked Sendable {
     private var tokenReloadedAt: Date = .distantPast
 
     var isListening: Bool { running && listenFD >= 0 }
+    var sseClientCount: Int {
+        sseLock.lock()
+        defer { sseLock.unlock() }
+        return sseClients.count
+    }
     var hasLocalToken: Bool { !currentLocalToken(reload: false).isEmpty }
 
     init(backend: DeskPresenceAgentBackend) {
@@ -273,6 +396,16 @@ final class DeskPresenceAgentServer: @unchecked Sendable {
         listenFD = fd
         running = true
 
+        // Parity with AgentServer.cs: a comment frame every 20 s finds dead peers that never read or close.
+        let keepalive = DispatchSource.makeTimerSource(queue: sseQueue)
+        let interval = DispatchTimeInterval.seconds(Self.sseKeepaliveSeconds)
+        keepalive.schedule(deadline: .now() + interval, repeating: interval)
+        keepalive.setEventHandler { [weak self] in
+            self?.fanOutSse(frame: Data(": keepalive\n\n".utf8))
+        }
+        sseKeepaliveTimer = keepalive
+        keepalive.resume()
+
         acceptQueue.async { [weak self] in
             self?.acceptLoop()
         }
@@ -286,36 +419,41 @@ final class DeskPresenceAgentServer: @unchecked Sendable {
             Darwin.close(listenFD)
             listenFD = -1
         }
+        sseKeepaliveTimer?.cancel()
+        sseKeepaliveTimer = nil
         sseLock.lock()
         let clients = sseClients
         sseClients.removeAll()
         sseLock.unlock()
-        for cfd in clients {
-            Darwin.shutdown(cfd, SHUT_RDWR)
-            Darwin.close(cfd)
+        for client in clients {
+            client.shutdownAndClose()
         }
     }
 
+    /// Never blocks and never does socket I/O on the caller's queue: the frame is built and handed to each
+    /// client's bounded backlog on `sseQueue`, and clients that cannot keep up are dropped.
     func broadcastSseEvent(event: String, jsonString: String) {
+        guard sseClientCount > 0 else { return }
+        sseQueue.async { [weak self] in
+            let cleaned = jsonString.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: " ")
+            self?.fanOutSse(frame: Data("event: \(event)\ndata: \(cleaned)\n\n".utf8))
+        }
+    }
+
+    private func fanOutSse(frame: Data) {
         sseLock.lock()
         let clients = sseClients
         sseLock.unlock()
-        guard !clients.isEmpty else { return }
+        for client in clients where !client.enqueue(frame) {
+            dropSseClient(client)
+        }
+    }
 
-        let cleaned = jsonString.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: " ")
-        let frame = Data("event: \(event)\ndata: \(cleaned)\n\n".utf8)
-        var dead: [Int32] = []
-        for cfd in clients {
-            if !Self.writeAll(fd: cfd, data: frame) {
-                dead.append(cfd)
-            }
-        }
-        if !dead.isEmpty {
-            sseLock.lock()
-            sseClients.removeAll { dead.contains($0) }
-            sseLock.unlock()
-            for cfd in dead { Darwin.close(cfd) }
-        }
+    private func dropSseClient(_ client: DeskPresenceSseClient) {
+        sseLock.lock()
+        sseClients.removeAll { $0 === client }
+        sseLock.unlock()
+        client.shutdownAndClose()
     }
 
     private func acceptLoop() {
@@ -490,7 +628,7 @@ final class DeskPresenceAgentServer: @unchecked Sendable {
                 return
             }
             sseLock.lock()
-            let tooMany = sseClients.count >= 16
+            let tooMany = sseClients.count >= Self.maxSseClients
             sseLock.unlock()
             if tooMany {
                 sendJson(fd: fd, status: 503, obj: ["ok": false, "error": "too_many_sse_clients"])
@@ -509,9 +647,17 @@ final class DeskPresenceAgentServer: @unchecked Sendable {
             let initFrame = Data("event: status\ndata: \(initial)\n\n".utf8)
             guard Self.writeAll(fd: fd, data: initFrame) else { return }
 
+            // From here on every write goes through the client's backlog on a non-blocking socket.
+            let flags = fcntl(fd, F_GETFL)
+            guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) >= 0 else { return }
+            let client = DeskPresenceSseClient(fd: fd) { [weak self] dead in
+                self?.dropSseClient(dead)
+            }
             sseLock.lock()
-            sseClients.append(fd)
+            let accepted = running && sseClients.count < Self.maxSseClients
+            if accepted { sseClients.append(client) }
             sseLock.unlock()
+            guard accepted else { return }
             keepOpenForSSE = true
             return
         }
