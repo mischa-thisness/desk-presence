@@ -1236,8 +1236,10 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         if srv.start(port: mcpPort, bindLoopbackOnly: !bindAll) {
             agentServer = srv
             appendEventLog("agent_mcp_started endpoint=http://127.0.0.1:\(srv.boundPort)/mcp enabled=\(config.agentMcpEnabled)")
+            if bindAll { logRemoteBindWarning() }
         } else {
-            appendEventLog("agent_mcp_start_failed port=\(mcpPort)")
+            appendEventLog("agent_mcp_start_failed port=\(mcpPort): port unavailable; the agent API stays off (no fallback port), retrying every 10s")
+            retryAgentServerStart(srv, port: mcpPort, bindAll: bindAll, attempt: 2)
         }
 
         if sm.sleepModeActive {
@@ -1885,6 +1887,27 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             try? fh.close()
         } else {
             try? data.write(to: URL(fileURLWithPath: logPath), options: .atomic)
+        }
+    }
+
+    private func logRemoteBindWarning() {
+        appendEventLog("agent_mcp_remote_bind: listening on all interfaces over plain HTTP (agent_remote_token required); use only on a trusted or encrypted network")
+    }
+
+    /// The agent port is never swapped for another one, so a port that is still held (a previous instance on its
+    /// way out, or another program) is retried every 10 s for about five minutes before giving up.
+    private func retryAgentServerStart(_ srv: DeskPresenceAgentServer, port: UInt16, bindAll: Bool, attempt: Int) {
+        bleQueue.asyncAfter(deadline: .now() + 10.0) { [weak self] in
+            guard let self = self, self.agentServer == nil else { return }
+            if srv.start(port: port, bindLoopbackOnly: !bindAll) {
+                self.agentServer = srv
+                self.appendEventLog("agent_mcp_started endpoint=http://127.0.0.1:\(srv.boundPort)/mcp enabled=\(self.config.agentMcpEnabled) attempt=\(attempt)")
+                if bindAll { self.logRemoteBindWarning() }
+            } else if attempt < 31 {
+                self.retryAgentServerStart(srv, port: port, bindAll: bindAll, attempt: attempt + 1)
+            } else {
+                self.appendEventLog("agent_mcp_start_gave_up port=\(port): the agent API stays off until the daemon restarts")
+            }
         }
     }
 
@@ -3065,6 +3088,11 @@ func runSelfTest() -> Int32 {
         let started = srv.start(port: 0, bindLoopbackOnly: true)
         defer { srv.stop() }
         expect(started && srv.boundPort > 0, "Embedded DeskPresenceAgentServer bound loopback ephemeral port (\(srv.boundPort))")
+        let busySrv = DeskPresenceAgentServer(backend: testDaemon)
+        let busyStarted: Bool = busySrv.start(port: srv.boundPort, bindLoopbackOnly: true)
+        expect(!busyStarted && !busySrv.isListening && busySrv.boundPort == 0,
+               "A busy agent port is never shared and never swapped for a fallback port")
+        busySrv.stop()
 
         func httpCall(method: String, path: String, body: String? = nil, origin: String? = nil, bearer: String? = nil, anonymous: Bool = false) -> (Int, String) {
             var req = URLRequest(url: URL(string: "http://127.0.0.1:\(srv.boundPort)\(path)")!)

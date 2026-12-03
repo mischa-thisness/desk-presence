@@ -1459,8 +1459,9 @@ public static class Program
             lock (Sync) { _agentLocalToken = agentToken; }
             if (agentToken.Length == 0)
                 AppendEventLog("agent_token_unavailable: local MCP/REST clients will be rejected until agent_token can be written");
-            _agentServer.Start(bindLoopbackOnly: !bindAll);
-            AppendEventLog($"agent_mcp_started endpoint=http://127.0.0.1:{_agentServer.Port}/mcp enabled={_config.AgentMcpEnabled}");
+            var agentServer = _agentServer;
+            if (!TryStartAgentServer(agentServer, bindAll, attempt: 1))
+                _ = Task.Run(() => RetryAgentServerStartAsync(agentServer, bindAll));
         }
         catch (Exception ex)
         {
@@ -2029,6 +2030,23 @@ public static class Program
             using var srv = new AgentServer(preferredPort: 0);
             srv.Start(bindLoopbackOnly: true);
             Expect(srv.Port > 0, $"Embedded AgentServer bound loopback ephemeral port ({srv.Port})");
+
+            using (var second = new AgentServer(preferredPort: srv.Port))
+            {
+                bool secondRefused = false;
+                try { second.Start(bindLoopbackOnly: true); }
+                catch (InvalidOperationException) { secondRefused = true; }
+                bool reuseRefused = false;
+                using (var squat = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.InterNetwork,
+                           System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp))
+                {
+                    squat.SetSocketOption(System.Net.Sockets.SocketOptionLevel.Socket, System.Net.Sockets.SocketOptionName.ReuseAddress, true);
+                    try { squat.Bind(new IPEndPoint(IPAddress.Loopback, srv.Port)); }
+                    catch (System.Net.Sockets.SocketException) { reuseRefused = true; }
+                }
+                Expect(secondRefused && !second.IsListening && second.Port == srv.Port && reuseRefused,
+                    "A busy agent port is never shared (SO_EXCLUSIVEADDRUSE) and never swapped for a fallback port");
+            }
 
             string baseUrl = $"http://127.0.0.1:{srv.Port}";
 
@@ -3642,6 +3660,41 @@ public static class Program
         }
         if (sb.Length > 0 && char.IsHighSurrogate(sb[^1])) sb.Length--;
         return sb.ToString().Trim();
+    }
+
+    private const int AgentServerStartAttempts = 31;
+    private static readonly TimeSpan AgentServerRetryDelay = TimeSpan.FromSeconds(10);
+
+    private static bool TryStartAgentServer(AgentServer srv, bool bindAll, int attempt)
+    {
+        try
+        {
+            srv.Start(bindLoopbackOnly: !bindAll);
+        }
+        catch (Exception ex)
+        {
+            if (attempt == 1) AppendEventLog($"agent_mcp_start_error:{ex.Message}; retrying every {AgentServerRetryDelay.TotalSeconds:0}s");
+            return false;
+        }
+        AppendEventLog($"agent_mcp_started endpoint=http://127.0.0.1:{srv.Port}/mcp enabled={_config.AgentMcpEnabled}"
+                       + (attempt > 1 ? $" attempt={attempt}" : ""));
+        if (bindAll)
+            AppendEventLog("agent_mcp_remote_bind: listening on all interfaces over plain HTTP (agent_remote_token required); use only on a trusted or encrypted network");
+        return true;
+    }
+
+    /// <summary>
+    /// The agent port is never swapped for another one, so a port that is still held (a previous instance whose
+    /// connections are in TIME_WAIT, or another program) is retried for about five minutes before giving up.
+    /// </summary>
+    private static async Task RetryAgentServerStartAsync(AgentServer srv, bool bindAll)
+    {
+        for (int attempt = 2; attempt <= AgentServerStartAttempts; attempt++)
+        {
+            await Task.Delay(AgentServerRetryDelay).ConfigureAwait(false);
+            if (TryStartAgentServer(srv, bindAll, attempt)) return;
+        }
+        AppendEventLog($"agent_mcp_start_gave_up port={srv.Port}: the agent API stays off until the daemon restarts");
     }
 
     internal static int GetEffectiveMcpPort()

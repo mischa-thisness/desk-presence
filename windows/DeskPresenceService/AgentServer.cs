@@ -64,27 +64,33 @@ public sealed class AgentServer : IDisposable
     public void Start(bool bindLoopbackOnly = true)
     {
         if (_listener != null) return;
-        _cts = new CancellationTokenSource();
 
         // Bind strictly to loopback unless remote token auth is explicitly configured & requested.
         IPAddress bindAddr = bindLoopbackOnly ? IPAddress.Loopback : IPAddress.Any;
+        var listener = new TcpListener(bindAddr, _port)
+        {
+            // SO_EXCLUSIVEADDRUSE, never SO_REUSEADDR: on Windows SO_REUSEADDR lets a second socket bind a port that
+            // is already in use, so another process (or a second daemon) could share or take over this one.
+            ExclusiveAddressUse = true
+        };
         try
         {
-            _listener = new TcpListener(bindAddr, _port);
-            _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-            _listener.Start(32);
-            _port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            listener.Start(32);
         }
-        catch
+        catch (SocketException ex)
         {
-            if (_port == 0) throw;
-            // Fallback to ephemeral loopback port if preferred port is occupied.
-            _listener = new TcpListener(IPAddress.Loopback, 0);
-            _listener.Start(32);
-            _port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            try { listener.Stop(); } catch { }
+            // Fail closed: there is deliberately no fallback to another port. Clients target the configured port,
+            // so whoever holds it would otherwise answer them (and collect their token) in the daemon's place.
+            throw new InvalidOperationException(
+                $"port {_port} on {bindAddr} is unavailable ({ex.SocketErrorCode}); the agent API stays off, no fallback port is used", ex);
         }
 
-        _ = Task.Run(() => AcceptLoopAsync(_cts.Token));
+        var cts = new CancellationTokenSource();
+        _listener = listener;
+        _cts = cts;
+        _port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        _ = Task.Run(() => AcceptLoopAsync(cts.Token));
     }
 
     public void Dispose()

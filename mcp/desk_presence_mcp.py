@@ -301,6 +301,21 @@ def _is_loopback_url(url: str) -> bool:
     return host in ("127.0.0.1", "localhost", "::1")
 
 
+def _token_transport_allowed(url: str) -> bool:
+    """A bearer token may cross the network in clear text only to loopback. A remote daemon has to be reached over
+    https:// (a TLS reverse proxy) or an SSH tunnel to 127.0.0.1, unless DESK_PRESENCE_ALLOW_INSECURE_REMOTE=1 states
+    that the network itself is already encrypted (for example a WireGuard/Tailscale link)."""
+    if _is_loopback_url(url):
+        return True
+    try:
+        scheme = urllib.parse.urlsplit(url).scheme.lower()
+    except Exception:
+        return False
+    if scheme == "https":
+        return True
+    return os.environ.get("DESK_PRESENCE_ALLOW_INSECURE_REMOTE", "").strip() == "1"
+
+
 def resolved_remote_token(cfg: Optional[Dict[str, Any]] = None) -> str:
     env_tok = os.environ.get("DESK_PRESENCE_TOKEN", "").strip()
     if env_tok:
@@ -786,6 +801,24 @@ def desktop_mcp_base_url() -> str:
     return f"http://127.0.0.1:{effective_port()}"
 
 
+INSECURE_REMOTE_MESSAGE = (
+    "Refusing to send DESK_PRESENCE_TOKEN over plain HTTP to a non-loopback DESK_PRESENCE_URL. Use an https:// URL "
+    "(TLS reverse proxy), an SSH tunnel to 127.0.0.1, or set DESK_PRESENCE_ALLOW_INSECURE_REMOTE=1 only on a network "
+    "that is already encrypted."
+)
+
+
+def _insecure_remote_refusal(raw_line: str) -> Tuple[int, str]:
+    try:
+        req = json.loads(raw_line)
+    except Exception:
+        req = None
+    if isinstance(req, dict) and "id" not in req:
+        return 202, ""  # notification: nothing to answer
+    req_id = req.get("id") if isinstance(req, dict) else None
+    return 403, json.dumps({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32001, "message": INSECURE_REMOTE_MESSAGE}})
+
+
 def proxy_to_desktop_mcp(raw_line: str) -> Optional[Tuple[int, str]]:
     if os.environ.get("DESK_PRESENCE_STANDALONE", "").strip() == "1":
         return None
@@ -793,6 +826,8 @@ def proxy_to_desktop_mcp(raw_line: str) -> Optional[Tuple[int, str]]:
     # An explicit DESK_PRESENCE_TOKEN wins (remote daemons). Otherwise present the per-install token, but only
     # to a loopback daemon: it must never be sent to another host named by DESK_PRESENCE_URL.
     token = os.environ.get("DESK_PRESENCE_TOKEN", "").strip()
+    if token and not _token_transport_allowed(base_url):
+        return _insecure_remote_refusal(raw_line)
     if not token and _is_loopback_url(base_url):
         token = read_agent_token()
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
@@ -1659,7 +1694,16 @@ def handle_standalone_rpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    # On Windows SO_REUSEADDR lets a second socket bind a port that is already in use (so this server could share
+    # the daemon's port, or another process could share this one); SO_EXCLUSIVEADDRUSE is used there instead.
+    # On POSIX SO_REUSEADDR only skips TIME_WAIT and never lets two listeners share an address and port.
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self) -> None:
+        exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+        if os.name == "nt" and exclusive is not None:
+            self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+        super().server_bind()
 
 
 _UNAUTHORIZED_BODY = {
@@ -1956,7 +2000,13 @@ def serve_http(host: str, port: int) -> int:
         sys.stderr.write(f"Could not read or create {agent_token_path()}; refusing to serve an unauthenticated control plane.\n")
         return 2
     session_id = "deskpresence-py-" + secrets.token_hex(6)
-    srv = _ThreadingHTTPServer((host, port), _make_http_handler(session_id))
+    try:
+        srv = _ThreadingHTTPServer((host, port), _make_http_handler(session_id))
+    except OSError as e:
+        # Fail closed: never fall back to another port, clients would keep talking to whoever holds this one.
+        sys.stderr.write(f"Cannot listen on {host}:{port} ({e.strerror or e}); is the DeskPresence daemon already running? "
+                         "No fallback port is used.\n")
+        return 2
     actual_port = srv.server_address[1]
     sys.stderr.write(f"DeskPresence MCP/REST/SSE server listening on http://{host}:{actual_port}/mcp\n")
     sys.stderr.write(f"Every request must send 'Authorization: Bearer <token>' with the token stored in {agent_token_path()}\n")
@@ -2403,7 +2453,8 @@ def run_self_test() -> int:
 
             capture = _ThreadingHTTPServer(("127.0.0.1", 0), _CaptureHandler)
             threading.Thread(target=capture.serve_forever, daemon=True).start()
-            saved_proxy_env = {k: os.environ.get(k) for k in ("DESK_PRESENCE_URL", "DESK_PRESENCE_STANDALONE")}
+            saved_proxy_env = {k: os.environ.get(k) for k in ("DESK_PRESENCE_URL", "DESK_PRESENCE_STANDALONE", "DESK_PRESENCE_TOKEN",
+                                                              "DESK_PRESENCE_ALLOW_INSECURE_REMOTE")}
             try:
                 os.environ.pop("DESK_PRESENCE_STANDALONE", None)
                 ping = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"})
@@ -2417,6 +2468,20 @@ def run_self_test() -> int:
                 expect(not _is_loopback_url("http://192.0.2.10:18431") and not _is_loopback_url("http://127.0.0.1.example.com:18431")
                        and _is_loopback_url("http://localhost:18431") and _is_loopback_url("http://[::1]:18431/mcp"),
                        "stdio proxy never offers the per-install token to a non-loopback DESK_PRESENCE_URL")
+                # An explicit DESK_PRESENCE_TOKEN is not sent in clear text to another host (no request is made at all).
+                os.environ["DESK_PRESENCE_TOKEN"] = "remote-secret-token"
+                os.environ.pop("DESK_PRESENCE_ALLOW_INSECURE_REMOTE", None)
+                os.environ["DESK_PRESENCE_URL"] = "http://192.0.2.10:18431"
+                refused = proxy_to_desktop_mcp(ping)
+                refused_note = proxy_to_desktop_mcp(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+                expect(refused is not None and refused[0] == 403 and "DESK_PRESENCE_ALLOW_INSECURE_REMOTE" in refused[1]
+                       and json.loads(refused[1]).get("id") == 1 and refused_note == (202, "")
+                       and _token_transport_allowed("https://desk.example:8443") and _token_transport_allowed("http://127.0.0.1:18431")
+                       and not _token_transport_allowed("http://192.0.2.10:18431"),
+                       "stdio proxy refuses to send DESK_PRESENCE_TOKEN over plain HTTP to a non-loopback host")
+                os.environ["DESK_PRESENCE_ALLOW_INSECURE_REMOTE"] = "1"
+                expect(_token_transport_allowed("http://192.0.2.10:18431"),
+                       "DESK_PRESENCE_ALLOW_INSECURE_REMOTE=1 explicitly allows plain HTTP on an already encrypted network")
             finally:
                 for k, v in saved_proxy_env.items():
                     if v is None:
@@ -2491,6 +2556,13 @@ def run_self_test() -> int:
                 except urllib.error.HTTPError as e:
                     csrf_code = e.code
                 expect(csrf_code == 403, "HTTP rejects browser Origin header with 403")
+
+                second_bind_refused = False
+                try:
+                    _ThreadingHTTPServer(("127.0.0.1", port), _make_http_handler(session_id)).server_close()
+                except OSError:
+                    second_bind_refused = True
+                expect(second_bind_refused, "A second server cannot bind the busy port (no SO_REUSEADDR sharing on Windows)")
 
                 good_hosts = [f"127.0.0.1:{port}", f"localhost:{port}", f"LOCALHOST:{port}", f"[::1]:{port}", f"192.0.2.10:{port}"]
                 bad_hosts = [None, "", f"attacker.example:{port}", f"127.0.0.1.attacker.example:{port}", f"localhost.:{port}",

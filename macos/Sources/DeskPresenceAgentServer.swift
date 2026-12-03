@@ -231,6 +231,8 @@ final class DeskPresenceAgentServer: @unchecked Sendable {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
 
+        // On BSD sockets SO_REUSEADDR only lets a restarted daemon bind past TIME_WAIT connections; it does not let
+        // a second listener share the same address and port (that would need SO_REUSEPORT, which is never set).
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
 
@@ -248,11 +250,11 @@ final class DeskPresenceAgentServer: @unchecked Sendable {
             return res == 0
         }
 
+        // Fail closed: there is deliberately no fallback to another port. Clients target the configured port, so
+        // whoever holds it would otherwise answer them (and collect their token) in the daemon's place.
         if !tryBind(targetPort: port, loopbackOnly: bindLoopbackOnly) {
-            if port == 0 || !tryBind(targetPort: 0, loopbackOnly: true) {
-                Darwin.close(fd)
-                return false
-            }
+            Darwin.close(fd)
+            return false
         }
 
         guard Darwin.listen(fd, 32) == 0 else {

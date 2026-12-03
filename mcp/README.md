@@ -8,7 +8,7 @@
 - **Live Server-Sent Events (SSE):** `GET http://127.0.0.1:18431/api/v1/events`
 - **Agent Discovery Manifest:** `GET http://127.0.0.1:18431/.well-known/agent.json`
 
-Override the port or auth token via environment variables `DESK_PRESENCE_MCP_PORT`, `DESK_PRESENCE_URL`, and `DESK_PRESENCE_TOKEN`.
+Override the port or auth token via environment variables `DESK_PRESENCE_MCP_PORT`, `DESK_PRESENCE_URL`, and `DESK_PRESENCE_TOKEN` (all variables are listed under [Environment Variables](../README.md#environment-variables)). The proxy sends `DESK_PRESENCE_TOKEN` to a non-loopback `DESK_PRESENCE_URL` only over `https://`, or over plain `http://` when `DESK_PRESENCE_ALLOW_INSECURE_REMOTE=1` is set; otherwise it answers with a JSON-RPC error and makes no request.
 
 ---
 
@@ -141,7 +141,8 @@ curl -N -H "$AUTH" http://127.0.0.1:18431/api/v1/events
 
 - **Loopback-Only Default (`127.0.0.1:18431`):** Rejects any browser `Origin:` header (`403 browser_origin_forbidden`) against CSRF, rejects any `Host:` other than `localhost:<port>` or an IP literal on the listening port (`403 host_not_allowed`) against DNS rebinding, and returns `Cache-Control: no-store`. Clients behind a reverse proxy must forward `Host: 127.0.0.1:<port>`.
 - **Per-Install Token on Every Route:** All routes (`/mcp`, `/api/v1/*`, SSE, `/openapi.json`, `/.well-known/agent.json`) require `Authorization: Bearer <contents of agent_token>` and answer `401` otherwise, loopback included. The token is never logged or returned by any tool, and the stdio proxy only sends it to a loopback daemon.
-- **Constant-Time Remote Auth:** Optional `"agent_remote_token"` in `config.json` (or `DESK_PRESENCE_TOKEN` env var) enforces constant-time `Authorization: Bearer <token>` on remote requests.
+- **Constant-Time Remote Auth:** Optional `"agent_remote_token"` in `config.json` (or `DESK_PRESENCE_TOKEN` env var) enforces constant-time `Authorization: Bearer <token>` on remote requests. Remote mode is plain HTTP without TLS, so the token is visible to anyone on that network: prefer an SSH tunnel to `127.0.0.1:18431` or a TLS reverse proxy, and see `SECURITY.md`.
+- **No Port Fallback:** When port `18431` (or `agent_mcp_port`) is taken, the servers never move to another port; the agent API stays off and the daemons retry for about five minutes. `--http` exits with status `2`.
 - **Master Kill Switch (`agent_mcp_enabled`, default `true`):** Set `"agent_mcp_enabled": false` in `~/.config/desk-presence/config.json` to immediately return `503` on `/mcp` and `/api/v1/*`. The stdio fallback honours it too: `tools/call` and `resources/read` answer with the JSON-RPC error `agent_mcp_disabled`.
 - **Gated Unlock (`agent_allow_unlock`, default `false`):** `presence_power_action(action="unlock")` is blocked by default unless you opt in by editing `"agent_allow_unlock": true` into `config.json` on disk AND the caller passes `"confirm": true` AND a fresh verified phone beacon is at unlock range (`phone_not_in_proximity` otherwise; `"agent_unlock_requires_proximity": false` on disk lifts only the last condition).
 - **File-Only Guardrails:** `agent_allow_unlock`, `agent_allow_lock`, `agent_mcp_enabled`, `agent_mcp_port`, `agent_unlock_requires_proximity`, `walk_back_auto_unlock_enabled`, `walk_back_require_phone_unlocked`, `walk_back_phone_unlocked_within_sec`, `sleep_mode_auto_unlock_on_wake` cannot be written through `presence_config` or `POST /api/v1/config` (`guardrail_file_only`). Only `node_name`, `enabled`, `walk_away_lock_enabled`, `walk_back_wake_enabled`, `sleep_mode_keep_ble_awake` and `sleep_mode_locks_screen` are writable there.

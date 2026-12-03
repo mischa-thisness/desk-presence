@@ -290,6 +290,22 @@ Both macOS and Windows daemons and `mcp/desk_presence_mcp.py` share a unified co
 | `agent_unlock_requires_proximity` | `true` | Agent unlock additionally needs a fresh verified phone beacon at unlock range; set `false` only if you really want unlock without the phone nearby |
 | `agent_remote_token` | `""` | Leave blank for loopback-only; set a strong secret to authorize remote `Bearer` clients |
 
+### Environment Variables
+
+| Variable | Used by | Purpose |
+|---|---|---|
+| `DESK_PRESENCE_CONFIG_DIR` | Windows, macOS, Python | Use another directory instead of `~/.config/desk-presence` (ignored by the elevated Windows task) |
+| `DESK_PRESENCE_STATE_DIR` | macOS, Python | Directory for state files such as `status.json` and `events.log` (default `~/.local/state/desk-presence` on macOS, the config directory elsewhere) |
+| `DESK_PRESENCE_MCP_PORT` | Windows, macOS, Python | Agent HTTP port instead of `agent_mcp_port` (ignored by the elevated Windows task) |
+| `DESK_PRESENCE_TOKEN` | Windows, macOS, Python | Remote bearer token instead of `agent_remote_token`; the stdio proxy also sends it to `DESK_PRESENCE_URL` (ignored by the elevated Windows task) |
+| `DESK_PRESENCE_BIND_ALL` | Windows, macOS | `1` listens on all interfaces when a remote token is set. **Plain HTTP, no TLS**: see `SECURITY.md` before using it (ignored by the elevated Windows task) |
+| `DESK_PRESENCE_URL` | Python stdio proxy | Daemon base URL (default `http://127.0.0.1:<port>`) |
+| `DESK_PRESENCE_ALLOW_INSECURE_REMOTE` | Python stdio proxy | `1` lets the proxy send `DESK_PRESENCE_TOKEN` over plain `http://` to a non-loopback `DESK_PRESENCE_URL`; only for links that are already encrypted (WireGuard/Tailscale). Without it such a URL must use `https://` or an SSH tunnel to `127.0.0.1` |
+| `DESK_PRESENCE_STANDALONE` | Python | `1` never proxies to the daemon and always uses the offline implementation |
+| `DESK_PRESENCE_DRY_RUN` | Python | `1` reports OS power actions instead of performing them (used by `--self-test`) |
+
+The agent port is never swapped for another one: if it is taken (by another program or a second daemon), the agent API stays off, `events.log` records `agent_mcp_start_error` (Windows) or `agent_mcp_start_failed` (macOS), and the daemon retries every 10 s for about five minutes.
+
 The per-install token that local clients present is not a `config.json` key: it lives in `~/.config/desk-presence/agent_token` (created automatically, owner-only). To rotate it, delete the file and restart the daemon, then update your HTTP client configs.
 
 If `config.json` stops parsing (a trailing comma, a missing quote), the daemons keep running on the last good config, log `config_parse_error` to `events.log`, report it under `issues` in `presence_diagnostics`, and refuse every save, so the file is never replaced by defaults. Mutating tools (`presence_pause`, `presence_thresholds`, `presence_peers`, `presence_config`) return `config_parse_error` until the file is fixed.
