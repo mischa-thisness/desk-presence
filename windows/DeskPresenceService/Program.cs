@@ -2555,10 +2555,57 @@ public static class Program
                    && legacyCp.Contains("usage=2") && legacyCp.Contains("session=1") && legacyCp.Contains("user=<redacted>"),
                 "cp.log lines from earlier builds are served with account names and SIDs masked");
 
-            var initBody = new StringContent("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-01-26"}}""", Encoding.UTF8, "application/json");
+            var initBody = new StringContent("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}""", Encoding.UTF8, "application/json");
             var initResp = http.PostAsync($"{baseUrl}/mcp", initBody).GetAwaiter().GetResult();
             string initTxt = initResp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
-            Expect((int)initResp.StatusCode == 200 && initTxt.Contains("\"2026-01-26\""), "POST /mcp initialize negotiates 2026-01-26");
+            Expect((int)initResp.StatusCode == 200 && initTxt.Contains("\"2025-11-25\""), "POST /mcp initialize negotiates 2025-11-25");
+            var unknownVerBody = new StringContent("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-01-26"}}""", Encoding.UTF8, "application/json");
+            string unknownVerTxt = http.PostAsync($"{baseUrl}/mcp", unknownVerBody).GetAwaiter().GetResult().Content.ReadAsStringAsync().GetAwaiter().GetResult();
+            Expect(unknownVerTxt.Contains("\"2025-11-25\"") && !unknownVerTxt.Contains("2026-01-26") && !manifestTxt.Contains("2026-01-26"),
+                "An unpublished MCP revision is neither advertised nor echoed; initialize falls back to 2025-11-25");
+
+            // HTTP edge cases: GET /mcp is 405 (no server-initiated SSE stream), chunked bodies are 411, HEAD on the
+            // SSE route returns headers only, and a client that never finishes its request is cut off.
+            var getMcp = http.GetAsync($"{baseUrl}/mcp").GetAwaiter().GetResult();
+            Expect((int)getMcp.StatusCode == 405 && getMcp.Content.Headers.Allow.Contains("POST"),
+                "GET /mcp answers 405 with Allow: POST, DELETE instead of a JSON 200");
+            var chunkedReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/mcp")
+            {
+                Content = new StringContent("""{"jsonrpc":"2.0","id":5,"method":"tools/list","params":{}}""", Encoding.UTF8, "application/json")
+            };
+            chunkedReq.Headers.TransferEncodingChunked = true;
+            var chunkedResp = http.SendAsync(chunkedReq).GetAwaiter().GetResult();
+            Expect((int)chunkedResp.StatusCode == 411 && chunkedResp.Content.ReadAsStringAsync().GetAwaiter().GetResult().Contains("length_required"),
+                "A Transfer-Encoding: chunked body is refused with 411 instead of being read as empty");
+            Expect(AgentServer.ParseBodyFraming("POST /mcp HTTP/1.1\r\nContent-Length: 12").Item1 == 0
+                   && AgentServer.ParseBodyFraming("POST /mcp HTTP/1.1\r\nContent-Length: 12").Item3 == 12
+                   && AgentServer.ParseBodyFraming("POST /mcp HTTP/1.1\r\nContent-Length: -1").Item1 == 400
+                   && AgentServer.ParseBodyFraming("POST /mcp HTTP/1.1\r\nContent-Length: 1x").Item1 == 400
+                   && AgentServer.ParseBodyFraming("POST /mcp HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6").Item1 == 400
+                   && AgentServer.ParseBodyFraming("POST /mcp HTTP/1.1\r\nContent-Length: 99999999999").Item1 == 400
+                   && AgentServer.ParseBodyFraming("POST /mcp HTTP/1.1\r\nContent-Length: 300000").Item1 == 413
+                   && AgentServer.ParseBodyFraming("POST /mcp HTTP/1.1\r\ntransfer-encoding: gzip").Item1 == 411
+                   && AgentServer.ParseBodyFraming("GET /mcp HTTP/1.1").Item1 == 0,
+                "Body framing: malformed or conflicting Content-Length is 400, oversize is 413, any Transfer-Encoding is 411");
+            var headEvents = http.SendAsync(new HttpRequestMessage(HttpMethod.Head, $"{baseUrl}/api/v1/events"),
+                HttpCompletionOption.ResponseHeadersRead).GetAwaiter().GetResult();
+            var headEventsBody = headEvents.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
+            Expect((int)headEvents.StatusCode == 200 && headEvents.Content.Headers.ContentType?.MediaType == "text/event-stream" && headEventsBody.Length == 0,
+                "HEAD /api/v1/events returns the stream headers without subscribing");
+            srv.RequestReadTimeoutMs = 400;
+            bool slowClientCut = false;
+            using (var slow = new System.Net.Sockets.TcpClient())
+            {
+                slow.Connect(IPAddress.Loopback, srv.Port);
+                var slowStream = slow.GetStream();
+                slowStream.Write(Encoding.ASCII.GetBytes("GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\n"));
+                var slowBuf = new byte[64];
+                var readTask = slowStream.ReadAsync(slowBuf, 0, slowBuf.Length);
+                try { slowClientCut = readTask.Wait(TimeSpan.FromSeconds(5)) && readTask.Result == 0; }
+                catch (AggregateException) { slowClientCut = true; }
+            }
+            srv.RequestReadTimeoutMs = AgentServer.DefaultRequestReadTimeoutMs;
+            Expect(slowClientCut, "A client that never finishes its request headers is disconnected by the read deadline");
 
             var toolsBody = new StringContent("""{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}""", Encoding.UTF8, "application/json");
             string toolsTxt = http.PostAsync($"{baseUrl}/mcp", toolsBody).GetAwaiter().GetResult().Content.ReadAsStringAsync().GetAwaiter().GetResult();

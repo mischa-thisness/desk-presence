@@ -54,7 +54,7 @@ from typing import Any, Dict, List, Optional, Tuple
 SERVER_VERSION = "1.2.0"
 DEFAULT_PORT = 18431
 MAX_REQUEST_BYTES = 262_144
-SUPPORTED_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"}
+SUPPORTED_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
 
 # Wire protocol constants (protocol/PROTOCOL.md). Senders emit v2 (node_id and flags encrypted);
 # receivers still verify v1 frames from senders that have not been updated yet.
@@ -1983,11 +1983,33 @@ def is_allowed_host_header(host_header: Optional[str], listen_port: int) -> bool
     return port == listen_port
 
 
+def body_framing(transfer_encodings: List[str], content_lengths: List[str]) -> Tuple[int, str, int]:
+    """Decides how a request body is framed (parity: AgentServer.ParseBodyFraming in C#, bodyFraming in Swift).
+
+    Bodies are read by Content-Length only: any Transfer-Encoding (chunked included) is 411 instead of being read
+    as an empty body, a malformed or conflicting Content-Length is 400, and one above the limit is 413.
+    Returns (0, "", length) when the body can be read.
+    """
+    if transfer_encodings:
+        return 411, "length_required", 0
+    length: Optional[int] = None
+    for raw in content_lengths:
+        v = raw.strip()
+        if not v or len(v) > 10 or not (v.isascii() and v.isdigit()) or (length is not None and int(v) != length):
+            return 400, "invalid_content_length", 0
+        length = int(v)
+    if length is not None and length > MAX_REQUEST_BYTES:
+        return 413, "payload_too_large", 0
+    return 0, "", length or 0
+
+
 def _make_http_handler(session_id: str, local_token: Optional[str] = None):
     """local_token pins the per-install token (tests); by default it is read from agent_token on every request,
     so a rotated file takes effect without a restart."""
     class DeskPresenceHTTPHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        # Socket timeout for every read and write, so an idle or stalled client cannot pin a handler thread.
+        timeout = 10
 
         def log_message(self, format: str, *args: Any) -> None:
             return
@@ -2027,15 +2049,30 @@ def _make_http_handler(session_id: str, local_token: Optional[str] = None):
             return True
 
         def _read_body(self) -> Optional[bytes]:
-            cl_hdr = self.headers.get("Content-Length", "0").strip()
-            try:
-                cl = int(cl_hdr)
-            except Exception:
-                cl = 0
-            if cl < 0 or cl > MAX_REQUEST_BYTES:
-                self._send_json(413, {"ok": False, "error": "payload_too_large"})
+            status, error, cl = body_framing(self.headers.get_all("Transfer-Encoding") or [],
+                                             self.headers.get_all("Content-Length") or [])
+            if status:
+                body: Dict[str, Any] = {"ok": False, "error": error}
+                if status == 411:
+                    body["hint"] = "Send the body with Content-Length; Transfer-Encoding is not supported."
+                self._send_json(status, body)
+                self._linger_close()
                 return None
             return self.rfile.read(cl) if cl > 0 else b""
+
+        def _linger_close(self) -> None:
+            """After answering before the body was read, half-close and drain briefly so the client receives the
+            response instead of a connection reset caused by closing a socket with unread data."""
+            self.close_connection = True
+            try:
+                self.wfile.flush()
+                self.connection.shutdown(socket.SHUT_WR)
+                self.connection.settimeout(1.0)
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline and self.connection.recv(4096):
+                    pass
+            except OSError:
+                pass
 
         def _server_port(self) -> int:
             return int(self.server.server_address[1])
@@ -2055,6 +2092,7 @@ def _make_http_handler(session_id: str, local_token: Optional[str] = None):
             self._send_json(404, {"ok": False, "error": "not_found"})
 
         def do_HEAD(self) -> None:
+            # Same routing as GET; _send_json omits the body and the SSE route answers with headers only.
             self.do_GET()
 
         def do_GET(self) -> None:
@@ -2077,15 +2115,10 @@ def _make_http_handler(session_id: str, local_token: Optional[str] = None):
                 return
 
             if route == "mcp":
-                self._send_json(200, {
-                    "name": "desk-presence",
-                    "version": SERVER_VERSION,
-                    "platform": current_platform(),
-                    "transport": "streamable-http",
-                    "endpoint": f"http://127.0.0.1:{port}/mcp",
-                    "events_sse": f"http://127.0.0.1:{port}/api/v1/events",
-                    "openapi": f"http://127.0.0.1:{port}/openapi.json",
-                }, extra_headers={"Mcp-Session-Id": session_id})
+                # Streamable HTTP: a GET opens the optional server-to-client SSE stream, which this server does not
+                # offer, so GET is 405 and clients carry on with POST only.
+                self._send_json(405, {"ok": False, "error": "method_not_allowed"},
+                                extra_headers={"Mcp-Session-Id": session_id, "Allow": "POST, DELETE"})
                 return
 
             if route == "api/v1/status":
@@ -2109,13 +2142,18 @@ def _make_http_handler(session_id: str, local_token: Optional[str] = None):
                 return
             if route == "api/v1/events":
                 once = qs.get("once", ["0"])[0] == "1"
+                head_only = self.command == "HEAD"
                 self.close_connection = True
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Cache-Control", "no-store, no-cache, no-transform")
                 self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("Connection", "close" if once else "keep-alive")
+                if head_only:
+                    self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close" if once or head_only else "keep-alive")
                 self.end_headers()
+                if head_only:
+                    return
                 try:
                     last_fp = ""
                     for tick in range(1 if once else 3600):
@@ -2353,8 +2391,17 @@ def run_self_test() -> int:
             }, indent=2), encoding="utf-8")
 
             # 1) MCP protocol handshake, ping, notifications, lists
-            r_init = handle_standalone_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2026-01-26"}}) or {}
-            expect(r_init.get("result", {}).get("protocolVersion") == "2026-01-26", "initialize negotiates 2026-01-26")
+            r_init = handle_standalone_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}}) or {}
+            expect(r_init.get("result", {}).get("protocolVersion") == "2025-11-25", "initialize negotiates 2025-11-25")
+            r_unknown = handle_standalone_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2026-01-26"}}) or {}
+            expect(r_unknown.get("result", {}).get("protocolVersion") == "2025-11-25" and "2026-01-26" not in SUPPORTED_PROTOCOLS,
+                   "An unpublished MCP revision is not advertised; initialize falls back to 2025-11-25")
+            expect(body_framing([], ["12"]) == (0, "", 12) and body_framing([], []) == (0, "", 0)
+                   and body_framing([], ["-1"])[0] == 400 and body_framing([], ["1x"])[0] == 400
+                   and body_framing([], ["5", "6"])[0] == 400 and body_framing([], ["7", "7"]) == (0, "", 7)
+                   and body_framing([], ["99999999999"])[0] == 400 and body_framing([], ["300000"])[0] == 413
+                   and body_framing(["chunked"], [])[0] == 411 and body_framing(["gzip"], ["5"])[0] == 411,
+                   "Body framing: malformed or conflicting Content-Length is 400, oversize is 413, any Transfer-Encoding is 411")
 
             r_notif = handle_standalone_rpc({"jsonrpc": "2.0", "method": "notifications/initialized"})
             expect(r_notif is None, "notifications/initialized returns no JSON-RPC reply")
@@ -2941,6 +2988,37 @@ def run_self_test() -> int:
                     expect(resp.status == 200 and resp.headers.get("Mcp-Session-Id") == session_id
                            and mcp_res.get("result", {}).get("structuredContent", {}).get("ok") is True,
                            "HTTP POST /mcp returns structuredContent + Mcp-Session-Id")
+
+                # HTTP edge cases: GET /mcp is 405 (no server-initiated SSE stream), chunked bodies are 411, and HEAD
+                # on the SSE route returns headers only instead of streaming.
+                get_mcp_code, get_mcp_allow = 0, ""
+                try:
+                    _authed_urlopen(f"{base}/mcp", timeout=5)
+                except urllib.error.HTTPError as e:
+                    get_mcp_code, get_mcp_allow = e.code, e.headers.get("Allow", "")
+                expect(get_mcp_code == 405 and "POST" in get_mcp_allow, "HTTP GET /mcp answers 405 with Allow: POST, DELETE")
+
+                def _raw_http(request: bytes) -> bytes:
+                    with socket.create_connection(("127.0.0.1", port), timeout=5) as s_raw:
+                        s_raw.sendall(request)
+                        out = b""
+                        while True:
+                            part = s_raw.recv(4096)
+                            if not part:
+                                return out
+                            out += part
+
+                auth_lines = f"Host: 127.0.0.1:{port}\r\nAuthorization: Bearer {agent_token}\r\n".encode("ascii")
+                chunk_body = b'{"jsonrpc":"2.0","id":5,"method":"tools/list","params":{}}'
+                chunked = _raw_http(b"POST /mcp HTTP/1.1\r\n" + auth_lines + b"Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+                                    + f"{len(chunk_body):x}\r\n".encode("ascii") + chunk_body + b"\r\n0\r\n\r\n")
+                expect(chunked.startswith(b"HTTP/1.1 411") and b"length_required" in chunked,
+                       "HTTP refuses a Transfer-Encoding: chunked body with 411 instead of reading it as empty")
+                head_start = time.monotonic()
+                head_events = _raw_http(b"HEAD /api/v1/events HTTP/1.1\r\n" + auth_lines + b"\r\n")
+                expect(head_events.startswith(b"HTTP/1.1 200") and b"text/event-stream" in head_events
+                       and head_events.endswith(b"\r\n\r\n") and b"event:" not in head_events and time.monotonic() - head_start < 3,
+                       "HTTP HEAD /api/v1/events returns the stream headers without streaming")
 
                 # Kill switch test (agent_mcp_enabled: false -> 503)
                 _edit_config_on_disk(agent_mcp_enabled=False)

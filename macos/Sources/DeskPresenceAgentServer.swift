@@ -147,13 +147,21 @@ final class DeskPresenceAgentServer: @unchecked Sendable {
     static let defaultPort: UInt16 = 18431
     static let maxRequestBytes = 262_144
     static let supportedProtocols: Set<String> = [
-        "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"
+        "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"
     ]
+    // Each connection is served by a blocking recv on `clientQueue`, so in-flight connections are capped (a burst
+    // cannot exhaust GCD worker threads) and the whole request must arrive within `requestReadTimeout` seconds
+    // (SO_RCVTIMEO alone restarts with every byte, so a client trickling bytes could hold a thread indefinitely).
+    static let maxConcurrentConnections = 32
+    static let defaultRequestReadTimeout: TimeInterval = 10.0
 
     private weak var backend: DeskPresenceAgentBackend?
     private let sessionId = "deskpresence-mac-" + UUID().uuidString.prefix(12).lowercased()
     private let acceptQueue = DispatchQueue(label: "us.thisness.deskpresence.mcp.accept", qos: .utility)
     private let clientQueue = DispatchQueue(label: "us.thisness.deskpresence.mcp.client", qos: .utility, attributes: .concurrent)
+    private let connectionSlots = DispatchSemaphore(value: DeskPresenceAgentServer.maxConcurrentConnections)
+    /// Deadline for receiving a whole request; settable so the self-test can exercise it quickly.
+    var requestReadTimeout: TimeInterval = DeskPresenceAgentServer.defaultRequestReadTimeout
     // SSE fan-out and keepalives run here, never on the caller's queue (writeStatus calls in from bleQueue).
     private let sseQueue = DispatchQueue(label: "us.thisness.deskpresence.mcp.sse", qos: .utility)
     private let sseLock = NSLock()
@@ -480,8 +488,19 @@ final class DeskPresenceAgentServer: @unchecked Sendable {
             let remoteIP = inet_ntop(AF_INET, &sinAddr, &ipBuf, socklen_t(INET_ADDRSTRLEN))
                 .map { String(cString: $0) } ?? "127.0.0.1"
 
+            if connectionSlots.wait(timeout: .now()) == .timedOut {
+                // Over the cap: drop the connection at once instead of parking another worker thread on it.
+                Darwin.close(cfd)
+                continue
+            }
+            let slots = connectionSlots
             clientQueue.async { [weak self] in
-                self?.handleClient(fd: cfd, remoteIP: remoteIP)
+                defer { slots.signal() }
+                if let server = self {
+                    server.handleClient(fd: cfd, remoteIP: remoteIP)
+                } else {
+                    Darwin.close(cfd)
+                }
             }
         }
     }
@@ -526,7 +545,6 @@ final class DeskPresenceAgentServer: @unchecked Sendable {
         }
 
         var tv = timeval(tv_sec: 10, tv_usec: 0)
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         var noSigPipe: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
@@ -536,26 +554,32 @@ final class DeskPresenceAgentServer: @unchecked Sendable {
         var headerEndIdx: Int? = nil
         var contentLength = 0
         let sep = Data("\r\n\r\n".utf8)
+        let readDeadline = Date().addingTimeInterval(requestReadTimeout)
 
         while raw.count < Self.maxRequestBytes {
+            // One deadline for the whole request: each recv may only wait for what is left of it.
+            let remaining = readDeadline.timeIntervalSinceNow
+            if remaining <= 0 { return }
+            let wholeSeconds = Int(remaining)
+            var rtv = timeval(tv_sec: wholeSeconds, tv_usec: Int32(max(1_000.0, (remaining - Double(wholeSeconds)) * 1_000_000.0)))
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, socklen_t(MemoryLayout<timeval>.size))
             let n = Darwin.recv(fd, &buf, buf.count, 0)
-            if n <= 0 { break }
+            if n < 0 { return }   // timed out or failed: drop the connection without answering
+            if n == 0 { break }
             raw.append(contentsOf: buf[0..<n])
 
             if headerEndIdx == nil, let range = raw.range(of: sep) {
                 headerEndIdx = range.lowerBound
-                if let hdrStr = String(data: raw.subdata(in: 0..<range.lowerBound), encoding: .utf8) {
-                    for line in hdrStr.components(separatedBy: "\r\n") {
-                        if line.lowercased().hasPrefix("content-length:") {
-                            let valStr = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
-                            contentLength = Int(valStr) ?? 0
-                            if contentLength > Self.maxRequestBytes {
-                                sendJson(fd: fd, status: 413, obj: ["ok": false, "error": "payload_too_large"])
-                                return
-                            }
-                        }
-                    }
+                let hdrStr = String(decoding: raw.subdata(in: 0..<range.lowerBound), as: UTF8.self)
+                let framing = Self.bodyFraming(headerBlock: hdrStr)
+                if framing.status != 0 {
+                    var errObj: [String: Any] = ["ok": false, "error": framing.error]
+                    if framing.status == 411 { errObj["hint"] = "Send the body with Content-Length; Transfer-Encoding is not supported." }
+                    sendJson(fd: fd, status: framing.status, obj: errObj)
+                    Self.lingerBeforeClose(fd: fd)
+                    return
                 }
+                contentLength = framing.contentLength
             }
             if let hend = headerEndIdx {
                 let bodyHave = raw.count - (hend + 4)
@@ -626,7 +650,12 @@ final class DeskPresenceAgentServer: @unchecked Sendable {
             body = Data()
         }
 
-        // Live SSE stream endpoint
+        // Live SSE stream endpoint (HEAD answers with the stream's headers only and never subscribes)
+        if routeKey == "api/v1/events" && method == "HEAD" {
+            let sseEnabled = backend?.isAgentMcpEnabled() ?? true
+            sendResponse(fd: fd, status: sseEnabled ? 200 : 503, contentType: "text/event-stream; charset=utf-8", body: Data(), extraHeaders: [:])
+            return
+        }
         if routeKey == "api/v1/events" && method == "GET" {
             guard backend?.isAgentMcpEnabled() ?? true else {
                 sendJson(fd: fd, status: 503, obj: ["ok": false, "error": "agent_mcp_disabled"])
@@ -671,6 +700,45 @@ final class DeskPresenceAgentServer: @unchecked Sendable {
         sendResponse(fd: fd, status: status, contentType: contentType, body: method == "HEAD" ? Data() : respBody, extraHeaders: extra)
     }
 
+    /// Decides how the request body is framed from the raw header block. Bodies are read by Content-Length only:
+    /// any Transfer-Encoding (chunked included) is 411 instead of being read as an empty body, a malformed or
+    /// conflicting Content-Length is 400, and one above the request limit is 413. Status 0 means "read
+    /// `contentLength` body bytes". Parity: AgentServer.ParseBodyFraming (C#), _read_body (Python).
+    static func bodyFraming(headerBlock: String) -> (status: Int, error: String, contentLength: Int) {
+        var contentLength = 0
+        var seenLength = false
+        for line in headerBlock.components(separatedBy: "\r\n") {
+            let lower = line.lowercased()
+            if lower.hasPrefix("transfer-encoding:") {
+                return (411, "length_required", 0)
+            }
+            if lower.hasPrefix("content-length:") {
+                let valStr = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
+                guard !valStr.isEmpty, valStr.count <= 10, valStr.allSatisfy({ $0.isASCII && $0.isNumber }),
+                      let parsed = Int(valStr), !(seenLength && parsed != contentLength) else {
+                    return (400, "invalid_content_length", 0)
+                }
+                if parsed > maxRequestBytes { return (413, "payload_too_large", 0) }
+                contentLength = parsed
+                seenLength = true
+            }
+        }
+        return (0, "", contentLength)
+    }
+
+    /// After answering before the body was read (400/411/413), half-close and drain briefly so the client receives
+    /// the response instead of a connection reset caused by closing a socket with unread data.
+    private static func lingerBeforeClose(fd: Int32) {
+        Darwin.shutdown(fd, SHUT_WR)
+        var tv = timeval(tv_sec: 1, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        var sink = [UInt8](repeating: 0, count: 4096)
+        let until = Date().addingTimeInterval(1.0)
+        while Date() < until {
+            if Darwin.recv(fd, &sink, sink.count, 0) <= 0 { break }
+        }
+    }
+
     private func sendJson(fd: Int32, status: Int, obj: [String: Any], extra: [String: String] = [:]) {
         sendResponse(fd: fd, status: status, contentType: "application/json; charset=utf-8", body: Self.encodeJSON(obj, pretty: false), extraHeaders: extra)
     }
@@ -686,6 +754,7 @@ final class DeskPresenceAgentServer: @unchecked Sendable {
         case 403: reason = "Forbidden"
         case 404: reason = "Not Found"
         case 405: reason = "Method Not Allowed"
+        case 411: reason = "Length Required"
         case 413: reason = "Payload Too Large"
         case 503: reason = "Service Unavailable"
         default:  reason = "Error"
@@ -743,19 +812,13 @@ final class DeskPresenceAgentServer: @unchecked Sendable {
         if routeKey == "mcp" {
             let extra = ["Mcp-Session-Id": sessionId]
             if method == "DELETE" { return (204, "", Data(), extra) }
-            if method == "GET" || method == "HEAD" {
-                return jsonResp(200, [
-                    "name": "desk-presence",
-                    "version": Self.serverVersion,
-                    "platform": "macos",
-                    "transport": "streamable-http",
-                    "endpoint": "http://127.0.0.1:\(boundPort)/mcp",
-                    "events_sse": "http://127.0.0.1:\(boundPort)/api/v1/events",
-                    "openapi": "http://127.0.0.1:\(boundPort)/openapi.json",
-                    "agent_manifest": "http://127.0.0.1:\(boundPort)/.well-known/agent.json"
-                ], extra: extra)
+            // Streamable HTTP: a GET opens the optional server-to-client SSE stream, which this server does not offer,
+            // so GET (and every other method) is 405 and clients carry on with POST only.
+            guard method == "POST" else {
+                var notAllowed = extra
+                notAllowed["Allow"] = "POST, DELETE"
+                return jsonResp(405, ["ok": false, "error": "method_not_allowed"], extra: notAllowed)
             }
-            guard method == "POST" else { return jsonResp(405, ["ok": false, "error": "method_not_allowed"], extra: extra) }
             return handleMcpRpcHTTP(body: body, extra: extra)
         }
 

@@ -29,10 +29,16 @@ public sealed class AgentServer : IDisposable
     public const string ServerVersion = "1.2.0";
     public const int DefaultPort = 18431;
     private const int MaxRequestBytes = 262144;
+    // Socket ReceiveTimeout/SendTimeout do not apply to async reads and writes, so every connection gets explicit
+    // deadlines instead: the whole request (headers and body) must arrive within RequestReadTimeoutMs, and each
+    // response must be written within ResponseWriteTimeoutMs. Accepted connections are capped as well.
+    internal const int DefaultRequestReadTimeoutMs = 10000;
+    internal const int ResponseWriteTimeoutMs = 15000;
+    internal const int MaxConcurrentConnections = 64;
 
     private static readonly HashSet<string> SupportedProtocols = new(StringComparer.Ordinal)
     {
-        "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"
+        "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"
     };
 
     private static readonly JsonSerializerOptions CompactJson = new()
@@ -49,11 +55,15 @@ public sealed class AgentServer : IDisposable
     private readonly string _sessionId = "deskpresence-win-" + Guid.NewGuid().ToString("N")[..12];
     private readonly ConcurrentDictionary<long, (NetworkStream Stream, SemaphoreSlim WriteLock)> _sseClients = new();
     private long _sseIdSeq;
+    // Never disposed: a handler finishing after Dispose() must still be able to Release() its slot.
+    private readonly SemaphoreSlim _connectionSlots = new(MaxConcurrentConnections, MaxConcurrentConnections);
     private TcpListener? _listener;
     private CancellationTokenSource? _cts;
     private int _port;
 
     public int Port => _port;
+    /// <summary>Deadline for receiving a whole request; settable so the self-test can exercise it quickly.</summary>
+    internal int RequestReadTimeoutMs { get; set; } = DefaultRequestReadTimeoutMs;
     public bool IsListening => _listener != null;
 
     public AgentServer(int preferredPort = DefaultPort)
@@ -386,8 +396,44 @@ public sealed class AgentServer : IDisposable
             {
                 break;
             }
-            _ = Task.Run(() => HandleClientAsync(client, ct), ct);
+            if (!_connectionSlots.Wait(0))
+            {
+                // Over the cap: drop the connection at once instead of queueing an unbounded number of sockets.
+                try { client.Dispose(); } catch { }
+                continue;
+            }
+            _ = Task.Run(async () =>
+            {
+                try { await HandleClientAsync(client, ct).ConfigureAwait(false); }
+                finally { _connectionSlots.Release(); }
+            });
         }
+    }
+
+    /// <summary>
+    /// After answering before the body was read (400/411/413), half-close and drain briefly so the client receives
+    /// the response instead of a connection reset caused by closing a socket with unread data.
+    /// </summary>
+    private static async Task LingerCloseAsync(TcpClient client, NetworkStream stream)
+    {
+        try
+        {
+            client.Client.Shutdown(SocketShutdown.Send);
+            using var drain = new CancellationTokenSource(1000);
+            var sink = new byte[4096];
+            while (await stream.ReadAsync(sink, drain.Token).ConfigureAwait(false) > 0) { }
+        }
+        catch
+        {
+            // Best effort only: the response has already been written.
+        }
+    }
+
+    private static CancellationTokenSource Deadline(CancellationToken ct, int milliseconds)
+    {
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(milliseconds);
+        return cts;
     }
 
     private static int FindHeaderEnd(byte[] buf, int count)
@@ -406,8 +452,6 @@ public sealed class AgentServer : IDisposable
         {
             try
             {
-                client.ReceiveTimeout = 10000;
-                client.SendTimeout = 15000;
                 var remoteIp = (client.Client.RemoteEndPoint as IPEndPoint)?.Address ?? IPAddress.Loopback;
                 using var stream = client.GetStream();
 
@@ -415,10 +459,12 @@ public sealed class AgentServer : IDisposable
                 var chunk = new byte[8192];
                 int headerEnd = -1;
                 int contentLength = 0;
+                // One deadline for the whole request, so a client that trickles bytes cannot hold the connection open.
+                using var readDeadline = Deadline(ct, RequestReadTimeoutMs);
 
                 while (reqMs.Length < MaxRequestBytes)
                 {
-                    int n = await stream.ReadAsync(chunk, 0, chunk.Length, ct).ConfigureAwait(false);
+                    int n = await stream.ReadAsync(chunk, 0, chunk.Length, readDeadline.Token).ConfigureAwait(false);
                     if (n <= 0) break;
                     reqMs.Write(chunk, 0, n);
 
@@ -428,18 +474,14 @@ public sealed class AgentServer : IDisposable
                         if (headerEnd >= 0)
                         {
                             string headerBlock = Encoding.ASCII.GetString(reqMs.GetBuffer(), 0, headerEnd);
-                            foreach (var hline in headerBlock.Split("\r\n"))
+                            var (framingStatus, framingJson, parsedLength) = ParseBodyFraming(headerBlock);
+                            if (framingStatus != 0)
                             {
-                                if (hline.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
-                                {
-                                    int.TryParse(hline["Content-Length:".Length..].Trim(), out contentLength);
-                                    if (contentLength > MaxRequestBytes)
-                                    {
-                                        await WriteJsonAsync(stream, 413, "{\"ok\":false,\"error\":\"payload_too_large\"}", null, ct).ConfigureAwait(false);
-                                        return;
-                                    }
-                                }
+                                await WriteJsonAsync(stream, framingStatus, framingJson, null, ct).ConfigureAwait(false);
+                                await LingerCloseAsync(client, stream).ConfigureAwait(false);
+                                return;
                             }
+                            contentLength = parsedLength;
                         }
                     }
 
@@ -514,7 +556,13 @@ public sealed class AgentServer : IDisposable
                     }
                 }
 
-                // SSE stream endpoint
+                // SSE stream endpoint (HEAD answers with the stream's headers only and never subscribes)
+                if (routeKey == "api/v1/events" && method == "HEAD")
+                {
+                    await WriteResponseAsync(stream, Program.IsAgentMcpEnabled() ? 200 : 503, "text/event-stream; charset=utf-8",
+                        Array.Empty<byte>(), null, ct).ConfigureAwait(false);
+                    return;
+                }
                 if (routeKey == "api/v1/events" && method == "GET")
                 {
                     if (!Program.IsAgentMcpEnabled())
@@ -566,12 +614,14 @@ public sealed class AgentServer : IDisposable
             "Cache-Control: no-store, no-cache, no-transform\r\n" +
             "X-Content-Type-Options: nosniff\r\n" +
             "Connection: keep-alive\r\n\r\n");
-        await stream.WriteAsync(hdr, ct).ConfigureAwait(false);
-
         string initial = Program.BuildLiveStatusNode(includePeers: true).ToJsonString(CompactJson);
         byte[] initBytes = Encoding.UTF8.GetBytes($"event: status\ndata: {initial}\n\n");
-        await stream.WriteAsync(initBytes, ct).ConfigureAwait(false);
-        await stream.FlushAsync(ct).ConfigureAwait(false);
+        using (var openDeadline = Deadline(ct, ResponseWriteTimeoutMs))
+        {
+            await stream.WriteAsync(hdr, openDeadline.Token).ConfigureAwait(false);
+            await stream.WriteAsync(initBytes, openDeadline.Token).ConfigureAwait(false);
+            await stream.FlushAsync(openDeadline.Token).ConfigureAwait(false);
+        }
 
         long id = Interlocked.Increment(ref _sseIdSeq);
         var wlock = new SemaphoreSlim(1, 1);
@@ -585,8 +635,10 @@ public sealed class AgentServer : IDisposable
                 if (!await wlock.WaitAsync(2000, ct).ConfigureAwait(false)) break;
                 try
                 {
-                    await stream.WriteAsync(ping, ct).ConfigureAwait(false);
-                    await stream.FlushAsync(ct).ConfigureAwait(false);
+                    // A subscriber that stopped reading fails this deadline and is dropped.
+                    using var pingDeadline = Deadline(ct, ResponseWriteTimeoutMs);
+                    await stream.WriteAsync(ping, pingDeadline.Token).ConfigureAwait(false);
+                    await stream.FlushAsync(pingDeadline.Token).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -612,6 +664,7 @@ public sealed class AgentServer : IDisposable
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        411 => "Length Required",
         413 => "Payload Too Large",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
@@ -640,10 +693,44 @@ public sealed class AgentServer : IDisposable
         sb.Append("Connection: close\r\n\r\n");
 
         byte[] hdr = Encoding.ASCII.GetBytes(sb.ToString());
-        await stream.WriteAsync(hdr, ct).ConfigureAwait(false);
+        using var writeDeadline = Deadline(ct, ResponseWriteTimeoutMs);
+        await stream.WriteAsync(hdr, writeDeadline.Token).ConfigureAwait(false);
         if (body.Length > 0)
-            await stream.WriteAsync(body, ct).ConfigureAwait(false);
-        await stream.FlushAsync(ct).ConfigureAwait(false);
+            await stream.WriteAsync(body, writeDeadline.Token).ConfigureAwait(false);
+        await stream.FlushAsync(writeDeadline.Token).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Decides how the request body is framed from the raw header block. Bodies are read by Content-Length only:
+    /// any Transfer-Encoding (chunked included) is answered 411 instead of being read as an empty body, a malformed
+    /// or conflicting Content-Length is 400, and one above the request limit is 413. Status 0 means "read
+    /// <c>ContentLength</c> body bytes". Parity: Swift bodyFraming, Python _read_body.
+    /// </summary>
+    internal static (int Status, string Json, int ContentLength) ParseBodyFraming(string headerBlock)
+    {
+        int contentLength = 0;
+        bool seenLength = false;
+        foreach (var hline in headerBlock.Split("\r\n"))
+        {
+            if (hline.StartsWith("Transfer-Encoding:", StringComparison.OrdinalIgnoreCase))
+            {
+                return (411, "{\"ok\":false,\"error\":\"length_required\",\"hint\":\"Send the body with Content-Length; Transfer-Encoding is not supported.\"}", 0);
+            }
+            if (hline.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+            {
+                string v = hline["Content-Length:".Length..].Trim();
+                if (v.Length == 0 || v.Length > 10 || !v.All(char.IsAsciiDigit) || !long.TryParse(v, out long parsed)
+                    || (seenLength && parsed != contentLength))
+                {
+                    return (400, "{\"ok\":false,\"error\":\"invalid_content_length\"}", 0);
+                }
+                if (parsed > MaxRequestBytes)
+                    return (413, "{\"ok\":false,\"error\":\"payload_too_large\"}", 0);
+                contentLength = (int)parsed;
+                seenLength = true;
+            }
+        }
+        return (0, "", contentLength);
     }
 
     private static (int, string, byte[], Dictionary<string, string>?) JsonResp(int status, JsonNode node, Dictionary<string, string>? extra = null)
@@ -697,23 +784,13 @@ public sealed class AgentServer : IDisposable
             var extra = new Dictionary<string, string> { ["Mcp-Session-Id"] = _sessionId };
             if (method == "DELETE")
                 return Task.FromResult<(int, string, byte[], Dictionary<string, string>?)>((204, "", Array.Empty<byte>(), extra));
-            if (method is "GET" or "HEAD")
-            {
-                var info = new JsonObject
-                {
-                    ["name"] = "desk-presence",
-                    ["version"] = ServerVersion,
-                    ["platform"] = "windows",
-                    ["transport"] = "streamable-http",
-                    ["endpoint"] = $"http://127.0.0.1:{_port}/mcp",
-                    ["events_sse"] = $"http://127.0.0.1:{_port}/api/v1/events",
-                    ["openapi"] = $"http://127.0.0.1:{_port}/openapi.json",
-                    ["agent_manifest"] = $"http://127.0.0.1:{_port}/.well-known/agent.json"
-                };
-                return Task.FromResult(JsonResp(200, info, extra));
-            }
             if (method != "POST")
+            {
+                // Streamable HTTP: a GET opens the optional server-to-client SSE stream, which this server does not
+                // offer, so GET (and every other method) is 405 and clients carry on with POST only.
+                extra["Allow"] = "POST, DELETE";
                 return Task.FromResult(JsonResp(405, new JsonObject { ["ok"] = false, ["error"] = "method_not_allowed" }, extra));
+            }
             return Task.FromResult(HandleMcpRpcHttp(body, extra));
         }
 
@@ -1141,7 +1218,7 @@ public sealed class AgentServer : IDisposable
         {
             ["transport"] = "streamable-http",
             ["endpoint"] = $"http://127.0.0.1:{_port}/mcp",
-            ["protocol_versions"] = new JsonArray("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"),
+            ["protocol_versions"] = new JsonArray(SupportedProtocols.Order(StringComparer.Ordinal).Select(v => (JsonNode?)v).ToArray()),
             ["enabled"] = Program.IsAgentMcpEnabled()
         },
         ["rest"] = new JsonObject

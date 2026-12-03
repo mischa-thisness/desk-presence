@@ -4118,8 +4118,72 @@ func runSelfTest() -> Int32 {
         expect(goodHostsOk, "Host allow-list accepts localhost and IP literals on the listening port")
         expect(badHostsOk, "Host allow-list rejects DNS names, other ports and a missing Host header")
 
-        let (iCode, iTxt) = httpCall(method: "POST", path: "/mcp", body: #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-01-26"}}"#)
-        expect(iCode == 200 && iTxt.contains("2026-01-26"), "POST /mcp initialize negotiates 2026-01-26")
+        let (iCode, iTxt) = httpCall(method: "POST", path: "/mcp", body: #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#)
+        expect(iCode == 200 && iTxt.contains("2025-11-25"), "POST /mcp initialize negotiates 2025-11-25")
+        let unknownVerTxt: String = httpCall(method: "POST", path: "/mcp", body: #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-01-26"}}"#).1
+        expect(unknownVerTxt.contains("2025-11-25") && !unknownVerTxt.contains("2026-01-26") && !mTxt.contains("2026-01-26"),
+               "An unpublished MCP revision is neither advertised nor echoed; initialize falls back to 2025-11-25")
+
+        // HTTP edge cases: GET /mcp is 405 (no server-initiated SSE stream), chunked bodies are 411, HEAD on the
+        // SSE route returns headers only, and a client that never finishes its request is cut off.
+        func rawHttp(_ request: String, waitSeconds: Int = 5) -> String {
+            let rfd: Int32 = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            guard rfd >= 0 else { return "" }
+            defer { Darwin.close(rfd) }
+            var rNoSigPipe: Int32 = 1
+            setsockopt(rfd, SOL_SOCKET, SO_NOSIGPIPE, &rNoSigPipe, socklen_t(MemoryLayout<Int32>.size))
+            var rtv = timeval(tv_sec: waitSeconds, tv_usec: 0)
+            setsockopt(rfd, SOL_SOCKET, SO_RCVTIMEO, &rtv, socklen_t(MemoryLayout<timeval>.size))
+            var rAddr = sockaddr_in()
+            rAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            rAddr.sin_family = sa_family_t(AF_INET)
+            rAddr.sin_port = srv.boundPort.bigEndian
+            rAddr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+            let rConnected: Bool = withUnsafePointer(to: &rAddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(rfd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+                }
+            }
+            guard rConnected else { return "" }
+            let rBytes = Array(request.utf8)
+            guard Darwin.send(rfd, rBytes, rBytes.count, 0) == rBytes.count else { return "" }
+            var rOut = Data()
+            var rBuf = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let n = Darwin.recv(rfd, &rBuf, rBuf.count, 0)
+                if n < 0 { return "TIMEOUT:" + String(decoding: rOut, as: UTF8.self) }
+                if n == 0 { break }
+                rOut.append(contentsOf: rBuf[0..<n])
+            }
+            return String(decoding: rOut, as: UTF8.self)
+        }
+        let authLines: String = "Host: 127.0.0.1:\(srv.boundPort)\r\nAuthorization: Bearer \(testToken)\r\n"
+        let getMcpResp: String = rawHttp("GET /mcp HTTP/1.1\r\n" + authLines + "\r\n")
+        expect(getMcpResp.hasPrefix("HTTP/1.1 405") && getMcpResp.contains("Allow: POST, DELETE"),
+               "GET /mcp answers 405 with Allow: POST, DELETE instead of a JSON 200")
+        let chunkedBody: String = #"{"jsonrpc":"2.0","id":5,"method":"tools/list","params":{}}"#
+        let chunkedResp: String = rawHttp("POST /mcp HTTP/1.1\r\n" + authLines + "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+                                          + String(chunkedBody.utf8.count, radix: 16) + "\r\n" + chunkedBody + "\r\n0\r\n\r\n")
+        expect(chunkedResp.hasPrefix("HTTP/1.1 411") && chunkedResp.contains("length_required"),
+               "A Transfer-Encoding: chunked body is refused with 411 instead of being read as empty")
+        let okFraming = S.bodyFraming(headerBlock: "POST /mcp HTTP/1.1\r\nContent-Length: 12")
+        let framingOk: Bool = okFraming.status == 0 && okFraming.contentLength == 12
+            && S.bodyFraming(headerBlock: "POST /mcp HTTP/1.1\r\nContent-Length: -1").status == 400
+            && S.bodyFraming(headerBlock: "POST /mcp HTTP/1.1\r\nContent-Length: 1x").status == 400
+            && S.bodyFraming(headerBlock: "POST /mcp HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6").status == 400
+            && S.bodyFraming(headerBlock: "POST /mcp HTTP/1.1\r\nContent-Length: 99999999999").status == 400
+            && S.bodyFraming(headerBlock: "POST /mcp HTTP/1.1\r\nContent-Length: 300000").status == 413
+            && S.bodyFraming(headerBlock: "POST /mcp HTTP/1.1\r\ntransfer-encoding: gzip").status == 411
+            && S.bodyFraming(headerBlock: "GET /mcp HTTP/1.1").status == 0
+        expect(framingOk, "Body framing: malformed or conflicting Content-Length is 400, oversize is 413, any Transfer-Encoding is 411")
+        let headEventsResp: String = rawHttp("HEAD /api/v1/events HTTP/1.1\r\n" + authLines + "\r\n")
+        expect(headEventsResp.hasPrefix("HTTP/1.1 200") && headEventsResp.contains("text/event-stream")
+               && headEventsResp.hasSuffix("\r\n\r\n") && srv.sseClientCount == 0,
+               "HEAD /api/v1/events returns the stream headers without subscribing")
+        srv.requestReadTimeout = 0.4
+        let slowResp: String = rawHttp("GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+        srv.requestReadTimeout = S.defaultRequestReadTimeout
+        expect(slowResp.isEmpty, "A client that never finishes its request headers is disconnected by the read deadline")
 
         let (tCode, tTxt) = httpCall(method: "POST", path: "/mcp", body: #"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
         expect(tCode == 200 && tTxt.contains("presence_status") && tTxt.contains("presence_verify_packet") && tTxt.contains("presence_power_action"),
