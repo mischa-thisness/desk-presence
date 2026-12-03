@@ -917,6 +917,24 @@ def _insecure_remote_refusal(raw_line: str) -> Tuple[int, str]:
     return 403, json.dumps({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32001, "message": INSECURE_REMOTE_MESSAGE}})
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib re-sends the Authorization header to wherever a 301/302/303 points, so a redirect from the daemon URL
+    (or from whatever answers on it) could carry the bearer token to another host, or from https:// to plain http://.
+    The proxy follows no redirects at all; a 3xx surfaces as an HTTPError."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        return None
+
+
+def _proxy_opener(loopback: bool) -> urllib.request.OpenerDirector:
+    """No redirects, and no HTTP(S)_PROXY / system proxy for a loopback daemon: the request to 127.0.0.1 carries the
+    per-install token, and urllib would otherwise hand it to a configured proxy in clear text."""
+    handlers: List[Any] = [_NoRedirect()]
+    if loopback:
+        handlers.append(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener(*handlers)
+
+
 def proxy_to_desktop_mcp(raw_line: str) -> Optional[Tuple[int, str]]:
     if os.environ.get("DESK_PRESENCE_STANDALONE", "").strip() == "1":
         return None
@@ -938,7 +956,7 @@ def proxy_to_desktop_mcp(raw_line: str) -> Optional[Tuple[int, str]]:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=8.0) as resp:
+        with _proxy_opener(_is_loopback_url(base_url)).open(req, timeout=8.0) as resp:
             return resp.status, resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", errors="replace")
@@ -2658,6 +2676,44 @@ def run_self_test() -> int:
                 expect(not _is_loopback_url("http://192.0.2.10:18431") and not _is_loopback_url("http://127.0.0.1.example.com:18431")
                        and _is_loopback_url("http://localhost:18431") and _is_loopback_url("http://[::1]:18431/mcp"),
                        "stdio proxy never offers the per-install token to a non-loopback DESK_PRESENCE_URL")
+
+                # The token never follows a redirect, and a configured HTTP proxy never sees the loopback request.
+                class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+                    def log_message(self, format: str, *args: Any) -> None:
+                        return
+
+                    def do_POST(self) -> None:
+                        self.rfile.read(int(self.headers.get("Content-Length", "0") or 0))
+                        self.send_response(302)
+                        self.send_header("Location", f"http://127.0.0.1:{capture.server_address[1]}/mcp")
+                        self.send_header("Content-Length", "0")
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+
+                redirector = _ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+                threading.Thread(target=redirector.serve_forever, daemon=True).start()
+                saved_http_proxy = {k: os.environ.get(k) for k in ("HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy")}
+                try:
+                    seen_before = len(_CaptureHandler.seen)
+                    os.environ["DESK_PRESENCE_URL"] = f"http://127.0.0.1:{redirector.server_address[1]}"
+                    redirected = proxy_to_desktop_mcp(ping)
+                    not_followed = len(_CaptureHandler.seen) == seen_before
+                    for k in ("NO_PROXY", "no_proxy"):
+                        os.environ.pop(k, None)
+                    os.environ["HTTP_PROXY"] = os.environ["http_proxy"] = f"http://127.0.0.1:{redirector.server_address[1]}"
+                    os.environ["DESK_PRESENCE_URL"] = f"http://127.0.0.1:{capture.server_address[1]}"
+                    direct = proxy_to_desktop_mcp(ping)
+                finally:
+                    for k, v in saved_http_proxy.items():
+                        if v is None:
+                            os.environ.pop(k, None)
+                        else:
+                            os.environ[k] = v
+                    redirector.shutdown()
+                    redirector.server_close()
+                expect(redirected is None and not_followed and direct is not None and direct[0] == 200
+                       and len(_CaptureHandler.seen) == seen_before + 1,
+                       "stdio proxy follows no redirect with the token and bypasses HTTP proxies for the loopback daemon")
                 # An explicit DESK_PRESENCE_TOKEN is not sent in clear text to another host (no request is made at all).
                 os.environ["DESK_PRESENCE_TOKEN"] = "remote-secret-token"
                 os.environ.pop("DESK_PRESENCE_ALLOW_INSECURE_REMOTE", None)
