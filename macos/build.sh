@@ -21,6 +21,7 @@ swiftc -O -target "$TARGET" \
   -framework CoreAudio \
   -framework CoreBluetooth \
   -framework CoreGraphics \
+  -framework CoreImage \
   -framework CryptoKit \
   -framework IOKit \
   -framework LocalAuthentication \

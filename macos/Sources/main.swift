@@ -5,6 +5,7 @@ import Carbon
 import CoreAudio
 import CoreBluetooth
 import CoreGraphics
+import CoreImage
 import IOKit
 import IOKit.pwr_mgt
 import LocalAuthentication
@@ -1358,6 +1359,8 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         dnc.addObserver(forName: NSNotification.Name("us.thisness.deskpresence.reload"), object: nil, queue: nil) { [weak self] _ in
             self?.bleQueue.async {
                 self?.loadOrInitConfig(force: true)
+                // --pair-import / --rotate-secret post this after writing a new secret.hex.
+                self?.loadSecret()
                 self?.lastEvent = "config_reloaded"
                 self?.appendEventLog("config_reloaded")
                 self?.writeStatus()
@@ -2945,6 +2948,143 @@ func storeVerifiedUnlockPassword(_ pw: String) {
     }
 }
 
+// MARK: Pairing: create, show, import and rotate secret.hex (protocol/PROTOCOL.md "Pairing code")
+
+/// This Mac's secret.hex, or nil when there is none. Exits when the file exists but cannot be used, so a broken
+/// key is never silently replaced.
+func loadSecretForPairing(atPath path: String) -> Data? {
+    guard FileManager.default.fileExists(atPath: path) else { return nil }
+    var tightened = false
+    if let problem = DPStateFiles.secretFileProblem(atPath: path, tightened: &tightened) {
+        fputs("\(path) cannot be used (\(problem)); fix or remove it first. Nothing was changed.\n", stderr)
+        exit(1)
+    }
+    guard let txt = try? String(contentsOfFile: path, encoding: .utf8), let key = DPProtocol.hexToData(txt) else {
+        fputs("\(path) is not a 64-hex-character key; fix or remove it first. Nothing was changed.\n", stderr)
+        exit(1)
+    }
+    return key
+}
+
+/// Writes `key` as secret.hex (0600, atomic) and tells a running daemon to reload it.
+func installPairingSecret(_ key: Data, atPath path: String) {
+    DPStateFiles.ensurePrivateDirectory(DPStateFiles.configDir)
+    let hex = key.map { String(format: "%02x", $0) }.joined()
+    do {
+        try DPStateFiles.writeAtomic(Data(hex.utf8), toPath: path)
+    } catch {
+        fputs("Could not write \(path) (\(error.localizedDescription)). Nothing was changed.\n", stderr)
+        exit(1)
+    }
+    DistributedNotificationCenter.default().postNotificationName(
+        NSNotification.Name("us.thisness.deskpresence.reload"), object: nil, userInfo: nil, deliverImmediately: true)
+    print("Installed the new key in \(path) (mode 0600); a running DeskPresence daemon reloads it now.")
+}
+
+/// QR code of `text` in Unicode half blocks (two modules per text row) with a quiet zone, rendered with
+/// CoreImage's CIQRCodeGenerator (no extra dependency). Light modules are drawn as blocks, so it reads on the
+/// usual dark terminal background.
+func terminalQRCode(_ text: String) -> String? {
+    guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+    filter.setValue(Data(text.utf8), forKey: "inputMessage")
+    filter.setValue("M", forKey: "inputCorrectionLevel")
+    guard let image = filter.outputImage,
+          let cg = CIContext(options: nil).createCGImage(image, from: image.extent) else { return nil }
+    let width = cg.width
+    let height = cg.height
+    guard width > 0, height > 0, width <= 256, height <= 256 else { return nil }
+    var pixels = [UInt8](repeating: 255, count: width * height)
+    let drawn: Bool = pixels.withUnsafeMutableBytes { buf -> Bool in
+        guard let ctx = CGContext(data: buf.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                                  bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(),
+                                  bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+        ctx.interpolationQuality = .none
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return true
+    }
+    guard drawn else { return nil }
+    func isDark(_ x: Int, _ y: Int) -> Bool {
+        guard x >= 0, y >= 0, x < width, y < height else { return false }
+        return pixels[y * width + x] < 128
+    }
+    let quiet = 2
+    var out = ""
+    var y = -quiet
+    while y < height + quiet {
+        for x in -quiet..<(width + quiet) {
+            switch (isDark(x, y), isDark(x, y + 1)) {
+            case (false, false): out += "\u{2588}"
+            case (true, false): out += "\u{2584}"
+            case (false, true): out += "\u{2580}"
+            case (true, true): out += " "
+            }
+        }
+        out += "\n"
+        y += 2
+    }
+    return out
+}
+
+/// Shows the pairing code (and a QR code of it when stdout is a terminal). Only on an explicit command.
+func printPairingCode(_ key: Data) {
+    guard let code = DPProtocol.encodePairingCode(secret: key) else { return }
+    if isatty(STDOUT_FILENO) != 0, let qr = terminalQRCode(code) {
+        print(qr)
+    }
+    print("\n  \(code)\n")
+    print("This code IS the shared key: anyone who sees it can pose as your phone. Scan or type it on the phone")
+    print("(DeskBeacon > Pair with desk) and on other workstations (--pair-import), then clear this window.")
+}
+
+func runPairCommand(rotate: Bool) {
+    let path = DPStateFiles.configDir + "/secret.hex"
+    let existing = loadSecretForPairing(atPath: path)
+    if rotate && existing == nil {
+        fputs("No key in \(path) to rotate; use --pair to create one.\n", stderr)
+        exit(1)
+    }
+    var key: Data
+    if let current = existing, !rotate {
+        key = current
+    } else {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+            fputs("Could not generate a random key. Nothing was changed.\n", stderr)
+            exit(1)
+        }
+        key = Data(bytes)
+        bytes.withUnsafeMutableBytes { _ = memset_s($0.baseAddress, $0.count, 0, $0.count) }
+        installPairingSecret(key, atPath: path)
+        print(rotate ? "Rotated the shared key. Until the phone and the other workstations have the new code, their beacons do not verify here (the phone counts as absent, so this Mac may lock) and nothing is auto-unlocked."
+                     : "Created a new 256-bit key in \(path).")
+    }
+    printPairingCode(key)
+    key.resetBytes(in: 0..<key.count)
+}
+
+func runPairImportCommand() {
+    let code: String
+    if isatty(STDIN_FILENO) != 0 {
+        guard let typed = readMaskedPassword(prompt: "Pairing code (DPK1-...): ") else { exit(1) }
+        code = typed
+    } else {
+        var raw = FileHandle.standardInput.readDataToEndOfFile()
+        code = String(data: raw, encoding: .utf8) ?? ""
+        raw.resetBytes(in: 0..<raw.count)
+    }
+    guard var key = DPProtocol.decodePairingCode(code) else {
+        fputs("That is not a valid pairing code (wrong length or checksum). Nothing was changed.\n", stderr)
+        exit(1)
+    }
+    let path = DPStateFiles.configDir + "/secret.hex"
+    if let current = loadSecretForPairing(atPath: path), current == key {
+        print("\(path) already holds this key.")
+    } else {
+        installPairingSecret(key, atPath: path)
+    }
+    key.resetBytes(in: 0..<key.count)
+}
+
 func sendLocalSleepCommand(_ cmd: String) {
     let stateDir = DPStateFiles.stateDir
     DPStateFiles.ensurePrivateDirectory(stateDir)
@@ -3030,10 +3170,10 @@ func runSelfTest() -> Int32 {
         let flags = DPProtocol.flagWirelessDocked | DPProtocol.flagScreenOn | DPProtocol.flagSleepMode
         let payload = DPProtocol.buildPayload(secret: sec, nodeId: DPProtocol.nodePixel, flags: flags, epochSec: epoch)
         let hex = payload.map { String(format: "%02x", $0) }.joined()
-        expect(hex == "02bffb039172803a792f8588bc6b45", "BLE v2 payload vector match (\(hex))")
+        expect(hex == "02b68603917280f728d159d72bfcd1", "BLE v2 payload vector match (\(hex))")
 
         let localName = DPProtocol.encodeLocalName(payload: payload)
-        expect(localName == "DPAr_7A5FygDp5L4WIvGtF", "v2 LocalName base64url match (\(localName))")
+        expect(localName == "DPAraGA5FygPco0VnXK_zR", "v2 LocalName base64url match (\(localName))")
         let decodedRaw = DPProtocol.decodeLocalName(localName)
         expect(decodedRaw == payload, "LocalName decode roundtrip")
 
@@ -3071,6 +3211,23 @@ func runSelfTest() -> Int32 {
         let skewTwoEarly: Bool = DPProtocol.verifyPayload(secret: sec, payload: payload, nowEpochSec: epoch - 60) == nil
         expect(skewNext && skewPrev && skewTwoLate && skewTwoEarly,
                "Receiver replay window is +/-1 bucket (a frame two buckets old is rejected)")
+
+        let tagKeyPhone: String = DPProtocol.hexString(of: DPProtocol.bleTagKey(secret: sec, nodeId: DPProtocol.nodePixel))
+        let tagKeyWin: String = DPProtocol.hexString(of: DPProtocol.bleTagKey(secret: sec, nodeId: DPProtocol.nodeWindows))
+        let encKey: String = DPProtocol.hexString(of: DPProtocol.bleEncKey(secret: sec))
+        expect(tagKeyPhone == "f57328e4df6438ea155ee4e9fa7a0b8002ff73eae033f970b30813728b27ea6c"
+               && encKey == "21393fd62cae51eb8eb236ab9fc19a77b3707f5e2dfbe160eda10ec52a6286e7"
+               && tagKeyWin != tagKeyPhone && tagKeyPhone != secretHex,
+               "HKDF-SHA256 per-sender BLE keys match the cross-platform vectors (ble-tag/01, ble-enc)")
+        let pairCode: String = DPProtocol.encodePairingCode(secret: sec) ?? ""
+        let pairBack: Data? = DPProtocol.decodePairingCode(pairCode.lowercased().replacingOccurrences(of: "-", with: " "))
+        let pairTypo: Data? = DPProtocol.decodePairingCode(pairCode.replacingOccurrences(of: "AERU", with: "AERV"))
+        let pairShort: Data? = DPProtocol.decodePairingCode(String(pairCode.dropLast()))
+        expect(pairCode == "DPK1-AERU-KZ4J-VPG6-6AJD-IVTY-TK6N-54AS-GRLH-RGV4-33YB-ENCW-PCNL-ZXXT-IXN7"
+               && pairBack == sec && DPProtocol.decodePairingCode(String(pairCode.dropFirst(5))) == sec
+               && pairTypo == nil && pairShort == nil && DPProtocol.decodePairingCode("") == nil,
+               "Pairing code vector round-trips; typos and truncation fail the checksum")
+        expect(terminalQRCode(pairCode)?.contains("\u{2588}") == true, "Pairing QR code renders with CoreImage")
     }
 
     // 2) Legacy v1 config.json backwards-compatible decoding
@@ -3550,7 +3707,7 @@ func runSelfTest() -> Int32 {
         expect(tCode == 200 && tTxt.contains("presence_status") && tTxt.contains("presence_verify_packet") && tTxt.contains("presence_power_action"),
                "POST /mcp tools/list exposes all 11 DeskPresence tools")
 
-        let (vCode, vTxt) = httpCall(method: "POST", path: "/mcp", body: #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"presence_verify_packet","arguments":{"local_name":"DPAr_7A5FygDp5L4WIvGtF","now_epoch_sec":1795910410}}}"#)
+        let (vCode, vTxt) = httpCall(method: "POST", path: "/mcp", body: #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"presence_verify_packet","arguments":{"local_name":"DPAraGA5FygPco0VnXK_zR","now_epoch_sec":1795910410}}}"#)
         expect(vCode == 200 && (vTxt.contains("\"valid\":true") || vTxt.contains("\"valid\": true")) && !vTxt.contains(secretHex),
                "POST /mcp presence_verify_packet verifies signed frame without leaking secret")
 
@@ -3701,6 +3858,9 @@ func runCLIOrDaemon() {
           --clear-unlock-password      Delete stored password from Keychain
           --clear-history              Delete the presence history (events.log, events.log.1) and empty the LaunchAgent logs
           --request-accessibility      Prompt for macOS Accessibility permission
+          --pair                       Create secret.hex if missing and show its pairing code + QR (DPK1-...)
+          --pair-import                Read a pairing code from stdin and install it as secret.hex
+          --rotate-secret              Replace secret.hex with a new key and show the new pairing code
           --mcp-config [client]        Print MCP client JSON (http|stdio|claude|cursor|antigravity|codex|vscode)
           --include-token              With --mcp-config: embed the per-install agent_token instead of a placeholder
         """)
@@ -3774,6 +3934,14 @@ func runCLIOrDaemon() {
             exit(1)
         }
         storeVerifiedUnlockPassword(pw)
+        return
+    }
+    if args.contains("--pair") || args.contains("--rotate-secret") {
+        runPairCommand(rotate: args.contains("--rotate-secret"))
+        return
+    }
+    if args.contains("--pair-import") {
+        runPairImportCommand()
         return
     }
     if args.contains("--request-accessibility") {

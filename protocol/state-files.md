@@ -24,7 +24,7 @@ run commands that must act on the daemon's files without the override.
 | File | Dir | Written by | Read by |
 |---|---|---|---|
 | `config.json` | config | daemons, CLI `--pause`/`--resume`, Python tools, the user | all |
-| `secret.hex` | config | the user (never written by any component) | all; Windows copies it to `C:\ProgramData\DeskPresence\secret.hex` |
+| `secret.hex` | config | the user, or the desktop CLIs on an explicit `--pair` / `--pair-import` / `--rotate-secret` (never the daemons or agent APIs) | all; Windows copies it to `C:\ProgramData\DeskPresence\secret.hex` |
 | `agent_token` | config | the first daemon or Python server to start | all |
 | `status.json` | state | the running daemon only | CLI `--status`/`--diagnose`, Python fallback |
 | `sleep_mode.json` | state | daemons, CLI `--sleep-*`, Python fallback | daemons, Python fallback |
@@ -76,8 +76,10 @@ Rules for writers:
 Exactly 64 hexadecimal characters (the 256-bit key), optionally followed by a newline. Readers trim
 surrounding whitespace and a leading BOM, and accept upper or lower case. Windows `--sync-system-secret`
 parses the user's file (whatever its encoding) and writes the system copy as 64 lower-case ASCII hex
-characters plus LF, because the Credential Provider reads that copy as raw ASCII. Generate the file
-with `openssl rand -hex 32`, or in PowerShell 7 with
+characters plus LF, because the Credential Provider reads that copy as raw ASCII. `--pair`,
+`--pair-import` and `--rotate-secret` write the file the same way (64 lower-case hex characters plus LF,
+`0600` on macOS, an owner + SYSTEM + Administrators ACL on Windows, replaced atomically). To create it by
+hand, use `openssl rand -hex 32`, or in PowerShell 7
 `[Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLower() | Set-Content -Encoding ascii <path>`.
 Avoid `>` redirection in Windows PowerShell 5.1, which writes UTF-16.
 

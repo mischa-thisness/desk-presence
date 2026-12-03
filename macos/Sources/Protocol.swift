@@ -53,6 +53,32 @@ enum DPProtocol {
         UInt32(max(0, epochSec / 30))
     }
 
+    // Per-purpose keys derived from secret.hex with HKDF-SHA256 (PROTOCOL.md "Key derivation"). The "v1" in the
+    // salt and labels is the key generation; it changes only if the derivation itself changes.
+    private static let kdfSalt = Data("desk-presence/kdf/v1".utf8)
+
+    /// HKDF-SHA256 (RFC 5869) of secret.hex with the fixed DeskPresence salt and the given label, 32 bytes.
+    static func deriveKey(secret: Data, label: String) -> SymmetricKey {
+        HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: secret), salt: kdfSalt,
+                               info: Data(label.utf8), outputByteCount: 32)
+    }
+
+    /// Key that signs v2 frames sent by `nodeId` (a different key per sender).
+    static func bleTagKey(secret: Data, nodeId: UInt8) -> SymmetricKey {
+        let hex = Array("0123456789abcdef")
+        return deriveKey(secret: secret, label: "desk-presence/v1/ble-tag/" + String([hex[Int(nodeId >> 4)], hex[Int(nodeId & 0x0F)]]))
+    }
+
+    /// Key of the v2 keystream that hides node_id and flags.
+    static func bleEncKey(secret: Data) -> SymmetricKey {
+        deriveKey(secret: secret, label: "desk-presence/v1/ble-enc")
+    }
+
+    /// Lowercase hex of a derived key, for the self-test vectors only.
+    static func hexString(of key: SymmetricKey) -> String {
+        key.withUnsafeBytes { buf in buf.map { String(format: "%02x", $0) }.joined() }
+    }
+
     private static func computeTag(secret: Data, version: UInt8, nodeId: UInt8, flags: UInt8, bucket: UInt32) -> Data {
         var msg = Data(capacity: 9)
         let label: UInt8 = version == versionV2 ? 0x32 : 0x31 // "DP2" / legacy "DP1"
@@ -61,7 +87,8 @@ enum DPProtocol {
         msg.append(flags)
         var be = bucket.bigEndian
         withUnsafeBytes(of: &be) { msg.append(contentsOf: $0) }
-        let key = SymmetricKey(data: secret)
+        // v1 (legacy) frames are keyed with secret.hex itself; v2 with the sender's derived tag key.
+        let key = version == versionV2 ? bleTagKey(secret: secret, nodeId: nodeId) : SymmetricKey(data: secret)
         let mac = HMAC<SHA256>.authenticationCode(for: msg, using: key)
         return Data(mac.prefix(8))
     }
@@ -74,8 +101,63 @@ enum DPProtocol {
         var be = bucket.bigEndian
         withUnsafeBytes(of: &be) { msg.append(contentsOf: $0) }
         msg.append(tag.prefix(8))
-        let mac = HMAC<SHA256>.authenticationCode(for: msg, using: SymmetricKey(data: secret))
+        let mac = HMAC<SHA256>.authenticationCode(for: msg, using: bleEncKey(secret: secret))
         return Array(mac.prefix(2))
+    }
+
+    /// Prefix of a pairing code; also the domain label of its checksum.
+    static let pairingPrefix = "DPK1"
+    private static let base32Alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
+
+    private static func pairingChecksum(_ secret: Data) -> Data {
+        Data(SHA256.hash(data: Data(pairingPrefix.utf8) + secret).prefix(3))
+    }
+
+    /// Human-typeable form of secret.hex (PROTOCOL.md "Pairing code"): "DPK1-" and 14 groups of 4 base32
+    /// characters encoding secret || SHA-256("DPK1" || secret)[0..<3]. Only shown on an explicit --pair.
+    static func encodePairingCode(secret: Data) -> String? {
+        guard secret.count == 32 else { return nil }
+        let raw = secret + pairingChecksum(secret)
+        var out = pairingPrefix
+        var buffer = 0
+        var bits = 0
+        var chars = 0
+        for byte in raw {
+            buffer = ((buffer << 8) | Int(byte)) & 0xFFFF
+            bits += 8
+            while bits >= 5 {
+                if chars % 4 == 0 { out.append("-") }
+                out.append(base32Alphabet[(buffer >> (bits - 5)) & 31])
+                bits -= 5
+                chars += 1
+            }
+        }
+        return out
+    }
+
+    /// Parses a pairing code (case, spaces and dashes are ignored). Nil when malformed or the checksum fails.
+    static func decodePairingCode(_ code: String) -> Data? {
+        var clean = code.uppercased().filter { !$0.isWhitespace && $0 != "-" }
+        if clean.hasPrefix(pairingPrefix) { clean.removeFirst(pairingPrefix.count) }
+        guard clean.count == 56 else { return nil }
+        var raw = Data(capacity: 35)
+        var buffer = 0
+        var bits = 0
+        for ch in clean {
+            guard let v = base32Alphabet.firstIndex(of: ch) else { return nil }
+            buffer = ((buffer << 5) | v) & 0xFFFF
+            bits += 5
+            if bits >= 8 {
+                raw.append(UInt8(truncatingIfNeeded: buffer >> (bits - 8)))
+                bits -= 8
+            }
+        }
+        guard raw.count == 35 else { return nil }
+        let secret = raw.prefix(32)
+        let check = raw.suffix(3)
+        var acc: UInt8 = 0
+        for (a, b) in zip(check, pairingChecksum(Data(secret))) { acc |= a ^ b }
+        return acc == 0 ? Data(secret) : nil
     }
 
     static func buildPayload(secret: Data, nodeId: UInt8, flags: UInt8, epochSec: Int64 = Int64(Date().timeIntervalSince1970), version: UInt8 = DPProtocol.version) -> Data {

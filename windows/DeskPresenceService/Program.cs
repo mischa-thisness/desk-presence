@@ -1084,16 +1084,17 @@ internal static class CredentialVault
         finally { CryptographicOperations.ZeroMemory(key); }
     }
 
-    public static void SaveEncryptedCredential(string domain, string username, string password, string userSid, byte[] secretEntropy)
+    /// <summary>
+    /// Encrypts the unlock credential with DPAPI (LocalMachine) using the entropy derived from
+    /// <paramref name="secret"/> (DPProtocol.DpapiEntropy), never secret.hex itself.
+    /// </summary>
+    public static void SaveEncryptedCredential(string domain, string username, string password, string userSid, byte[] secret)
     {
         string payload = $"{domain}\0{username}\0{password}\0{userSid}";
         byte[] plain = Encoding.Unicode.GetBytes(payload);
         try
         {
-            byte[] cipher = ProtectedData.Protect(plain, secretEntropy, DataProtectionScope.LocalMachine);
-            string? untrusted = UntrustedDataDirReason(ProgramDataDir);
-            if (untrusted != null) throw new UnauthorizedAccessException($"{ProgramDataDir} is not trusted ({untrusted}); the credential was not written.");
-            ReplaceFileWithNew(CredPath, cipher);
+            WriteCredentialBlob(plain, secret);
         }
         finally
         {
@@ -1101,16 +1102,64 @@ internal static class CredentialVault
         }
     }
 
-    public static bool HasCredential() => File.Exists(CredPath);
-
-    public static (bool ok, string info) VerifyDecryptable(byte[] secretEntropy)
+    private static void WriteCredentialBlob(byte[] plain, byte[] secret)
     {
-        if (!File.Exists(CredPath)) return (false, "missing_cred_file");
-        if (secretEntropy.Length != 32) return (false, "missing_secret");
+        byte[] entropy = DPProtocol.DpapiEntropy(secret);
         try
         {
-            byte[] cipher = File.ReadAllBytes(CredPath);
-            byte[] plain = ProtectedData.Unprotect(cipher, secretEntropy, DataProtectionScope.LocalMachine);
+            byte[] cipher = ProtectedData.Protect(plain, entropy, DataProtectionScope.LocalMachine);
+            string? untrusted = UntrustedDataDirReason(ProgramDataDir);
+            if (untrusted != null) throw new UnauthorizedAccessException($"{ProgramDataDir} is not trusted ({untrusted}); the credential was not written.");
+            ReplaceFileWithNew(CredPath, cipher);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(entropy);
+        }
+    }
+
+    /// <summary>
+    /// Decrypts cred.dpapi with the derived entropy, or with secret.hex itself for a credential stored before
+    /// key derivation (<paramref name="legacy"/> is then true). Returns null when neither works.
+    /// </summary>
+    private static byte[]? UnprotectCredential(byte[] secret, out bool legacy)
+    {
+        legacy = false;
+        byte[] cipher = File.ReadAllBytes(CredPath);
+        byte[] entropy = DPProtocol.DpapiEntropy(secret);
+        try
+        {
+            return ProtectedData.Unprotect(cipher, entropy, DataProtectionScope.LocalMachine);
+        }
+        catch (CryptographicException)
+        {
+            try
+            {
+                byte[] plain = ProtectedData.Unprotect(cipher, secret, DataProtectionScope.LocalMachine);
+                legacy = true;
+                return plain;
+            }
+            catch (CryptographicException)
+            {
+                return null;
+            }
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(entropy);
+        }
+    }
+
+    public static bool HasCredential() => File.Exists(CredPath);
+
+    public static (bool ok, string info) VerifyDecryptable(byte[] secret)
+    {
+        if (!File.Exists(CredPath)) return (false, "missing_cred_file");
+        if (secret.Length != 32) return (false, "missing_secret");
+        try
+        {
+            byte[]? plain = UnprotectCredential(secret, out bool legacy);
+            if (plain == null) return (false, "dpapi_err:wrong_secret_or_machine");
             try
             {
                 string decoded = Encoding.Unicode.GetString(plain);
@@ -1118,7 +1167,7 @@ internal static class CredentialVault
                 if (parts.Length < 3 || string.IsNullOrEmpty(parts[1]) || string.IsNullOrEmpty(parts[2]))
                     return (false, "malformed_cred_payload");
                 string sidNote = parts.Length >= 4 && !string.IsNullOrEmpty(parts[3]) ? parts[3] : "(no-sid-v1)";
-                return (true, $"{parts[0]}\\{parts[1]} sid={sidNote}");
+                return (true, $"{parts[0]}\\{parts[1]} sid={sidNote}{(legacy ? " entropy=legacy" : "")}");
             }
             finally
             {
@@ -1128,6 +1177,29 @@ internal static class CredentialVault
         catch (Exception ex)
         {
             return (false, $"dpapi_err:{ex.GetType().Name}");
+        }
+    }
+
+    /// <summary>
+    /// Re-encrypts cred.dpapi under <paramref name="newSecret"/>'s derived entropy after decrypting it with
+    /// <paramref name="oldSecret"/> (derived or legacy entropy). With identical secrets this upgrades a credential
+    /// stored before key derivation. Returns "none" without a credential, "current" when nothing had to change,
+    /// "rewrapped" after writing, or throws when the credential cannot be decrypted or written. Needs elevation.
+    /// </summary>
+    public static string RewrapCredential(byte[] oldSecret, byte[] newSecret)
+    {
+        if (!File.Exists(CredPath)) return "none";
+        byte[]? plain = UnprotectCredential(oldSecret, out bool legacy)
+            ?? throw new CryptographicException($"{CredPath} cannot be decrypted with the current secret.hex; run --set-unlock-password after the change.");
+        try
+        {
+            if (!legacy && oldSecret.AsSpan().SequenceEqual(newSecret)) return "current";
+            WriteCredentialBlob(plain, newSecret);
+            return "rewrapped";
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(plain);
         }
     }
 
@@ -1458,6 +1530,18 @@ public static class Program
             Console.WriteLine("Cleared DeskPresence Windows unlock credential.");
             return 0;
         }
+        if (args.Contains("--pair"))
+        {
+            return RunPair();
+        }
+        if (args.Contains("--pair-import"))
+        {
+            return RunPairImport();
+        }
+        if (args.Contains("--rotate-secret"))
+        {
+            return RunRotateSecret();
+        }
         if (args.Contains("--sync-system-secret"))
         {
             try
@@ -1503,6 +1587,10 @@ public static class Program
         {
             string? warning = CredentialVault.EnsureProgramDataPermissions(SecretPath);
             if (warning != null) AppendEventLog($"programdata_untrusted_reset: {warning}");
+            // A credential stored before per-purpose keys used secret.hex itself as DPAPI entropy; move it to the
+            // derived entropy once (the Credential Provider reads both).
+            if (_secret.Length == 32 && CredentialVault.RewrapCredential(_secret, _secret) == "rewrapped")
+                AppendEventLog("dpapi_entropy_upgraded: cred.dpapi now uses the derived dpapi-entropy key");
         }
         catch { /* Non-elevated run: skip ProgramData ACL sync */ }
 
@@ -1598,6 +1686,9 @@ public static class Program
               --clear-unlock-password      Delete DPAPI unlock credential
               --clear-history              Delete the presence history (events.log, events.log.1)
               --sync-system-secret         Copy secret.hex to C:\ProgramData\DeskPresence (ACL locked)
+              --pair                       Create secret.hex if missing and show its pairing code (DPK1-...)
+              --pair-import                Read a pairing code from stdin and install it as secret.hex
+              --rotate-secret              Replace secret.hex with a new key, re-encrypt cred.dpapi, show the new code
               --mcp-config [client]        Print MCP client JSON (http|stdio|claude|cursor|antigravity|codex|vscode)
               --include-token              With --mcp-config: embed the per-install agent_token instead of a placeholder
             """);
@@ -1625,7 +1716,7 @@ public static class Program
             byte flags = DPProtocol.FlagWirelessDocked | DPProtocol.FlagScreenOn | DPProtocol.FlagSleepMode;
             byte[] payload = DPProtocol.BuildPayload(secret, DPProtocol.NodePixel, flags, epoch);
             string hex = Convert.ToHexString(payload).ToLowerInvariant();
-            Expect(hex == "02bffb039172803a792f8588bc6b45", $"BLE v2 payload vector match ({hex})");
+            Expect(hex == "02b68603917280f728d159d72bfcd1", $"BLE v2 payload vector match ({hex})");
 
             var pkt = DPProtocol.VerifyPayload(secret, payload, epoch + 15);
             Expect(pkt != null && pkt.Value.NodeId == DPProtocol.NodePixel && pkt.Value.Flags == flags
@@ -1642,7 +1733,7 @@ public static class Program
             Expect(legacyHex == "01011503917280dcdb479fdba91d56" && legacyPkt != null && legacyPkt.Value.Flags == flags
                    && legacyPkt.Value.PayloadVersion == DPProtocol.VersionV1 && legacyName != null && legacyName.AsSpan().SequenceEqual(legacyPayload),
                 $"Legacy v1 vector still builds and verifies ({legacyHex})");
-            var v2Name = DPProtocol.DecodeLocalName("DPAr_7A5FygDp5L4WIvGtF");
+            var v2Name = DPProtocol.DecodeLocalName("DPAraGA5FygPco0VnXK_zR");
             Expect(v2Name != null && v2Name.AsSpan().SequenceEqual(payload), "v2 macOS LocalName vector decodes to the v2 payload");
             byte[] flippedCt = (byte[])payload.Clone();
             flippedCt[2] ^= DPProtocol.FlagDeviceUnlocked;
@@ -1669,14 +1760,44 @@ public static class Program
                    && !DPProtocol.TryParsePipeChallenge("DP2-CHALLENGE:1:" + nonce + ":x", out _, out _),
                 "Pipe challenge DP2-CHALLENGE:<session>:<32 lowercase hex nonce> parses strictly");
             string unlockFrame = Encoding.ASCII.GetString(DPProtocol.BuildPipeCommand(secret, "UNLOCK", 1, nonce));
-            Expect(unlockFrame == "DP2-UNLOCK:1:" + nonce + ":6E0E0B1AB98A852D1546DB3AA5F69E9A680ACF234A830CF568269E1D7F468CF7\n",
-                "Pipe command DP2 vector (HMAC-SHA256 over verb, session id and the provider's nonce)");
+            Expect(unlockFrame == "DP2-UNLOCK:1:" + nonce + ":4C560E13E9BD282839C62BA551AFE964D62D011F9C6D2438FA2994FD45FA05F6\n",
+                "Pipe command DP2 vector (HMAC-SHA256 under the derived pipe key over verb, session id and the provider's nonce)");
             foreach (var verb in new[] { "UNLOCK", "WAKE", "SLEEP" })
             {
                 var parts = Encoding.ASCII.GetString(DPProtocol.BuildPipeCommand(secret, verb, 7, nonce)).Trim().Split(':');
                 Expect(parts.Length == 4 && parts[0] == $"DP2-{verb}" && parts[1] == "7" && parts[2] == nonce && parts[3].Length == 64,
                     $"Pipe command token DP2-{verb}");
             }
+            Expect(Convert.ToHexString(DPProtocol.BleTagKey(secret, DPProtocol.NodePixel)).ToLowerInvariant() == "f57328e4df6438ea155ee4e9fa7a0b8002ff73eae033f970b30813728b27ea6c"
+                   && Convert.ToHexString(DPProtocol.BleEncKey(secret)).ToLowerInvariant() == "21393fd62cae51eb8eb236ab9fc19a77b3707f5e2dfbe160eda10ec52a6286e7"
+                   && Convert.ToHexString(DPProtocol.PipeKey(secret)).ToLowerInvariant() == "71ff460073da3ed5947d18e9295d555b5294ebf772af6c4f420ab148b3464b65"
+                   && Convert.ToHexString(DPProtocol.DpapiEntropy(secret)).ToLowerInvariant() == "c32496e89f6e34712c7c4d1f2c41af8e50f6fd080cc68ee961dc70630bd959f9",
+                "HKDF-SHA256 per-purpose key vectors (ble-tag/01, ble-enc, pipe, dpapi-entropy)");
+            Expect(!DPProtocol.BleTagKey(secret, DPProtocol.NodeWindows).AsSpan().SequenceEqual(DPProtocol.BleTagKey(secret, DPProtocol.NodePixel))
+                   && !DPProtocol.PipeKey(secret).AsSpan().SequenceEqual(secret) && !DPProtocol.DpapiEntropy(secret).AsSpan().SequenceEqual(secret),
+                "Each sender node and purpose has its own key; none equals secret.hex");
+            {
+                // A tag made with the Windows node's key cannot pass as the phone's frame.
+                byte[] cross = (byte[])payload.Clone();
+                byte[] tagMsg = { (byte)'D', (byte)'P', (byte)'2', DPProtocol.NodePixel, flags, cross[3], cross[4], cross[5], cross[6] };
+                HMACSHA256.HashData(DPProtocol.BleTagKey(secret, DPProtocol.NodeWindows), tagMsg).AsSpan(0, 8).CopyTo(cross.AsSpan(7, 8));
+                byte[] ksMsg = new byte[16];
+                "DP2E"u8.CopyTo(ksMsg);
+                cross.AsSpan(3, 4).CopyTo(ksMsg.AsSpan(4));
+                cross.AsSpan(7, 8).CopyTo(ksMsg.AsSpan(8));
+                byte[] ks = HMACSHA256.HashData(DPProtocol.BleEncKey(secret), ksMsg);
+                cross[1] = (byte)(DPProtocol.NodePixel ^ ks[0]);
+                cross[2] = (byte)(flags ^ ks[1]);
+                Expect(DPProtocol.VerifyPayload(secret, cross, epoch) == null, "A v2 frame signed with another node's key is rejected");
+            }
+            string pairCode = DPProtocol.EncodePairingCode(secret);
+            var pairBack = DPProtocol.DecodePairingCode(pairCode.ToLowerInvariant().Replace('-', ' '));
+            Expect(pairCode == "DPK1-AERU-KZ4J-VPG6-6AJD-IVTY-TK6N-54AS-GRLH-RGV4-33YB-ENCW-PCNL-ZXXT-IXN7"
+                   && pairBack != null && pairBack.AsSpan().SequenceEqual(secret)
+                   && DPProtocol.DecodePairingCode(pairCode[5..]) != null
+                   && DPProtocol.DecodePairingCode(pairCode.Replace("AERU", "AERV", StringComparison.Ordinal)) == null
+                   && DPProtocol.DecodePairingCode(pairCode[..^1]) == null && DPProtocol.DecodePairingCode("") == null,
+                "Pairing code vector round-trips; typos and truncation fail the checksum");
             Expect(DPProtocol.PipeNameForSession(3) == "DeskPresenceCP-3",
                 "CP pipe name is bound to the LogonUI session (DeskPresenceCP-<session id>)");
             Expect(IsTrustedCpPipeOwner(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null))
@@ -2282,7 +2403,7 @@ public static class Program
             Expect(toolsTxt.Contains("presence_status") && toolsTxt.Contains("presence_verify_packet") && toolsTxt.Contains("presence_power_action"),
                 "POST /mcp tools/list exposes all 11 DeskPresence tools");
 
-            var verifyBody = new StringContent("""{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"presence_verify_packet","arguments":{"local_name":"DPAr_7A5FygDp5L4WIvGtF","now_epoch_sec":1795910410}}}""", Encoding.UTF8, "application/json");
+            var verifyBody = new StringContent("""{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"presence_verify_packet","arguments":{"local_name":"DPAraGA5FygPco0VnXK_zR","now_epoch_sec":1795910410}}}""", Encoding.UTF8, "application/json");
             string verifyTxt = http.PostAsync($"{baseUrl}/mcp", verifyBody).GetAwaiter().GetResult().Content.ReadAsStringAsync().GetAwaiter().GetResult();
             Expect(verifyTxt.Contains("\"valid\": true") || verifyTxt.Contains("\"valid\":true"),
                 "POST /mcp presence_verify_packet verifies signed frame without exposing secret");
@@ -2513,6 +2634,185 @@ public static class Program
         if (dataDirWarning != null) Console.Error.WriteLine($"WARNING: {dataDirWarning}");
         CredentialVault.SaveEncryptedCredential(domain, user, pw, sid, _secret);
         Console.WriteLine($"Verified via LogonUserW & saved DPAPI-encrypted unlock credential for {domain}\\{user} (SID {sid}).");
+        return 0;
+    }
+
+    /// <summary>
+    /// Writes secret.hex atomically with an owner-only ACL (the user, SYSTEM, Administrators). An existing file, or
+    /// a link planted in its place, is replaced and never written through.
+    /// </summary>
+    private static void WriteUserSecretFile(byte[] secret)
+    {
+        string? unsafeDir = StateDirProblem(UserConfigDir);
+        if (unsafeDir != null) throw new IOException($"Refusing to write {SecretPath}: {unsafeDir}");
+        Directory.CreateDirectory(UserConfigDir);
+        string tmp = SecretPath + ".tmp";
+        File.Delete(tmp);
+        byte[] bytes = Encoding.ASCII.GetBytes(Convert.ToHexString(secret).ToLowerInvariant() + "\n");
+        try
+        {
+            using var fs = new FileInfo(tmp).Create(FileMode.CreateNew, FileSystemRights.Read | FileSystemRights.Write,
+                FileShare.None, 4096, FileOptions.WriteThrough, AgentServer.BuildOwnerOnlyFileSecurity());
+            fs.Write(bytes, 0, bytes.Length);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(bytes);
+        }
+        File.Move(tmp, SecretPath, overwrite: true);
+    }
+
+    /// <summary>
+    /// Makes <paramref name="newSecret"/> this machine's key: re-encrypts an existing cred.dpapi under it, writes
+    /// secret.hex and refreshes the ProgramData copy the Credential Provider reads. With a Credential Provider
+    /// install (C:\ProgramData\DeskPresence) this needs an elevated prompt, so the provider never ends up with a
+    /// different key than the daemon. Returns false (after printing why) when nothing or not everything was changed.
+    /// </summary>
+    private static bool InstallSecret(byte[] newSecret)
+    {
+        bool cpInstalled = Directory.Exists(CredentialVault.ProgramDataDir);
+        if (cpInstalled && !ElevationGuard.IsElevated)
+        {
+            Console.Error.WriteLine($"{CredentialVault.ProgramDataDir} exists, so the Credential Provider's copy of the key and the stored "
+                                    + "unlock credential must change too. Run this again from an elevated (Administrator) prompt. Nothing was changed.");
+            return false;
+        }
+        string rewrap = "none";
+        if (cpInstalled && CredentialVault.HasCredential())
+        {
+            if (_secret.Length != 32)
+            {
+                Console.Error.WriteLine($"{CredentialVault.CredPath} exists but no current secret.hex is loaded to decrypt it. "
+                                        + "Run --clear-unlock-password first, then --set-unlock-password after pairing. Nothing was changed.");
+                return false;
+            }
+            var (ok, info) = CredentialVault.VerifyDecryptable(_secret);
+            if (!ok)
+            {
+                Console.Error.WriteLine($"The stored unlock credential cannot be decrypted with the current secret.hex ({info}). "
+                                        + "Run --clear-unlock-password first, then --set-unlock-password after pairing. Nothing was changed.");
+                return false;
+            }
+        }
+        try
+        {
+            if (cpInstalled)
+            {
+                string? warning = CredentialVault.EnsureProgramDataPermissions(SecretPath);
+                if (warning != null) Console.Error.WriteLine($"WARNING: {warning}");
+                if (_secret.Length == 32) rewrap = CredentialVault.RewrapCredential(_secret, newSecret);
+            }
+            WriteUserSecretFile(newSecret);
+            if (cpInstalled) CredentialVault.EnsureProgramDataPermissions(SecretPath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or CryptographicException)
+        {
+            Console.Error.WriteLine($"Pairing did not complete: {ex.Message}");
+            if (rewrap == "rewrapped")
+                Console.Error.WriteLine("The unlock credential was already re-encrypted for the new key; finish by fixing the error and re-running, "
+                                        + "or run --set-unlock-password once secret.hex holds the new key.");
+            return false;
+        }
+        if (_secret.Length == 32) CryptographicOperations.ZeroMemory(_secret);
+        _secret = (byte[])newSecret.Clone();
+        Console.WriteLine($"Installed the new key in {SecretPath}{(cpInstalled ? $" and {CredentialVault.SystemSecretPath}" : "")}.");
+        if (rewrap == "rewrapped") Console.WriteLine($"Re-encrypted {CredentialVault.CredPath} for the new key.");
+        Console.WriteLine("Restart the DeskPresence daemon (Task Scheduler: End and Run the \\DeskPresence task, or sign out and in) so it loads the new key.");
+        return true;
+    }
+
+    private static void PrintPairingCode(byte[] secret)
+    {
+        Console.WriteLine();
+        Console.WriteLine("  " + DPProtocol.EncodePairingCode(secret));
+        Console.WriteLine();
+        Console.WriteLine("This code IS the shared key: anyone who sees it can pose as your phone. Enter it on the phone");
+        Console.WriteLine("(DeskBeacon > Pair with desk) and on other workstations (--pair-import), then clear this window.");
+    }
+
+    private static int RunPair()
+    {
+        if (_secret.Length != 32)
+        {
+            if (File.Exists(SecretPath))
+            {
+                Console.Error.WriteLine($"{SecretPath} exists but is not a 64-hex-character key; fix or delete it first. Nothing was changed.");
+                return 1;
+            }
+            byte[] fresh = RandomNumberGenerator.GetBytes(32);
+            try
+            {
+                if (!InstallSecret(fresh)) return 1;
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(fresh);
+            }
+            Console.WriteLine($"Created a new 256-bit key in {SecretPath}.");
+        }
+        else
+        {
+            // Re-assert the owner-only ACL on an existing key (it may have been copied in with inherited permissions).
+            try { new FileInfo(SecretPath).SetAccessControl(AgentServer.BuildOwnerOnlyFileSecurity()); }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or InvalidOperationException) { }
+        }
+        PrintPairingCode(_secret);
+        return 0;
+    }
+
+    private static int RunPairImport()
+    {
+        string code;
+        if (Console.IsInputRedirected)
+        {
+            code = Console.In.ReadToEnd();
+        }
+        else
+        {
+            Console.Write("Pairing code (DPK1-...): ");
+            code = ReadMaskedLine();
+            Console.WriteLine();
+        }
+        byte[]? secret = DPProtocol.DecodePairingCode(code);
+        if (secret == null)
+        {
+            Console.Error.WriteLine("That is not a valid pairing code (wrong length or checksum). Nothing was changed.");
+            return 1;
+        }
+        try
+        {
+            if (_secret.Length == 32 && CryptographicOperations.FixedTimeEquals(secret, _secret))
+            {
+                Console.WriteLine($"{SecretPath} already holds this key.");
+                return 0;
+            }
+            return InstallSecret(secret) ? 0 : 1;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(secret);
+        }
+    }
+
+    private static int RunRotateSecret()
+    {
+        if (_secret.Length != 32)
+        {
+            Console.Error.WriteLine($"No valid key in {SecretPath} to rotate; use --pair to create one.");
+            return 1;
+        }
+        byte[] fresh = RandomNumberGenerator.GetBytes(32);
+        try
+        {
+            if (!InstallSecret(fresh)) return 1;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(fresh);
+        }
+        Console.WriteLine("Rotated the shared key. Until the phone and the other workstations have the new code, their beacons do");
+        Console.WriteLine("not verify here (the phone counts as absent, so this machine may lock) and nothing is auto-unlocked.");
+        PrintPairingCode(_secret);
         return 0;
     }
 

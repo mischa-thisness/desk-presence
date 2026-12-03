@@ -279,6 +279,29 @@ static bool ComputeHmacSha256(const std::vector<uint8_t>& key, const std::string
     return ok;
 }
 
+// HKDF-SHA256 (RFC 5869), one 32-byte output block, with the fixed DeskPresence salt: the per-purpose
+// keys of PROTOCOL.md "Key derivation" ("desk-presence/v1/pipe", "desk-presence/v1/dpapi-entropy").
+static bool DeriveKey(const std::vector<uint8_t>& secret, const char* label, std::vector<uint8_t>& out) {
+    static const char kSalt[] = "desk-presence/kdf/v1";
+    const std::vector<uint8_t> salt(kSalt, kSalt + sizeof(kSalt) - 1);
+    std::string ikm(reinterpret_cast<const char*>(secret.data()), secret.size());
+    uint8_t prk[32]{};
+    bool ok = !ikm.empty() && ComputeHmacSha256(salt, ikm, prk);
+    if (!ikm.empty()) SecureZeroMemory(&ikm[0], ikm.size());
+    std::vector<uint8_t> prkKey(prk, prk + sizeof(prk));
+    SecureZeroMemory(prk, sizeof(prk));
+    std::string info(label);
+    info.push_back(static_cast<char>(0x01));
+    out.assign(32, 0);
+    ok = ok && ComputeHmacSha256(prkKey, info, out.data());
+    SecureZeroMemory(prkKey.data(), prkKey.size());
+    if (!ok) {
+        SecureZeroMemory(out.data(), out.size());
+        out.clear();
+    }
+    return ok;
+}
+
 // Fresh per-connection challenge nonce: 16 random bytes as 32 lowercase hex characters.
 static bool MakeNonceHex(std::string& out) {
     uint8_t raw[16]{};
@@ -297,7 +320,8 @@ static bool VerifyPipeCommand(const std::string& line, const std::vector<uint8_t
                               DWORD expectedSession, const std::string& expectedNonce, std::string& verbOut) {
     // Expected: DP2-<VERB>:<session_id>:<nonce>:<64_hex_hmac>  where <VERB> in {UNLOCK, WAKE, SLEEP},
     // <session_id> is this LogonUI's session and <nonce> the challenge sent on this connection.
-    // HMAC-SHA256 covers "DP2-<VERB>:<session_id>:<nonce>", so a frame is only valid once, here.
+    // HMAC-SHA256 covers "DP2-<VERB>:<session_id>:<nonce>", so a frame is only valid once, here. The MAC key
+    // is the pipe key derived from secret.hex, never secret.hex itself.
     std::string trimmed = line;
     while (!trimmed.empty() && (trimmed.back() == '\n' || trimmed.back() == '\r')) trimmed.pop_back();
     if (trimmed.rfind("DP2-", 0) != 0) return false;
@@ -319,7 +343,11 @@ static bool VerifyPipeCommand(const std::string& line, const std::vector<uint8_t
 
     uint8_t expected[32]{};
     std::string msg = trimmed.substr(0, c3);
-    if (!ComputeHmacSha256(secret, msg, expected)) return false;
+    std::vector<uint8_t> pipeKey;
+    if (!DeriveKey(secret, "desk-presence/v1/pipe", pipeKey)) return false;
+    bool macOk = ComputeHmacSha256(pipeKey, msg, expected);
+    SecureZeroMemory(pipeKey.data(), pipeKey.size());
+    if (!macOk) return false;
 
     uint8_t diff = 0;
     for (int i = 0; i < 32; ++i) diff |= (gotMac[i] ^ expected[i]);
@@ -348,12 +376,24 @@ static bool LoadAndDecryptCred(const std::vector<uint8_t>& secret, DecryptedCred
     std::vector<uint8_t> cipher;
     if (!ReadAllBytes(Paths().credPath.c_str(), cipher)) return false;
 
+    // The daemon stores the credential under the derived dpapi-entropy key. A credential stored by an older
+    // daemon used secret.hex itself as entropy; it is still read (the daemon re-encrypts it on its next start).
+    std::vector<uint8_t> entropy;
+    if (!DeriveKey(secret, "desk-presence/v1/dpapi-entropy", entropy)) return false;
     DATA_BLOB inBlob{ static_cast<DWORD>(cipher.size()), cipher.data() };
-    DATA_BLOB entBlob{ static_cast<DWORD>(secret.size()), const_cast<BYTE*>(secret.data()) };
+    DATA_BLOB entBlob{ static_cast<DWORD>(entropy.size()), entropy.data() };
     DATA_BLOB outBlob{};
-    if (!CryptUnprotectData(&inBlob, nullptr, &entBlob, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &outBlob)) {
-        LogCp("CryptUnprotectData failed: err=%lu", GetLastError());
-        return false;
+    BOOL unprotected = CryptUnprotectData(&inBlob, nullptr, &entBlob, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &outBlob);
+    DWORD derivedErr = unprotected ? 0 : GetLastError();
+    SecureZeroMemory(entropy.data(), entropy.size());
+    if (!unprotected) {
+        DATA_BLOB legacyBlob{ static_cast<DWORD>(secret.size()), const_cast<BYTE*>(secret.data()) };
+        unprotected = CryptUnprotectData(&inBlob, nullptr, &legacyBlob, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &outBlob);
+        if (!unprotected) {
+            LogCp("CryptUnprotectData failed: err=%lu legacy_err=%lu", derivedErr, GetLastError());
+            return false;
+        }
+        LogCp("cred.dpapi uses the legacy entropy; the daemon re-encrypts it on its next elevated start");
     }
 
     size_t wcharCount = outBlob.cbData / sizeof(wchar_t);

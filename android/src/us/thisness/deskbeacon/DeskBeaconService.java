@@ -50,6 +50,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.Arrays;
 import java.util.Locale;
 
 public class DeskBeaconService extends Service {
@@ -611,11 +612,7 @@ public class DeskBeaconService extends Service {
             String content = new String(readBounded(seed, MAX_SEED_BYTES), StandardCharsets.UTF_8).trim();
             byte[] parsed = Protocol.hexToBytes(content);
             if (parsed != null) {
-                File dest = privateSecretFile();
-                try (FileOutputStream fos = new FileOutputStream(dest)) {
-                    fos.write((content + "\n").getBytes(StandardCharsets.UTF_8));
-                }
-                restrictToOwner(dest);
+                writePrivateSecret(this, parsed);
                 secretKey = parsed;
                 Log.i(TAG, "Ingested shared HMAC secret into credential-encrypted storage");
             }
@@ -630,6 +627,42 @@ public class DeskBeaconService extends Service {
             if (!seed.delete()) {
                 Log.w(TAG, "Could not delete seed file");
             }
+        }
+    }
+
+    /**
+     * Writes the shared key into credential-encrypted app storage (owner-only, replaced atomically). Used by
+     * the adb seed file and by "Pair with desk".
+     */
+    static void writePrivateSecret(Context ctx, byte[] key) throws IOException {
+        File dest = new File(ctx.getFilesDir(), "secret.hex");
+        File tmp = new File(ctx.getFilesDir(), "secret.hex.tmp");
+        byte[] text = (Protocol.bytesToHex(key) + "\n").getBytes(StandardCharsets.US_ASCII);
+        try (FileOutputStream fos = new FileOutputStream(tmp)) {
+            fos.write(text);
+            fos.getFD().sync();
+        } finally {
+            Arrays.fill(text, (byte) 0);
+        }
+        restrictToOwner(tmp);
+        if (!tmp.renameTo(dest)) {
+            tmp.delete();
+            throw new IOException("could not replace " + dest.getName());
+        }
+    }
+
+    static boolean hasPairedSecret(Context ctx) {
+        return new File(ctx.getFilesDir(), "secret.hex").exists();
+    }
+
+    /** Stores a key entered through "Pair with desk" and makes a running service load it right away. */
+    static void installPairedSecret(Context ctx, byte[] key) throws IOException {
+        writePrivateSecret(ctx, key);
+        Log.i(TAG, "Installed shared HMAC secret from a pairing code");
+        if (hasBluetoothPermissions(ctx)) {
+            Intent i = new Intent(ctx, DeskBeaconService.class);
+            i.setAction(ACTION_RELOAD_CONFIG);
+            ctx.startForegroundService(i);
         }
     }
 

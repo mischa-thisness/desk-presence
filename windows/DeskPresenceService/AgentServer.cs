@@ -226,7 +226,7 @@ public sealed class AgentServer : IDisposable
         }
     }
 
-    private static FileSecurity BuildOwnerOnlyFileSecurity()
+    internal static FileSecurity BuildOwnerOnlyFileSecurity()
     {
         var sec = new FileSecurity();
         sec.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);

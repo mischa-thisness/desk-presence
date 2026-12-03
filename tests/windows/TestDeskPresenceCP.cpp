@@ -371,11 +371,19 @@ int wmain(int argc, wchar_t** argv) {
     }
     Expect(true, "DLL built with test hooks (private temp data dir + unique pipe name)");
 
+    auto hexBytes = [](const std::string& hex) {
+        std::vector<uint8_t> out(hex.size() / 2);
+        for (size_t i = 0; i < out.size(); ++i) {
+            out[i] = static_cast<uint8_t>(std::stoi(hex.substr(i * 2, 2), nullptr, 16));
+        }
+        return out;
+    };
     const std::string secretHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    std::vector<uint8_t> secretBytes(32);
-    for (size_t i = 0; i < 32; ++i) {
-        secretBytes[i] = static_cast<uint8_t>(std::stoi(secretHex.substr(i * 2, 2), nullptr, 16));
-    }
+    const std::vector<uint8_t> secretBytes = hexBytes(secretHex);
+    // HKDF-SHA256 keys of this secret (PROTOCOL.md "Key derivation" vectors): the daemon signs pipe frames
+    // with the pipe key and stores cred.dpapi under the dpapi-entropy key, so the DLL must derive the same.
+    const std::vector<uint8_t> pipeKey = hexBytes("71ff460073da3ed5947d18e9295d555b5294ebf772af6c4f420ab148b3464b65");
+    std::vector<uint8_t> dpapiEntropy = hexBytes("c32496e89f6e34712c7c4d1f2c41af8e50f6fd080cc68ee961dc70630bd959f9");
 
     {
         std::ofstream f(secretPath.c_str(), std::ios::binary | std::ios::trunc);
@@ -402,16 +410,19 @@ int wmain(int argc, wchar_t** argv) {
 
     DATA_BLOB inBlob{ static_cast<DWORD>(credJoined.size() * sizeof(wchar_t)),
                       reinterpret_cast<BYTE*>(const_cast<wchar_t*>(credJoined.data())) };
-    DATA_BLOB entBlob{ static_cast<DWORD>(secretBytes.size()), secretBytes.data() };
-    DATA_BLOB cipherBlob{};
-    BOOL dpapiOk = CryptProtectData(&inBlob, nullptr, &entBlob, nullptr, nullptr,
-        CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN, &cipherBlob);
-    Expect(dpapiOk != FALSE, "CryptProtectData created test cred.dpapi");
-    if (dpapiOk) {
-        std::ofstream cf(credPath.c_str(), std::ios::binary | std::ios::trunc);
-        cf.write(reinterpret_cast<const char*>(cipherBlob.pbData), cipherBlob.cbData);
-        LocalFree(cipherBlob.pbData);
-    }
+    auto writeCred = [&](std::vector<uint8_t> entropy) {
+        DATA_BLOB entBlob{ static_cast<DWORD>(entropy.size()), entropy.data() };
+        DATA_BLOB cipherBlob{};
+        BOOL ok = CryptProtectData(&inBlob, nullptr, &entBlob, nullptr, nullptr,
+            CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN, &cipherBlob);
+        if (ok) {
+            std::ofstream cf(credPath.c_str(), std::ios::binary | std::ios::trunc);
+            cf.write(reinterpret_cast<const char*>(cipherBlob.pbData), cipherBlob.cbData);
+            LocalFree(cipherBlob.pbData);
+        }
+        return ok != FALSE;
+    };
+    Expect(writeCred(dpapiEntropy), "CryptProtectData created test cred.dpapi (derived dpapi-entropy key)");
 
     using FnGetClassObj = HRESULT(STDAPICALLTYPE*)(REFCLSID, REFIID, void**);
     using FnCanUnload   = HRESULT(STDAPICALLTYPE*)();
@@ -455,21 +466,23 @@ int wmain(int argc, wchar_t** argv) {
            "Idle GetCredentialCount returns 0 tiles (Windows Hello untouched)");
 
     // Pipe security: every frame that does not answer this connection's challenge is rejected
-    Expect(SendCommand(secretBytes, "UNLOCK", Tamper::BadMac) == "ERR_BAD_TOKEN", "Pipe rejects a forged HMAC (ERR_BAD_TOKEN)");
-    Expect(SendCommand(secretBytes, "UNLOCK", Tamper::LegacyDp1) == "ERR_BAD_TOKEN",
+    Expect(SendCommand(pipeKey, "UNLOCK", Tamper::BadMac) == "ERR_BAD_TOKEN", "Pipe rejects a forged HMAC (ERR_BAD_TOKEN)");
+    Expect(SendCommand(pipeKey, "UNLOCK", Tamper::LegacyDp1) == "ERR_BAD_TOKEN",
            "Pipe rejects a legacy DP1 timestamp frame (no challenge nonce)");
-    Expect(SendCommand(secretBytes, "UNLOCK", Tamper::WrongNonce) == "ERR_BAD_TOKEN",
+    Expect(SendCommand(pipeKey, "UNLOCK", Tamper::WrongNonce) == "ERR_BAD_TOKEN",
            "Pipe rejects a frame signed for another nonce");
-    Expect(SendCommand(secretBytes, "UNLOCK", Tamper::WrongSession) == "ERR_BAD_TOKEN",
+    Expect(SendCommand(pipeKey, "UNLOCK", Tamper::WrongSession) == "ERR_BAD_TOKEN",
            "Pipe rejects a frame signed for another session");
+    Expect(SendCommand(secretBytes, "UNLOCK") == "ERR_BAD_TOKEN",
+           "Pipe rejects a frame keyed with secret.hex itself (only the derived pipe key is accepted)");
     Expect(mockEvents->ChangedCount() == 0, "Rejected frames never trigger CredentialsChanged");
 
     // Valid WAKE command
-    std::string wakeReply = SendCommand(secretBytes, "WAKE");
+    std::string wakeReply = SendCommand(pipeKey, "WAKE");
     Expect(wakeReply == "OK_WOKEN", "Pipe handles signed DP2-WAKE (OK_WOKEN)");
 
     // Replaying a frame that was accepted on an earlier connection fails: the nonce is per connection.
-    Expect(SendCommand(secretBytes, "WAKE", Tamper::ReplayLastFrame) == "ERR_BAD_TOKEN",
+    Expect(SendCommand(pipeKey, "WAKE", Tamper::ReplayLastFrame) == "ERR_BAD_TOKEN",
            "Pipe rejects a replayed DP2 frame (fresh nonce per connection)");
 
     // The provider keeps owning the pipe name between clients, so nobody can create a first instance.
@@ -483,7 +496,7 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     // Valid UNLOCK command
-    std::string unlockReply = SendCommand(secretBytes, "UNLOCK");
+    std::string unlockReply = SendCommand(pipeKey, "UNLOCK");
     Expect(unlockReply == "OK_TRIGGERED", "Pipe handles signed DP2-UNLOCK (OK_TRIGGERED)");
     Expect(mockEvents->WaitForChanged(2000) && mockEvents->LastContext() == kCtx,
            "CredentialsChanged(upAdviseContext) callback fired");
@@ -580,6 +593,9 @@ int wmain(int argc, wchar_t** argv) {
     // A fresh provider that stays in CPUS_LOGON must pack a plain KERB_INTERACTIVE_LOGON
     // (MessageType KerbInteractiveLogon). The user array lists another account first, so
     // the tile must be bound to the SID stored with the credential, not to index 0.
+    // This pass stores the credential the way older daemons did (secret.hex itself as DPAPI
+    // entropy), so the successful unlock below also proves the upgrade path.
+    Expect(writeCred(secretBytes), "CryptProtectData re-created cred.dpapi with the legacy entropy (secret.hex)");
     {
         // Another process grabbed the pipe name first: the provider must not serve under a name it
         // does not own (FILE_FLAG_FIRST_PIPE_INSTANCE) and only starts listening once it is gone.
@@ -623,13 +639,13 @@ int wmain(int argc, wchar_t** argv) {
 
             // LogonUI's session belongs to another user (their lock screen while ours is in the background).
             SetEnvironmentVariableW(L"DESKPRESENCE_CP_TEST_SESSION_USER_SID", otherSid.c_str());
-            Expect(SendCommand(secretBytes, "UNLOCK") == "ERR_SESSION_USER",
+            Expect(SendCommand(pipeKey, "UNLOCK") == "ERR_SESSION_USER",
                    "[LOGON] UNLOCK refused when LogonUI's session belongs to another user (ERR_SESSION_USER)");
             expectNoTile("[LOGON] no tile and no CredentialsChanged for another user's session");
 
             // Switch user / Other user screen: a fresh session nobody is logged on to.
             SetEnvironmentVariableW(L"DESKPRESENCE_CP_TEST_SESSION_USER_SID", L"none");
-            Expect(SendCommand(secretBytes, "UNLOCK") == "ERR_SESSION_USER",
+            Expect(SendCommand(pipeKey, "UNLOCK") == "ERR_SESSION_USER",
                    "[LOGON] UNLOCK refused on a Switch-user logon screen (no session owner)");
             expectNoTile("[LOGON] no tile on a Switch-user logon screen");
             SetEnvironmentVariableW(L"DESKPRESENCE_CP_TEST_SESSION_USER_SID", testSid.c_str());
@@ -637,9 +653,9 @@ int wmain(int argc, wchar_t** argv) {
             // LogonUI is not on the physical console (remote / RDP logon screen): refuse every verb.
             const std::wstring otherConsole = std::to_wstring(ownSession + 1000);
             SetEnvironmentVariableW(L"DESKPRESENCE_CP_TEST_CONSOLE_SESSION", otherConsole.c_str());
-            Expect(SendCommand(secretBytes, "UNLOCK") == "ERR_NOT_CONSOLE",
+            Expect(SendCommand(pipeKey, "UNLOCK") == "ERR_NOT_CONSOLE",
                    "[LOGON] UNLOCK refused when LogonUI's session is not the console session (ERR_NOT_CONSOLE)");
-            Expect(SendCommand(secretBytes, "WAKE") == "ERR_NOT_CONSOLE",
+            Expect(SendCommand(pipeKey, "WAKE") == "ERR_NOT_CONSOLE",
                    "[LOGON] WAKE refused when LogonUI's session is not the console session");
             expectNoTile("[LOGON] no tile for a non-console session");
             SetEnvironmentVariableW(L"DESKPRESENCE_CP_TEST_CONSOLE_SESSION", ownSessionStr.c_str());
@@ -649,7 +665,7 @@ int wmain(int argc, wchar_t** argv) {
                 auto* strangers = new MockUserArray({ otherSid });
                 pSetUsersLogon->SetUserArray(strangers);
                 strangers->Release();
-                Expect(SendCommand(secretBytes, "UNLOCK") == "ERR_NO_TILE_USER",
+                Expect(SendCommand(pipeKey, "UNLOCK") == "ERR_NO_TILE_USER",
                        "[LOGON] UNLOCK refused when the stored SID is not in the user array (no index-0 fallback)");
                 expectNoTile("[LOGON] no tile bound to another user's SID");
                 auto* logonUsersAgain = new MockUserArray({ otherSid, testSid });
@@ -657,7 +673,7 @@ int wmain(int argc, wchar_t** argv) {
                 logonUsersAgain->Release();
             }
 
-            std::string logonReply = SendCommand(secretBytes, "UNLOCK");
+            std::string logonReply = SendCommand(pipeKey, "UNLOCK");
             Expect(logonReply == "OK_TRIGGERED", "[LOGON] Pipe handles signed DP2-UNLOCK (OK_TRIGGERED)");
             Expect(logonEvents->WaitForChanged(2000) && logonEvents->LastContext() == kCtxLogon,
                    "[LOGON] CredentialsChanged(upAdviseContext) callback fired");

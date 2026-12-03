@@ -2,8 +2,11 @@ package us.thisness.deskbeacon;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.admin.DevicePolicyManager;
 import android.content.BroadcastReceiver;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -12,17 +15,23 @@ import android.content.pm.PackageManager;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
+import android.text.InputType;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 public class MainActivity extends Activity {
@@ -101,6 +110,14 @@ public class MainActivity extends Activity {
 
         root.addView(btnRow);
 
+        // Pairing: the shared key comes from a workstation's --pair / --rotate-secret code (adb seeding
+        // remains the advanced path, see README).
+        Button pairBtn = new Button(this);
+        pairBtn.setAllCaps(false);
+        pairBtn.setText("Pair with desk (enter pairing code)");
+        pairBtn.setOnClickListener(v -> showPairDialog());
+        root.addView(pairBtn);
+
         // Device admin (force-lock policy only) lets the service lock the phone when it leaves the dock
         // after its screen went off while the extended lock timeout was applied. Without it the phone
         // can wake unlocked away from the desk; see README "Android" for details.
@@ -160,6 +177,92 @@ public class MainActivity extends Activity {
     protected void onPause() {
         try { unregisterReceiver(updateReceiver); } catch (Exception ignored) {}
         super.onPause();
+    }
+
+    /**
+     * "Pair with desk": the user types the DPK1-... code a workstation shows for --pair, or scans its QR code
+     * with the system camera / Lens, copies the text and pastes it. The window is FLAG_SECURE (no screenshots
+     * or recents thumbnail of the key), and the clipboard is cleared after a successful import.
+     */
+    private void showPairDialog() {
+        float density = getResources().getDisplayMetrics().density;
+        int pad = (int) (20 * density);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(pad, pad / 2, pad, 0);
+
+        TextView hint = new TextView(this);
+        hint.setText("On a workstation run DeskPresence --pair and type the DPK1-... code it shows, or scan its QR "
+                + "code with the camera, copy the text and paste it here."
+                + (DeskBeaconService.hasPairedSecret(this) ? " This replaces the phone's current key." : ""));
+        box.addView(hint);
+
+        EditText input = new EditText(this);
+        input.setHint("DPK1-XXXX-XXXX-...");
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS | InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS);
+        input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        input.setTypeface(Typeface.MONOSPACE);
+        box.addView(input);
+
+        Button paste = new Button(this);
+        paste.setAllCaps(false);
+        paste.setText("Paste from clipboard");
+        paste.setOnClickListener(v -> {
+            CharSequence clip = readClipboardText();
+            if (clip != null) input.setText(clip);
+        });
+        box.addView(paste);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Pair with desk")
+                .setView(box)
+                .setPositiveButton("Pair", null)
+                .setNegativeButton("Cancel", null)
+                .create();
+        dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            byte[] key = Protocol.decodePairingCode(input.getText().toString());
+            if (key == null) {
+                input.setError("Not a valid pairing code (check for typos)");
+                return;
+            }
+            try {
+                DeskBeaconService.installPairedSecret(this, key);
+            } catch (IOException e) {
+                input.setError("Could not save the key: " + e.getMessage());
+                return;
+            } finally {
+                Arrays.fill(key, (byte) 0);
+            }
+            clearClipboardIfPairingCode();
+            input.setText("");
+            dialog.dismiss();
+            Toast.makeText(this, "Paired: DeskBeacon now uses the new key.", Toast.LENGTH_LONG).show();
+            refreshStatusText();
+        }));
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        }
+        dialog.show();
+    }
+
+    private CharSequence readClipboardText() {
+        ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (cm == null || !cm.hasPrimaryClip()) return null;
+        ClipData clip = cm.getPrimaryClip();
+        if (clip == null || clip.getItemCount() == 0) return null;
+        return clip.getItemAt(0).coerceToText(this);
+    }
+
+    /** The key must not linger on the clipboard once it is stored. */
+    private void clearClipboardIfPairingCode() {
+        CharSequence text = readClipboardText();
+        if (text == null) return;
+        byte[] key = Protocol.decodePairingCode(text.toString());
+        if (key == null) return;
+        Arrays.fill(key, (byte) 0);
+        ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (cm != null) cm.clearPrimaryClip();
     }
 
     private void updateSleepButtonUi() {

@@ -73,6 +73,15 @@ DP_FLAG_RAW_WIRELESS = 0x08
 DP_FLAG_SLEEP_MODE = 0x10
 # Receivers accept |bucket - now_bucket| <= 1 (a captured advert stays valid for at most ~60 s).
 DP_RECEIVER_MAX_BUCKET_SKEW = 1
+# Per-purpose keys are derived from secret.hex with HKDF-SHA256 (PROTOCOL.md "Key derivation").
+# The "v1" in the salt and labels is the key generation; it changes only if the derivation changes.
+DP_KDF_SALT = b"desk-presence/kdf/v1"
+DP_KDF_LABEL_BLE_TAG = b"desk-presence/v1/ble-tag/"  # + two lowercase hex digits of the sender's node_id
+DP_KDF_LABEL_BLE_ENC = b"desk-presence/v1/ble-enc"
+DP_KDF_LABEL_PIPE = b"desk-presence/v1/pipe"
+DP_KDF_LABEL_DPAPI = b"desk-presence/v1/dpapi-entropy"
+# Pairing code: "DPK1-" + 14 groups of 4 base32 chars encoding secret(32) || SHA-256("DPK1" || secret)[:3].
+DP_PAIRING_PREFIX = "DPK1"
 
 # Canonical snake_case <-> camelCase <-> PascalCase config key map
 CONFIG_KEY_MAP: Dict[str, Tuple[str, str, Any]] = {
@@ -753,7 +762,7 @@ def _write_json_atomic(p: Path, obj: Any) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Protocol v1/v2 HMAC-SHA256 BLE Frame Decoder & Constant-Time Verifier
+# Protocol v1/v2 HMAC-SHA256 BLE Frame Decoder & Constant-Time Verifier, HKDF keys, pairing code
 # ---------------------------------------------------------------------------
 
 def decode_local_name(local_name: str) -> Optional[bytes]:
@@ -768,15 +777,59 @@ def decode_local_name(local_name: str) -> Optional[bytes]:
         return None
 
 
+def derive_key(secret_32b: bytes, label: bytes) -> bytes:
+    """HKDF-SHA256 (RFC 5869) with the fixed DeskPresence salt, one 32-byte output block."""
+    prk = hmac.new(DP_KDF_SALT, secret_32b, hashlib.sha256).digest()
+    return hmac.new(prk, label + b"\x01", hashlib.sha256).digest()
+
+
+def ble_tag_key(secret_32b: bytes, node_id: int) -> bytes:
+    """Key that signs v2 frames sent by node_id (a different key per sender)."""
+    return derive_key(secret_32b, DP_KDF_LABEL_BLE_TAG + b"%02x" % (node_id & 0xFF))
+
+
+def ble_enc_key(secret_32b: bytes) -> bytes:
+    return derive_key(secret_32b, DP_KDF_LABEL_BLE_ENC)
+
+
 def compute_ble_tag(secret_32b: bytes, node_id: int, flags: int, bucket: int, version: int = DP_VERSION) -> bytes:
     label = b"DP2" if version == DP_VERSION_V2 else b"DP1"
     msg = label + struct.pack(">BBI", node_id & 0xFF, flags & 0xFF, bucket & 0xFFFFFFFF)
-    return hmac.new(secret_32b, msg, hashlib.sha256).digest()[:8]
+    # v1 (legacy) frames are keyed with secret.hex itself; v2 with the sender's derived tag key.
+    key = ble_tag_key(secret_32b, node_id) if version == DP_VERSION_V2 else secret_32b
+    return hmac.new(key, msg, hashlib.sha256).digest()[:8]
 
 
 def ble_v2_keystream(secret_32b: bytes, bucket: int, tag: bytes) -> bytes:
     """2-byte keystream that hides node_id and flags in a v2 frame (synthetic IV: the tag over the plaintext)."""
-    return hmac.new(secret_32b, b"DP2E" + struct.pack(">I", bucket & 0xFFFFFFFF) + tag, hashlib.sha256).digest()[:2]
+    return hmac.new(ble_enc_key(secret_32b), b"DP2E" + struct.pack(">I", bucket & 0xFFFFFFFF) + tag, hashlib.sha256).digest()[:2]
+
+
+_B32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+
+
+def pairing_code_checksum(secret_32b: bytes) -> bytes:
+    return hashlib.sha256(DP_PAIRING_PREFIX.encode("ascii") + secret_32b).digest()[:3]
+
+
+def encode_pairing_code(secret_32b: bytes) -> str:
+    """Human-typeable form of secret.hex (PROTOCOL.md "Pairing code"). Only shown on an explicit --pair."""
+    if len(secret_32b) != 32:
+        raise ValueError("secret must be 32 bytes")
+    b32 = base64.b32encode(secret_32b + pairing_code_checksum(secret_32b)).decode("ascii")
+    return DP_PAIRING_PREFIX + "-" + "-".join(b32[i:i + 4] for i in range(0, len(b32), 4))
+
+
+def decode_pairing_code(code: str) -> Optional[bytes]:
+    """Parses a pairing code (case, spaces and dashes are ignored); None when malformed or the checksum fails."""
+    clean = "".join(ch for ch in str(code).upper() if ch not in " \t\r\n-")
+    if clean.startswith(DP_PAIRING_PREFIX):
+        clean = clean[len(DP_PAIRING_PREFIX):]
+    if len(clean) != 56 or any(ch not in _B32_ALPHABET for ch in clean):
+        return None
+    raw = base64.b32decode(clean)
+    secret_32b, check = raw[:32], raw[32:]
+    return secret_32b if hmac.compare_digest(check, pairing_code_checksum(secret_32b)) else None
 
 
 def build_ble_payload(secret_32b: bytes, node_id: int, flags: int, epoch_sec: Optional[int] = None,
@@ -2413,27 +2466,49 @@ def run_self_test() -> int:
             # Cross-platform protocol vectors (PROTOCOL.md): v2 is what senders emit, v1 must still verify
             v2_secret = bytes.fromhex("0123456789abcdef" * 4)
             v2_payload = build_ble_payload(v2_secret, DP_NODE_PHONE, 0x15, 1795910400)
-            expect(v2_payload.hex() == "02bffb039172803a792f8588bc6b45"
+            expect(v2_payload.hex() == "02b68603917280f728d159d72bfcd1"
                    and build_ble_payload(v2_secret, DP_NODE_PHONE, 0x15, 1795910400, DP_VERSION_V1).hex() == "01011503917280dcdb479fdba91d56",
                    f"BLE v2 payload vector match ({v2_payload.hex()}), v1 vector unchanged")
             expect(build_ble_payload(v2_secret, DP_NODE_PHONE, 0x17, 1795910400)[1:3] != v2_payload[1:3]
                    and v2_payload[1:3] != bytes([DP_NODE_PHONE, 0x15]),
                    "v2 hides node_id and flags (a flag change alters the whole ciphertext)")
-            ok, vp1 = execute_standalone_tool("presence_verify_packet", {"packet_hex": "02bffb039172803a792f8588bc6b45", "now_epoch_sec": 1795910410})
+            expect(ble_tag_key(v2_secret, DP_NODE_PHONE).hex() == "f57328e4df6438ea155ee4e9fa7a0b8002ff73eae033f970b30813728b27ea6c"
+                   and ble_enc_key(v2_secret).hex() == "21393fd62cae51eb8eb236ab9fc19a77b3707f5e2dfbe160eda10ec52a6286e7"
+                   and derive_key(v2_secret, DP_KDF_LABEL_PIPE).hex() == "71ff460073da3ed5947d18e9295d555b5294ebf772af6c4f420ab148b3464b65"
+                   and derive_key(v2_secret, DP_KDF_LABEL_DPAPI).hex() == "c32496e89f6e34712c7c4d1f2c41af8e50f6fd080cc68ee961dc70630bd959f9",
+                   "HKDF-SHA256 per-purpose key vectors (ble-tag/01, ble-enc, pipe, dpapi-entropy)")
+            expect(len({ble_tag_key(v2_secret, n) for n in (DP_NODE_PHONE, DP_NODE_MAC, DP_NODE_WINDOWS)}) == 3
+                   and v2_secret not in {ble_tag_key(v2_secret, DP_NODE_PHONE), ble_enc_key(v2_secret)},
+                   "every sender node and purpose gets its own key, none equals secret.hex")
+            # A tag made with the Windows node's key cannot pass as the phone's frame.
+            win_tag = hmac.new(ble_tag_key(v2_secret, DP_NODE_WINDOWS), b"DP2" + struct.pack(">BBI", DP_NODE_PHONE, 0x15, 59863680),
+                               hashlib.sha256).digest()[:8]
+            ks_x = ble_v2_keystream(v2_secret, 59863680, win_tag)
+            cross = struct.pack(">BBBI", 2, DP_NODE_PHONE ^ ks_x[0], 0x15 ^ ks_x[1], 59863680) + win_tag
+            ok, vp_cross = execute_standalone_tool("presence_verify_packet", {"packet_hex": cross.hex(), "now_epoch_sec": 1795910410})
+            expect(vp_cross.get("reason") == "hmac_mismatch", "a v2 frame signed with another node's key is rejected")
+            pair_code = encode_pairing_code(v2_secret)
+            expect(pair_code == "DPK1-AERU-KZ4J-VPG6-6AJD-IVTY-TK6N-54AS-GRLH-RGV4-33YB-ENCW-PCNL-ZXXT-IXN7"
+                   and decode_pairing_code(pair_code.lower().replace("-", " ")) == v2_secret
+                   and decode_pairing_code(pair_code[5:]) == v2_secret
+                   and decode_pairing_code(pair_code.replace("AERU", "AERV")) is None
+                   and decode_pairing_code(pair_code[:-1]) is None and decode_pairing_code("") is None,
+                   "pairing code vector round-trips; typos and truncation fail the checksum")
+            ok, vp1 = execute_standalone_tool("presence_verify_packet", {"packet_hex": "02b68603917280f728d159d72bfcd1", "now_epoch_sec": 1795910410})
             expect(ok and vp1.get("valid") is True and vp1.get("version") == 2 and vp1.get("node_id") == DP_NODE_PHONE
                    and vp1.get("flags_raw") == 0x15 and vp1["flags"]["sleep_mode_active"] is True and test_secret_hex not in json.dumps(vp1),
                    "presence_verify_packet decrypts and verifies the 15B v2 vector & never echoes secret")
-            ok, vp2 = execute_standalone_tool("presence_verify_packet", {"local_name": "DPAr_7A5FygDp5L4WIvGtF", "now_epoch_sec": 1795910410})
+            ok, vp2 = execute_standalone_tool("presence_verify_packet", {"local_name": "DPAraGA5FygPco0VnXK_zR", "now_epoch_sec": 1795910410})
             expect(ok and vp2.get("valid") is True and vp2.get("encoding") == "local_name", "presence_verify_packet verifies macOS DP... v2 LocalName")
-            ok, vp3 = execute_standalone_tool("presence_verify_packet", {"packet_hex": "474d02bffb039172803a792f8588bc6b45", "now_epoch_sec": 1795910410})
+            ok, vp3 = execute_standalone_tool("presence_verify_packet", {"packet_hex": "474d02b68603917280f728d159d72bfcd1", "now_epoch_sec": 1795910410})
             expect(ok and vp3.get("valid") is True and vp3.get("encoding") == "manufacturer_data_17b", "presence_verify_packet verifies 17B manufacturer data frame")
             ok, vp_v1 = execute_standalone_tool("presence_verify_packet", {"local_name": "DPAQEVA5FygNzbR5_bqR1W", "now_epoch_sec": 1795910410})
             expect(ok and vp_v1.get("valid") is True and vp_v1.get("version") == 1 and vp_v1.get("flags_raw") == 0x15,
                    "presence_verify_packet still accepts legacy v1 frames")
-            ok, vp_bad = execute_standalone_tool("presence_verify_packet", {"packet_hex": "02bffb039172803a792f8588bc6b46", "now_epoch_sec": 1795910410})
+            ok, vp_bad = execute_standalone_tool("presence_verify_packet", {"packet_hex": "02b68603917280f728d159d72bfcd0", "now_epoch_sec": 1795910410})
             expect(ok and vp_bad.get("valid") is False and vp_bad.get("reason") == "hmac_mismatch" and "node_id" not in vp_bad,
                    "presence_verify_packet rejects a tampered v2 tag without echoing ciphertext as node_id")
-            ok, vp_bad_ct = execute_standalone_tool("presence_verify_packet", {"packet_hex": "02bffa039172803a792f8588bc6b45", "now_epoch_sec": 1795910410})
+            ok, vp_bad_ct = execute_standalone_tool("presence_verify_packet", {"packet_hex": "02b68703917280f728d159d72bfcd1", "now_epoch_sec": 1795910410})
             ok, vp_bad1 = execute_standalone_tool("presence_verify_packet", {"packet_hex": "01011503917280dcdb479fdba91d57", "now_epoch_sec": 1795910410})
             expect(vp_bad_ct.get("reason") == "hmac_mismatch" and vp_bad1.get("reason") == "hmac_mismatch",
                    "presence_verify_packet rejects a flipped v2 flags byte and a tampered v1 tag")

@@ -199,7 +199,18 @@ desk-presence/
 
 ### 1. Generate & Provision Your Shared 256-Bit Secret
 
-Generate a cryptographically random 32-byte (64-hex-char) shared key once and store it in your password manager:
+All nodes share one random 32-byte key, `secret.hex`. Every protocol purpose (each node's BLE tags, the BLE encryption, the Windows LogonUI pipe, the DPAPI entropy) uses its own HKDF-derived key from it (`protocol/PROTOCOL.md`, "Key derivation").
+
+**Recommended: pairing code.** Once the apps are installed (step 2):
+
+1. On the first workstation run `DeskPresence --pair` (macOS, `/Applications/DeskPresence.app/Contents/MacOS/DeskPresence`) or `DeskPresenceService.exe --pair` (Windows; from an elevated prompt once the Credential Provider is installed). It creates `secret.hex` (`0600` / owner-only ACL) if there is none and prints a `DPK1-XXXX-...` pairing code; macOS also draws it as a QR code.
+2. On the phone open DeskBeacon > **Pair with desk** and type the code, or scan the QR code with the camera, copy the text and paste it. The app clears the clipboard after importing.
+3. On the other workstation run `--pair-import` and type the code at the hidden prompt (or pipe it in on stdin). Windows also refreshes the `C:\ProgramData\DeskPresence` copy and re-encrypts a stored unlock credential.
+4. Clear the terminal: the code *is* the key.
+
+**Rotating the key** (a lost phone, a retired machine, or a key that was shown somewhere): run `--rotate-secret` on one workstation (elevated on Windows; it re-encrypts `cred.dpapi` for the new key), then enter the new code on the phone and run `--pair-import` on the other workstation. Until every node has the new key the others' beacons do not verify: workstations treat the phone as absent (they may lock) and nothing is auto-unlocked. Restart the Windows `\DeskPresence` task afterwards; the macOS daemon reloads the key by itself.
+
+**Manual path (advanced):** generate a cryptographically random 32-byte (64-hex-char) shared key once and store it in your password manager:
 
 ```bash
 openssl rand -hex 32 > ~/.config/desk-presence/secret.hex
@@ -339,7 +350,7 @@ Delete the history at any time with `desk-presence --clear-history` (macOS), `De
 ## Security Model
 
 - **Zero Cloud / Zero Pairing:** All proximity advertisements are stateless, non-connectable BLE frames authenticated with 256-bit `HMAC-SHA256` and 30-second rolling time buckets.
-- **OS-Native Credential Isolation:** Windows unlock credentials use `LocalMachine` DPAPI + `secret.hex` entropy under a `SYSTEM` + `Administrators`-only directory and single-use `SecureZeroMemory` wiping; macOS uses stock login Keychain silent reads (`LAContext.interactionNotAllowed = true`).
+- **OS-Native Credential Isolation:** Windows unlock credentials use `LocalMachine` DPAPI + entropy derived from `secret.hex` (HKDF `dpapi-entropy` key) under a `SYSTEM` + `Administrators`-only directory and single-use `SecureZeroMemory` wiping; macOS uses stock login Keychain silent reads (`LAContext.interactionNotAllowed = true`).
 - **Hardened Loopback MCP Plane:** Strict `127.0.0.1` bind by default, a per-install Bearer token required on every request (`401` otherwise, loopback included), browser `Origin:` CSRF rejection and DNS-rebinding `Host:` check (`403`), `Cache-Control: no-store`, constant-time token comparison, automatic secret redaction in `presence://config`, file-only guardrails, and proximity-gated `unlock` protection.
 
 Read the full threat model in [SECURITY.md](SECURITY.md).
