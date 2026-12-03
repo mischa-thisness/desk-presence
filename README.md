@@ -257,6 +257,8 @@ desk-presence --diagnose
 ```
 Optional hands-free unlock setup (zero PAM/authdb changes): grant `/Applications/DeskPresence.app` Accessibility access (`desk-presence --request-accessibility`) and save your verified login password in Keychain (`desk-presence --set-unlock-password`).
 
+**After a macOS password change:** if the login window rejects the stored password (the whole password was typed and submitted, yet the screen stayed locked), DeskPresence stops typing at once instead of retrying, writes `credential_rejected` to the state dir and posts a notification. Walk-backs only wake the displays until you run `desk-presence --set-unlock-password` again, which verifies and stores the current password and deletes the marker (`--clear-unlock-password` deletes it too). `presence_status` / `presence_diagnostics` report `credential_state: "rejected"` (issue `stored_credential_rejected`) and `last_unlock_outcome: "credential_rejected"` meanwhile.
+
 `build.sh` signs the app ad-hoc with Hardened Runtime (`codesign --options runtime`) and stops if the flag is missing. To sign with your own Developer ID instead, run `DESK_PRESENCE_SIGN_IDENTITY="Developer ID Application: <name> (<TEAMID>)" ./macos/build.sh`. Because the Keychain item trusts the app's signature, re-run `desk-presence --set-unlock-password` after the first rebuild with Hardened Runtime if `--diagnose` shows `Keychain readable silently: FAIL`.
 
 #### Windows 11 (`win-workstation`)

@@ -551,6 +551,57 @@ enum KeychainStore {
     }
 }
 
+/// Marks the Keychain unlock password as rejected after loginwindow refused it (typically after a password change).
+/// While `credential_rejected` exists in the state dir the daemon never types the password again: walk-backs only
+/// wake the displays. --set-unlock-password (after verifying the new password) and --clear-unlock-password delete it.
+enum StoredPasswordRejection {
+    static var markerPath: String { DPStateFiles.stateDir + "/credential_rejected" }
+
+    static func isMarked() -> Bool {
+        return FileManager.default.fileExists(atPath: markerPath)
+    }
+
+    static func mark(detail: String) {
+        DPStateFiles.ensurePrivateDirectory(DPStateFiles.stateDir)
+        let ms = Int64(Date().timeIntervalSince1970 * 1000.0)
+        try? DPStateFiles.writeAtomic(Data("reason=loginwindow_rejected detail=\(detail) time_ms=\(ms)".utf8), toPath: markerPath)
+    }
+
+    /// True when a marker was removed.
+    @discardableResult
+    static func clear() -> Bool {
+        guard isMarked() else { return false }
+        return (try? FileManager.default.removeItem(atPath: markerPath)) != nil
+    }
+
+    /// "none" (no Keychain password), "rejected" or "stored".
+    static func credentialState(hasPassword: Bool, marked: Bool) -> String {
+        if !hasPassword { return "none" }
+        return marked ? "rejected" : "stored"
+    }
+
+    /// Outcome of an attempt that typed the stored password, and whether to stop for this lock. Once the full
+    /// password was submitted and the screen stayed locked, loginwindow rejected it: every retry would only add
+    /// failed logins, so the attempt stops and the credential is marked (`rejected`).
+    static func attemptOutcome(unlocked: Bool, passwordSubmitted: Bool, keychainError: Bool, attempt: Int, maxRetries: Int)
+        -> (outcome: String, stop: Bool, rejected: Bool) {
+        if unlocked { return ("unlocked_ok", false, false) }
+        if keychainError { return ("keychain_error", true, false) }
+        if passwordSubmitted { return ("credential_rejected", true, true) }
+        return (attempt >= maxRetries ? "failed_after_\(attempt)_tries_touchid_fallback" : "retry_pending_try\(attempt)", false, false)
+    }
+
+    /// Tells the user once, through Notification Center, why auto-unlock stopped (static text only).
+    static func notifyUser() {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-e", "display notification \"The stored login password was rejected, so auto-unlock is paused. Run: desk-presence --set-unlock-password\" with title \"DeskPresence\""]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try? p.run()
+    }
+}
+
 enum MacAudioControl {
     private static let lock = NSLock()
     private static var savedVolumes: [AudioDeviceID: Float32] = [:]
@@ -737,6 +788,9 @@ enum MacPowerControl {
         let fieldFocused: Bool
         let secureInput: Bool
         let keyMapCount: Int
+        /// The whole stored password was entered into loginwindow's field and submitted (Return or AX confirm).
+        /// Still locked afterwards means loginwindow rejected it.
+        var passwordSubmitted: Bool = false
     }
 
     static func getIdleSeconds() -> Double {
@@ -912,6 +966,7 @@ enum MacPowerControl {
         }
 
         var typingBlock = entryBlockReason()
+        var submitted = false
         if typingBlock == nil {
             // Clear stale text through AX on the verified field only (no global Cmd+A / Delete keystrokes).
             _ = AXUIElementSetAttributeValue(f, kAXValueAttribute as CFString, "" as CFString)
@@ -934,6 +989,7 @@ enum MacPowerControl {
             typingBlock = entryBlockReason()
             if typingBlock == nil {
                 postMappedKey(source: src, keyCode: CGKeyCode(kVK_Return), flags: [], chars: nil)
+                submitted = true
             }
         }
         focused = focused || typingBlock == nil
@@ -958,6 +1014,7 @@ enum MacPowerControl {
             if isScreenLocked(), AXUIElementSetAttributeValue(f, kAXValueAttribute as CFString, pw as CFString) == .success {
                 usleep(60_000)
                 _ = AXUIElementPerformAction(f, kAXConfirmAction as CFString)
+                submitted = true
                 usleep(60_000)
                 if isScreenLocked() {
                     postMappedKey(source: src, keyCode: CGKeyCode(kVK_Return), flags: [], chars: nil)
@@ -980,7 +1037,8 @@ enum MacPowerControl {
         } else {
             detail = "still_locked_secinput_\(secureInput)_focused_\(focused)"
         }
-        return UnlockResult(unlocked: !stillLocked, detail: detail, fieldFound: true, fieldFocused: focused, secureInput: secureInput, keyMapCount: keyMap.count)
+        return UnlockResult(unlocked: !stillLocked, detail: detail, fieldFound: true, fieldFocused: focused, secureInput: secureInput,
+                            keyMapCount: keyMap.count, passwordSubmitted: submitted)
     }
 
     /// Why the stored login password must not be typed right now (nil = every precondition holds).
@@ -1250,7 +1308,10 @@ enum MacPowerControl {
 struct MacPresenceProbes: PresenceProbes {
     func idleSeconds() -> Double { return MacPowerControl.getIdleSeconds() }
     func displaysAsleep() -> Bool { return !MacPowerControl.isAnyDisplayAwake() }
-    func hasUnlockCredential() -> Bool { return AXIsProcessTrusted() && KeychainStore.hasPassword() }
+    // A password loginwindow rejected (credential_rejected) is never typed again: walk-back becomes wake-only.
+    func hasUnlockCredential() -> Bool {
+        return AXIsProcessTrusted() && KeychainStore.hasPassword() && !StoredPasswordRejection.isMarked()
+    }
 }
 
 /// Fixed probes for the --self-test agent checks: input idle, displays on, no stored unlock password.
@@ -2033,19 +2094,27 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
                 let res = MacPowerControl.attemptAccessibilityUnlock(waitForFieldSec: 4.0)
                 self?.bleQueue.async {
                     guard let self = self else { return }
-                    self.lastUnlockDetail = "\(res.detail) (field=\(res.fieldFound), focused=\(res.fieldFocused), secInput=\(res.secureInput), keyMap=\(res.keyMapCount), try=\(attemptNum))"
+                    self.lastUnlockDetail = "\(res.detail) (field=\(res.fieldFound), focused=\(res.fieldFocused), secInput=\(res.secureInput), keyMap=\(res.keyMapCount), submitted=\(res.passwordSubmitted), try=\(attemptNum))"
+                    let keychainError: Bool = res.detail.hasPrefix("keychain_err_")
+                    let decision = StoredPasswordRejection.attemptOutcome(
+                        unlocked: res.unlocked, passwordSubmitted: res.passwordSubmitted, keychainError: keychainError,
+                        attempt: attemptNum, maxRetries: self.config.unlockMaxRetries)
+                    // A Keychain ACL error keeps its OSStatus in the outcome.
+                    self.lastUnlockOutcome = keychainError ? res.detail : decision.outcome
                     if res.unlocked {
                         self.sm.finishUnlockAttempt(now: Date(), unlocked: true, config: self.config)
-                        self.lastUnlockOutcome = "unlocked_ok"
                         self.screenLocked = false
-                    } else if res.detail.hasPrefix("keychain_err_") {
-                        self.lastUnlockOutcome = res.detail
-                        // Don't burn retries on a Keychain ACL error
+                    } else if decision.stop {
+                        // Don't burn retries on a Keychain ACL error, and never retype a password loginwindow rejected
+                        // (each retry is one more failed login after a password change).
                         self.sm.giveUpUnlock(config: self.config)
+                        if decision.rejected {
+                            StoredPasswordRejection.mark(detail: res.detail)
+                            self.lastEvent = "unlock_credential_rejected"
+                            self.appendEventLog(self.lastEvent)
+                            StoredPasswordRejection.notifyUser()
+                        }
                     } else {
-                        self.lastUnlockOutcome = attemptNum >= self.config.unlockMaxRetries
-                            ? "failed_after_\(attemptNum)_tries_touchid_fallback"
-                            : "retry_pending_try\(attemptNum)"
                         self.sm.finishUnlockAttempt(now: Date(), unlocked: false, config: self.config)
                     }
                     self.writeStatus()
@@ -2053,9 +2122,13 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             }
         } else {
             sm.giveUpUnlock(config: config)
-            lastUnlockOutcome = KeychainStore.hasPassword()
-                ? (AXIsProcessTrusted() ? "auto_unlock_disabled" : "wake_only_needs_accessibility")
-                : "wake_only_no_keychain_pw"
+            if !KeychainStore.hasPassword() {
+                lastUnlockOutcome = "wake_only_no_keychain_pw"
+            } else if StoredPasswordRejection.isMarked() {
+                lastUnlockOutcome = "credential_rejected"
+            } else {
+                lastUnlockOutcome = AXIsProcessTrusted() ? "auto_unlock_disabled" : "wake_only_needs_accessibility"
+            }
             lastUnlockDetail = lastUnlockOutcome
             writeStatus()
         }
@@ -2249,6 +2322,8 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
                 "accessibility_trusted": AXIsProcessTrusted(),
                 "keychain_password_saved": KeychainStore.hasPassword(),
                 "keychain_readable_silently": cachedKcSilentOk,
+                "credential_state": StoredPasswordRejection.credentialState(hasPassword: KeychainStore.hasPassword(),
+                                                                            marked: StoredPasswordRejection.isMarked()),
                 "secure_input_enabled": IsSecureEventInputEnabled(),
                 "walk_away_lock_enabled": config.walkAwayLockEnabled,
                 "walk_back_wake_enabled": config.walkBackWakeEnabled,
@@ -2765,6 +2840,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             let ax = AXIsProcessTrusted()
             let hasPw = KeychainStore.hasPassword()
             let kc = KeychainStore.canReadSilently()
+            let credentialState: String = StoredPasswordRejection.credentialState(hasPassword: hasPw, marked: StoredPasswordRejection.isMarked())
             let plistPath = NSHomeDirectory() + "/Library/LaunchAgents/us.thisness.deskpresence.plist"
             var issues: [String] = []
             if let problem = secretFileProblem {
@@ -2777,6 +2853,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             if !scanningActive && !selfTestMode { issues.append("ble_scanner_inactive") }
             if config.lockRssiDbm >= config.unlockRssiDbm { issues.append("invalid_rssi_hysteresis") }
             if configParseError != nil { issues.append("config_parse_error") }
+            if credentialState == "rejected" { issues.append("stored_credential_rejected") }
 
             var dict: [String: Any] = [
                 "ok": true,
@@ -2793,6 +2870,9 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
                     "keychain_password_saved": hasPw,
                     "keychain_readable_silently": kc.ok,
                     "keychain_status": Int(kc.status),
+                    // "rejected": loginwindow refused the stored password (changed?); auto-unlock is paused until
+                    // the user runs --set-unlock-password.
+                    "credential_state": credentialState,
                     "secure_input_enabled": IsSecureEventInputEnabled(),
                     "launch_agent_installed": FileManager.default.fileExists(atPath: plistPath),
                     "config_exists": FileManager.default.fileExists(atPath: configDir + "/config.json"),
@@ -2850,6 +2930,8 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             "keychain_password_saved": KeychainStore.hasPassword(),
             "keychain_readable_silently": cachedKcSilentOk,
             "keychain_status": Int(cachedKcStatus),
+            "credential_state": StoredPasswordRejection.credentialState(hasPassword: KeychainStore.hasPassword(),
+                                                                        marked: StoredPasswordRejection.isMarked()),
             "secure_input_enabled": IsSecureEventInputEnabled(),
             "walk_away_lock_enabled": config.walkAwayLockEnabled,
             "walk_back_wake_enabled": config.walkBackWakeEnabled,
@@ -2940,6 +3022,9 @@ func storeVerifiedUnlockPassword(_ pw: String) {
     if st == errSecSuccess {
         let kc = KeychainStore.canReadSilently()
         print("Verified via OpenDirectory & saved unlock password in macOS login Keychain (service: \(KeychainStore.service)).")
+        if StoredPasswordRejection.clear() {
+            print("The previously stored password had been rejected at the login window; auto-unlock is enabled again.")
+        }
         print("Keychain silent read check: \(kc.ok) (status \(kc.status))")
         print("Accessibility trusted: \(AXIsProcessTrusted())")
     } else {
@@ -3122,6 +3207,7 @@ func runDiagnose() {
     print("Hardened Runtime signature:  \(hardened ? "OK (true)" : "MISSING — rebuild with ./macos/build.sh (codesign --options runtime) before storing an unlock password")")
     print("Keychain item saved:         \(hasPw)")
     print("Keychain readable silently:  \(kc.ok ? "OK (true)" : "FAIL (OSStatus \(kc.status)) — run: desk-presence --set-unlock-password")")
+    print("Stored password accepted:    \(StoredPasswordRejection.isMarked() ? "NO — the login window rejected it; auto-unlock paused. Run: desk-presence --set-unlock-password" : "yes (no rejection recorded)")")
     print("Secure Event Input active:   \(secInput)")
     print("Keyboard map entries:        \(km.count)")
     print("loginwindow signature check: \(loginPids.isEmpty ? "NOT VERIFIED — auto-unlock will not type (no Apple-signed com.apple.loginwindow process found)" : "OK (\(loginPids.count) process)")")
@@ -3511,6 +3597,24 @@ func runSelfTest() -> Int32 {
            "Unlock password is typed only while locked into a focused loginwindow-owned secure field")
     expect(!P.isTrustedLoginWindowProcess(pid: getpid()) && !P.isTrustedLoginWindowProcess(pid: 0),
            "loginwindow code-signature check rejects this process and invalid pids")
+
+    // Rejected stored password: one failed submission stops typing for this lock and marks the credential
+    typealias R = StoredPasswordRejection
+    let rejectedTry = R.attemptOutcome(unlocked: false, passwordSubmitted: true, keychainError: false, attempt: 1, maxRetries: 3)
+    let noFieldTry = R.attemptOutcome(unlocked: false, passwordSubmitted: false, keychainError: false, attempt: 1, maxRetries: 3)
+    let lastNoFieldTry = R.attemptOutcome(unlocked: false, passwordSubmitted: false, keychainError: false, attempt: 3, maxRetries: 3)
+    let keychainTry = R.attemptOutcome(unlocked: false, passwordSubmitted: false, keychainError: true, attempt: 1, maxRetries: 3)
+    let okTry = R.attemptOutcome(unlocked: true, passwordSubmitted: true, keychainError: false, attempt: 2, maxRetries: 3)
+    expect(rejectedTry.outcome == "credential_rejected" && rejectedTry.stop && rejectedTry.rejected,
+           "A submitted password that leaves the screen locked stops retries and marks the credential rejected")
+    expect(noFieldTry.outcome == "retry_pending_try1" && !noFieldTry.stop && !noFieldTry.rejected
+           && lastNoFieldTry.outcome == "failed_after_3_tries_touchid_fallback"
+           && keychainTry.stop && !keychainTry.rejected
+           && okTry.outcome == "unlocked_ok" && !okTry.stop && !okTry.rejected,
+           "Attempts that never submitted the password keep their retry budget and never mark the credential")
+    expect(R.credentialState(hasPassword: false, marked: true) == "none" && R.credentialState(hasPassword: true, marked: true) == "rejected"
+           && R.credentialState(hasPassword: true, marked: false) == "stored",
+           "credential_state reports none / rejected / stored")
 
     // 3) CRITICAL: Verify buildKeyboardMapSafe() from a BACKGROUND thread does NOT SIGTRAP on macOS 15–27
     final class MapBox: @unchecked Sendable {
@@ -3968,6 +4072,7 @@ func runCLIOrDaemon() {
     }
     if args.contains("--clear-unlock-password") {
         let st = KeychainStore.clearPassword()
+        StoredPasswordRejection.clear()
         print("Cleared Keychain unlock password (status: \(st)).")
         return
     }

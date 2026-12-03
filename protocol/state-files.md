@@ -29,6 +29,11 @@ run commands that must act on the daemon's files without the override.
 | `status.json` | state | the running daemon only | CLI `--status`/`--diagnose`, Python fallback |
 | `sleep_mode.json` | state | daemons, CLI `--sleep-*`, Python fallback | daemons, Python fallback |
 | `events.log` | state | daemons, Python fallback (append) | Python fallback, `presence_events` |
+| `credential_rejected` | state (macOS only) | the macOS daemon, when the login window rejected the stored Keychain password; deleted by `--set-unlock-password` / `--clear-unlock-password` | the macOS daemon (no password is typed while it exists) |
+
+Windows keeps the matching marker next to the DPAPI credential, as `C:\ProgramData\DeskPresence\cred.rejected`
+(written by the Credential Provider, see `PROTOCOL.md`). Both contain one line of status codes and a time, never
+account data or the password.
 
 The Android app keeps its own private configuration in credential-encrypted app storage. It is not
 one of these shared files and uses its own (camelCase) keys.
