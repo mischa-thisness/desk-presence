@@ -99,7 +99,9 @@ newline, ASCII. Owner-only permissions. See the README for rotation.
 Written by the running daemon about once per second. snake_case keys; `timestamp_ms` (Unix epoch
 milliseconds) is always present and lets readers judge staleness. `version` (the release number) and
 `build_version` (the release number plus `+<git commit>` when the build recorded one) say which build is
-running; `/api/v1/status` reports the same two keys. Readers treat any other key as optional.
+running; `/api/v1/status` reports the same two keys. `protocol_version` is the BLE beacon payload version the
+node sends (currently `2`). The Android app's `status.json` also carries `version` (its versionName) and
+`protocol_version`. Readers treat any other key as optional.
 
 ## `sleep_mode.json`
 

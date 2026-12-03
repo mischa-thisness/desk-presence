@@ -164,3 +164,5 @@ curl -N -H "$AUTH" http://127.0.0.1:18431/api/v1/events
 ```bash
 python3 mcp/desk_presence_mcp.py --self-test
 ```
+
+`python3 mcp/desk_presence_mcp.py --version` prints the server release, beacon protocol version and newest MCP revision.

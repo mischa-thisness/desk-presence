@@ -41,6 +41,7 @@ jobs:
           python3 mcp/desk_presence_mcp.py --print-config http >/dev/null
           python3 mcp/desk_presence_mcp.py --print-config vscode >/dev/null
           python3 mcp/desk_presence_mcp.py --print-config claude >/dev/null
+          python3 mcp/desk_presence_mcp.py --version
       - name: Check that every copy of the release number matches VERSION
         run: python3 scripts/check-version.py
       - name: Zero-PII & secret-hygiene scan
@@ -175,6 +176,7 @@ jobs:
           printf '%s\n' "$cfg"
           python3 -c 'import json, sys; c = json.loads(sys.argv[1]); assert isinstance(c, dict) and c, "empty MCP config"' "$cfg"
           "$bin" --help >/dev/null
+          "$bin" --version
       - name: Upload DeskPresence.app (ad-hoc signed, CI build)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -235,6 +237,8 @@ jobs:
         run: |
           .\windows\publish\service\DeskPresenceService.exe --self-test
           if ($LASTEXITCODE -ne 0) { throw "Service self-test failed" }
+          .\windows\publish\service\DeskPresenceService.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "--version failed ($LASTEXITCODE)" }
           $cfg = .\windows\publish\service\DeskPresenceService.exe --mcp-config http | Out-String
           if ($LASTEXITCODE -ne 0) { throw "--mcp-config failed ($LASTEXITCODE)" }
           Write-Output $cfg

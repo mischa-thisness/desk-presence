@@ -71,6 +71,14 @@ public class MainActivity extends Activity {
         title.setTypeface(null, Typeface.BOLD);
         root.addView(title);
 
+        // Which build this phone runs, for bug reports and spotting a phone that lags the desktops.
+        TextView versionLine = new TextView(this);
+        versionLine.setText("Version " + DeskBeaconService.appVersionName(this)
+                + " · beacon protocol v" + Protocol.VERSION);
+        versionLine.setTextSize(12);
+        versionLine.setAlpha(0.7f);
+        root.addView(versionLine);
+
         // Prominent Bedtime / Sleep Toggle button
         sleepToggleBtn = new Button(this);
         LinearLayout.LayoutParams sleepLp = new LinearLayout.LayoutParams(

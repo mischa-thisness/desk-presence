@@ -36,6 +36,9 @@ enum DPDiagnostics {
         return DeskPresenceAgentServer.serverVersion + "+" + sha.lowercased()
     }
 
+    /// The --version line: release plus git commit (when recorded) and the BLE beacon payload version.
+    static var versionBanner: String { "DeskPresence (macOS) \(buildVersion) (beacon protocol v\(DPProtocol.version))" }
+
     /// One events.log line for a caught error: "LEVEL component: Type: message", one bounded line with the
     /// home directory replaced, so no account name is logged.
     static func formatCaught(level: String, component: String, error: Error) -> String {
@@ -2510,6 +2513,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
                 "platform": "macos",
                 "version": DeskPresenceAgentServer.serverVersion,
                 "build_version": DPDiagnostics.buildVersion,
+                "protocol_version": Int(DPProtocol.version),
                 "node": resolvedNodeNameLocked(),
                 "proximity_state": proximityState,
                 "enabled": config.enabled,
@@ -3172,6 +3176,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             "timestamp_ms": Int64(now.timeIntervalSince1970 * 1000.0),
             "version": DeskPresenceAgentServer.serverVersion,
             "build_version": DPDiagnostics.buildVersion,
+            "protocol_version": Int(DPProtocol.version),
             "node": resolvedNodeNameLocked(),
             "enabled": config.enabled,
             "paused_until_ms": config.pausedUntilMs,
@@ -3763,6 +3768,9 @@ func runSelfTest() -> Int32 {
         expect(bundleVersion == serverVersion,
                "Info.plist CFBundleShortVersionString (\(bundleVersion)) matches serverVersion (\(serverVersion))")
     }
+    expect(DPDiagnostics.versionBanner.contains(DPDiagnostics.buildVersion)
+           && DPDiagnostics.versionBanner.hasSuffix("(beacon protocol v\(DPProtocol.version))"),
+           "--version names the build version and the beacon protocol version")
     let caughtError = NSError(domain: "DeskPresenceSelfTest", code: 1,
                               userInfo: [NSLocalizedDescriptionKey: "cannot write " + NSHomeDirectory() + "/x\nsecond line"])
     let caughtLine: String = DPDiagnostics.formatCaught(level: "WARN", component: "status_write", error: caughtError)
@@ -4342,9 +4350,14 @@ func runSelfTest() -> Int32 {
 
 func runCLIOrDaemon() {
     let args = CommandLine.arguments
+    if args.contains("--version") {
+        print(DPDiagnostics.versionBanner)
+        return
+    }
     if args.contains("--help") || args.contains("-h") {
         print("""
         DeskPresence (macOS)
+          --version                    Print the release, git commit and beacon protocol version
           --status                     Print live status.json
           --diagnose                   Run full unlock, Keychain, Accessibility & BLE diagnostics
           --self-test                  Run non-destructive protocol, config & background-TIS self-tests

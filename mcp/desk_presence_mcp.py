@@ -182,6 +182,11 @@ UNLOCK_FRESH_PACKET_SEC = 2.5
 SECRET_FIELD_FRAGMENTS = ("token", "secret", "password", "passphrase", "private_key", "dpapi")
 
 
+def version_banner() -> str:
+    """The --version line: release, BLE beacon payload version and the newest MCP protocol revision."""
+    return f"desk-presence-mcp {SERVER_VERSION} (beacon protocol v{DP_VERSION}, MCP {max(SUPPORTED_PROTOCOLS)})"
+
+
 def current_platform() -> str:
     sys_name = platform.system().lower()
     if sys_name == "darwin":
@@ -1128,6 +1133,7 @@ def standalone_status(include_peers: bool = True) -> Dict[str, Any]:
         "mode": "standalone_fallback",
         "platform": current_platform(),
         "version": SERVER_VERSION,
+        "protocol_version": DP_VERSION,
         "timestamp_ms": now_ms,
         "node": resolve_node_name(cfg),
         "daemon_running": daemon_live,
@@ -2641,6 +2647,8 @@ def run_self_test() -> int:
             if repo_version_file.is_file():
                 repo_version = repo_version_file.read_text(encoding="utf-8").strip()
                 expect(repo_version == SERVER_VERSION, f"SERVER_VERSION {SERVER_VERSION} matches VERSION {repo_version}")
+            expect(version_banner().startswith(f"desk-presence-mcp {SERVER_VERSION} (beacon protocol v{DP_VERSION},"),
+                   "--version names SERVER_VERSION and the beacon protocol version")
 
             # 1) MCP protocol handshake, ping, notifications, lists
             r_init = handle_standalone_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}}) or {}
@@ -3476,6 +3484,7 @@ def run_self_test() -> int:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="DeskPresence Universal MCP, REST, OpenAPI & SSE Server")
+    parser.add_argument("--version", action="version", version=version_banner())
     parser.add_argument("--http", action="store_true", help="Run as standalone Streamable HTTP MCP + REST + SSE server")
     parser.add_argument("--host", default="127.0.0.1", help="Bind address for --http mode (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=0, help="Port for --http mode (default: DESK_PRESENCE_MCP_PORT or 18431)")

@@ -1383,6 +1383,17 @@ public class DeskBeaconService extends Service {
         nm.notify(NOTIF_ID, buildNotification(sb.toString()));
     }
 
+    /** versionName from AndroidManifest.xml (kept equal to the repository's VERSION file), or "unknown". */
+    static String appVersionName(Context ctx) {
+        try {
+            String name = ctx.getPackageManager()
+                    .getPackageInfo(ctx.getPackageName(), PackageManager.PackageInfoFlags.of(0)).versionName;
+            return name != null ? name : "unknown";
+        } catch (PackageManager.NameNotFoundException e) {
+            return "unknown";
+        }
+    }
+
     private void writeStatusJson() {
         File extDir = getExternalFilesDir(null);
         if (extDir == null) return;
@@ -1390,6 +1401,8 @@ public class DeskBeaconService extends Service {
         try {
             JSONObject obj = new JSONObject();
             obj.put("timestamp_ms", System.currentTimeMillis());
+            obj.put("version", appVersionName(this));
+            obj.put("protocol_version", (int) Protocol.VERSION);
             obj.put("enabled", enabled);
             obj.put("sleep_mode", sleepMode);
             obj.put("sleep_mode_changed_ms", sleepModeChangedMs);

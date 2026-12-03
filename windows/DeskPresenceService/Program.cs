@@ -1501,6 +1501,13 @@ public static class Program
         CultureInfo.DefaultThreadCurrentCulture = CultureInfo.InvariantCulture;
         CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
 
+        // Answered before anything touches the state directory, so it works on any install and changes nothing.
+        if (args.Contains("--version"))
+        {
+            Console.WriteLine(VersionBanner());
+            return 0;
+        }
+
         string[] ignoredEnv = ElevationGuard.IgnoredOverrides();
         if (ignoredEnv.Length > 0)
             Console.Error.WriteLine($"Running elevated: ignoring {string.Join(", ", ignoredEnv)} (use config.json instead).");
@@ -1781,6 +1788,7 @@ public static class Program
     {
         Console.WriteLine("""
             DeskPresence (Windows)
+              --version                    Print the release, git commit and beacon protocol version
               --status                     Print live status.json
               --diagnose                   Run full CP V2, DPAPI, audio, display & BLE diagnostics
               --self-test                  Run non-destructive protocol, config, Win32 & CoreAudio self-tests
@@ -2747,6 +2755,8 @@ public static class Program
         Expect(assemblyVersion != null && assemblyVersion.Split('+')[0] == AgentServer.ServerVersion
                && BuildVersion.StartsWith(AgentServer.ServerVersion, StringComparison.Ordinal),
             $"Assembly version from VERSION ({assemblyVersion}) matches AgentServer.ServerVersion ({AgentServer.ServerVersion})");
+        Expect(VersionBanner().Contains(BuildVersion, StringComparison.Ordinal) && VersionBanner().EndsWith($"(beacon protocol v{DPProtocol.Version})", StringComparison.Ordinal),
+            "--version names the build version and the beacon protocol version");
         string caught = FormatCaught("WARN", "config_save",
             new IOException($"The process cannot access the file '{Path.Combine(UserProfileDir, "x", "config.json")}'\r\nsecond line"));
         Expect(caught.StartsWith("WARN config_save: IOException: ", StringComparison.Ordinal) && caught.Contains("%USERPROFILE%")
@@ -4607,6 +4617,9 @@ public static class Program
         typeof(Program).Assembly.GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
             .OfType<System.Reflection.AssemblyInformationalVersionAttribute>().FirstOrDefault()?.InformationalVersion);
 
+    /// <summary>The --version line: release plus git commit (when recorded) and the BLE beacon payload version.</summary>
+    internal static string VersionBanner() => $"DeskPresence (Windows) {BuildVersion} (beacon protocol v{DPProtocol.Version})";
+
     internal static string ComputeBuildVersion(string? informationalVersion)
     {
         int plus = informationalVersion?.IndexOf('+') ?? -1;
@@ -4902,6 +4915,7 @@ public static class Program
                 ["platform"] = "windows",
                 ["version"] = AgentServer.ServerVersion,
                 ["build_version"] = BuildVersion,
+                ["protocol_version"] = (int)DPProtocol.Version,
                 ["node"] = ResolveNodeName(),
                 ["proximity_state"] = proximityState,
                 ["enabled"] = _config.Enabled,
@@ -5673,6 +5687,7 @@ public static class Program
             timestamp_ms = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
             version = AgentServer.ServerVersion,
             build_version = BuildVersion,
+            protocol_version = (int)DPProtocol.Version,
             node = nodeName,
             enabled = _config.Enabled,
             paused_until_ms = _config.PausedUntilMs,

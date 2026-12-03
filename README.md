@@ -293,6 +293,8 @@ Uninstall cleanly at any time with `powershell -ExecutionPolicy Bypass -File .\w
 
 **Upgrading from a repo-path install:** older versions pointed the task at `windows\publish\service` through `powershell.exe -Command`. Re-run `register-cp.ps1` in an Admin PowerShell: it stops the old task, installs to `%ProgramFiles%\DeskPresence` and replaces the task action. Config, `secret.hex`, `agent_token` and the DPAPI credential are unchanged.
 
+**Which build is running:** `desk-presence --version`, `DeskPresenceService.exe --version` and `python3 mcp/desk_presence_mcp.py --version` print the release number (from `VERSION`), the git commit when the build recorded one, and the beacon protocol version, without touching any state. The Android app shows its version under the title, and every `status.json` carries `version` and `protocol_version`. Changes per release are in [CHANGELOG.md](CHANGELOG.md).
+
 **Upgrading an existing .NET 8 install:** .NET 8 left support on 10 Nov 2026, so the service now targets .NET 10 (LTS). Install the .NET 10 SDK (it includes the .NET 10 runtime the `\DeskPresence` task needs), stop the task (`Stop-ScheduledTask -TaskName DeskPresence` in an Admin PowerShell), re-run `build.ps1`, then re-run `register-cp.ps1`. Config, `secret.hex`, `agent_token` and the DPAPI credential are unchanged.
 
 ---
