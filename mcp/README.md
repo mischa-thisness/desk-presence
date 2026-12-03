@@ -130,7 +130,7 @@ curl -s -X POST http://127.0.0.1:18431/api/v1/pause \
 # Verify a signed BLE beacon frame (PROTOCOL.md test vector)
 curl -s -X POST http://127.0.0.1:18431/api/v1/verify-packet \
   -H "$AUTH" -H "Content-Type: application/json" \
-  -d '{"local_name":"DPAQEVA5FygNzbR5_bqR1W","now_epoch_sec":1795910410}'
+  -d '{"local_name":"DPAr_7A5FygDp5L4WIvGtF","now_epoch_sec":1795910410}'
 
 # Subscribe to real-time SSE proximity/power updates
 curl -N -H "$AUTH" http://127.0.0.1:18431/api/v1/events

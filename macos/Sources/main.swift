@@ -2620,18 +2620,20 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         let delta = Int64(pktBucket) - Int64(nowBucket)
 
         guard let pkt = DPProtocol.verifyPayload(secret: sec, payload: rawPayload, nowEpochSec: nowEpoch, maxBucketSkew: maxSkew) else {
-            let reason = rawPayload[0] != DPProtocol.version ? "unsupported_version"
+            let reason = !DPProtocol.isSupportedVersion(rawPayload[0]) ? "unsupported_version"
                 : (abs(delta) > maxSkew ? "replay_window_exceeded" : "hmac_mismatch")
-            return (true, [
+            var rejected: [String: Any] = [
                 "ok": true,
                 "valid": false,
                 "reason": reason,
                 "encoding": encoding,
                 "version": Int(rawPayload[0]),
-                "node_id": Int(rawPayload[1]),
                 "bucket": Int64(pktBucket),
                 "bucket_delta": delta
-            ])
+            ]
+            // node_id is ciphertext in a v2 frame, so it is only reported for legacy v1 frames.
+            if rawPayload[0] == DPProtocol.versionV1 { rejected["node_id"] = Int(rawPayload[1]) }
+            return (true, rejected)
         }
 
         let nodeRole: String
@@ -2647,7 +2649,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             "valid": true,
             "reason": "verified",
             "encoding": encoding,
-            "version": Int(DPProtocol.version),
+            "version": Int(pkt.version),
             "node_id": Int(pkt.nodeId),
             "node_role": nodeRole,
             "bucket": Int64(pkt.bucket),
@@ -3028,16 +3030,34 @@ func runSelfTest() -> Int32 {
         let flags = DPProtocol.flagWirelessDocked | DPProtocol.flagScreenOn | DPProtocol.flagSleepMode
         let payload = DPProtocol.buildPayload(secret: sec, nodeId: DPProtocol.nodePixel, flags: flags, epochSec: epoch)
         let hex = payload.map { String(format: "%02x", $0) }.joined()
-        expect(hex == "01011503917280dcdb479fdba91d56", "BLE payload vector match (\(hex))")
+        expect(hex == "02bffb039172803a792f8588bc6b45", "BLE v2 payload vector match (\(hex))")
 
         let localName = DPProtocol.encodeLocalName(payload: payload)
-        expect(localName == "DPAQEVA5FygNzbR5_bqR1W", "LocalName base64url match (\(localName))")
+        expect(localName == "DPAr_7A5FygDp5L4WIvGtF", "v2 LocalName base64url match (\(localName))")
         let decodedRaw = DPProtocol.decodeLocalName(localName)
         expect(decodedRaw == payload, "LocalName decode roundtrip")
 
         let pkt = DPProtocol.verifyPayload(secret: sec, payload: payload, nowEpochSec: epoch + 15)
-        expect(pkt != nil && pkt!.nodeId == DPProtocol.nodePixel && (pkt!.flags & DPProtocol.flagSleepMode) != 0,
-               "HMAC-SHA256 verify + FLAG_SLEEP_MODE")
+        expect(pkt != nil && pkt!.nodeId == DPProtocol.nodePixel && pkt!.flags == flags && pkt!.version == DPProtocol.versionV2
+               && (pkt!.flags & DPProtocol.flagSleepMode) != 0,
+               "HMAC-SHA256 verify + v2 decrypt + FLAG_SLEEP_MODE")
+        let otherFlags = DPProtocol.buildPayload(secret: sec, nodeId: DPProtocol.nodePixel, flags: flags | DPProtocol.flagDeviceUnlocked, epochSec: epoch)
+        expect(payload[1] != DPProtocol.nodePixel || payload[2] != flags, "v2 does not carry node_id/flags in cleartext")
+        expect(otherFlags.subdata(in: 1..<3) != payload.subdata(in: 1..<3) && otherFlags.subdata(in: 7..<15) != payload.subdata(in: 7..<15),
+               "v2 flag change alters ciphertext and tag")
+        let legacy = DPProtocol.buildPayload(secret: sec, nodeId: DPProtocol.nodePixel, flags: flags, epochSec: epoch, version: DPProtocol.versionV1)
+        let legacyHex = legacy.map { String(format: "%02x", $0) }.joined()
+        let legacyPkt = DPProtocol.verifyPayload(secret: sec, payload: legacy, nowEpochSec: epoch + 15)
+        let legacyOk: Bool = legacyHex == "01011503917280dcdb479fdba91d56" && legacyPkt?.flags == flags
+            && legacyPkt?.version == DPProtocol.versionV1 && DPProtocol.decodeLocalName("DPAQEVA5FygNzbR5_bqR1W") == legacy
+        expect(legacyOk, "Legacy v1 vector still builds and verifies (\(legacyHex))")
+        var flippedCt = payload
+        flippedCt[2] ^= DPProtocol.flagDeviceUnlocked
+        var badVersion = payload
+        badVersion[0] = 0x03
+        expect(DPProtocol.verifyPayload(secret: sec, payload: flippedCt, nowEpochSec: epoch) == nil
+               && DPProtocol.verifyPayload(secret: sec, payload: badVersion, nowEpochSec: epoch) == nil,
+               "Reject a flipped v2 flags byte and an unknown version")
 
         var tampered = payload
         tampered[14] ^= 0x01
@@ -3530,7 +3550,7 @@ func runSelfTest() -> Int32 {
         expect(tCode == 200 && tTxt.contains("presence_status") && tTxt.contains("presence_verify_packet") && tTxt.contains("presence_power_action"),
                "POST /mcp tools/list exposes all 11 DeskPresence tools")
 
-        let (vCode, vTxt) = httpCall(method: "POST", path: "/mcp", body: #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"presence_verify_packet","arguments":{"local_name":"DPAQEVA5FygNzbR5_bqR1W","now_epoch_sec":1795910410}}}"#)
+        let (vCode, vTxt) = httpCall(method: "POST", path: "/mcp", body: #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"presence_verify_packet","arguments":{"local_name":"DPAr_7A5FygDp5L4WIvGtF","now_epoch_sec":1795910410}}}"#)
         expect(vCode == 200 && (vTxt.contains("\"valid\":true") || vTxt.contains("\"valid\": true")) && !vTxt.contains(secretHex),
                "POST /mcp presence_verify_packet verifies signed frame without leaking secret")
 

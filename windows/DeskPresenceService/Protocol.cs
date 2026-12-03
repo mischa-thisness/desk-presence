@@ -9,7 +9,12 @@ public static class DPProtocol
 {
     public static readonly Guid ServiceUuid = new("0000FD43-0000-1000-8000-00805F9B34FB");
     public const ushort CompanyId = 0x4D47;
-    public const byte Version = 0x01;
+    /// Legacy frames: node_id and flags in cleartext. Still accepted from senders that are not updated yet.
+    public const byte VersionV1 = 0x01;
+    /// Current frames: node_id and flags encrypted under a per-frame keystream (PROTOCOL.md).
+    public const byte VersionV2 = 0x02;
+    /// Version every sender emits.
+    public const byte Version = VersionV2;
     public const byte NodePixel = 0x01;
     public const byte NodeMac = 0x02;
     public const byte NodeWindows = 0x03;
@@ -28,7 +33,7 @@ public static class DPProtocol
     /// </summary>
     public const int ReceiverMaxBucketSkew = 1;
 
-    public readonly record struct DecodedPacket(byte NodeId, byte Flags, uint Bucket);
+    public readonly record struct DecodedPacket(byte NodeId, byte Flags, uint Bucket, byte PayloadVersion);
 
     public static byte[]? HexToBytes(string hex)
     {
@@ -44,12 +49,12 @@ public static class DPProtocol
         return (uint)Math.Max(0, ep / 30);
     }
 
-    private static byte[] ComputeTag(byte[] secret, byte nodeId, byte flags, uint bucket)
+    private static byte[] ComputeTag(byte[] secret, byte version, byte nodeId, byte flags, uint bucket)
     {
         Span<byte> msg = stackalloc byte[9];
         msg[0] = (byte)'D';
         msg[1] = (byte)'P';
-        msg[2] = (byte)'1';
+        msg[2] = version == VersionV2 ? (byte)'2' : (byte)'1';
         msg[3] = nodeId;
         msg[4] = flags;
         BinaryPrimitives.WriteUInt32BigEndian(msg.Slice(5, 4), bucket);
@@ -57,18 +62,40 @@ public static class DPProtocol
         return full[..8];
     }
 
-    public static byte[] BuildPayload(byte[] secret, byte nodeId, byte flags, long? epochSec = null)
+    /// v2: 2-byte keystream that hides node_id and flags. The tag over the plaintext acts as a synthetic IV,
+    /// so frames with different contents never share a keystream.
+    private static byte[] V2Keystream(byte[] secret, uint bucket, ReadOnlySpan<byte> tag)
+    {
+        Span<byte> msg = stackalloc byte[16];
+        msg[0] = (byte)'D';
+        msg[1] = (byte)'P';
+        msg[2] = (byte)'2';
+        msg[3] = (byte)'E';
+        BinaryPrimitives.WriteUInt32BigEndian(msg.Slice(4, 4), bucket);
+        tag[..8].CopyTo(msg.Slice(8, 8));
+        return HMACSHA256.HashData(secret, msg)[..2];
+    }
+
+    public static byte[] BuildPayload(byte[] secret, byte nodeId, byte flags, long? epochSec = null, byte version = Version)
     {
         uint bucket = CurrentBucket(epochSec);
-        var tag = ComputeTag(secret, nodeId, flags, bucket);
+        var tag = ComputeTag(secret, version, nodeId, flags, bucket);
         var outBuf = new byte[PayloadLen];
-        outBuf[0] = Version;
+        outBuf[0] = version;
         outBuf[1] = nodeId;
         outBuf[2] = flags;
+        if (version == VersionV2)
+        {
+            var ks = V2Keystream(secret, bucket, tag);
+            outBuf[1] ^= ks[0];
+            outBuf[2] ^= ks[1];
+        }
         BinaryPrimitives.WriteUInt32BigEndian(outBuf.AsSpan(3, 4), bucket);
         Buffer.BlockCopy(tag, 0, outBuf, 7, 8);
         return outBuf;
     }
+
+    public static bool IsSupportedVersion(byte version) => version is VersionV1 or VersionV2;
 
     public static byte[]? DecodeLocalName(string? localName)
     {
@@ -90,16 +117,23 @@ public static class DPProtocol
     public static DecodedPacket? VerifyPayload(byte[] secret, ReadOnlySpan<byte> payload, long? nowEpochSec = null, int maxBucketSkew = ReceiverMaxBucketSkew)
     {
         if (secret.Length != 32 || payload.Length != PayloadLen) return null;
-        if (payload[0] != Version) return null;
+        byte version = payload[0];
+        if (!IsSupportedVersion(version)) return null;
         byte nodeId = payload[1];
         byte flags = payload[2];
         uint bucket = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(3, 4));
         uint nowBucket = CurrentBucket(nowEpochSec);
         if (Math.Abs((long)bucket - nowBucket) > maxBucketSkew) return null;
 
-        var expected = ComputeTag(secret, nodeId, flags, bucket);
+        if (version == VersionV2)
+        {
+            var ks = V2Keystream(secret, bucket, payload.Slice(7, 8));
+            nodeId ^= ks[0];
+            flags ^= ks[1];
+        }
+        var expected = ComputeTag(secret, version, nodeId, flags, bucket);
         if (!CryptographicOperations.FixedTimeEquals(payload.Slice(7, 8), expected)) return null;
-        return new DecodedPacket(nodeId, flags, bucket);
+        return new DecodedPacket(nodeId, flags, bucket, version);
     }
 
     /// Pipe leaf name of the Credential Provider inside the LogonUI of the given session

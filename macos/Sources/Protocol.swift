@@ -4,7 +4,12 @@ import CryptoKit
 enum DPProtocol {
     static let serviceUUIDString = "FD43"
     static let companyID: UInt16 = 0x4D47
-    static let version: UInt8 = 0x01
+    /// Legacy frames: node_id and flags in cleartext. Still accepted from senders that are not updated yet.
+    static let versionV1: UInt8 = 0x01
+    /// Current frames: node_id and flags encrypted under a per-frame keystream (PROTOCOL.md).
+    static let versionV2: UInt8 = 0x02
+    /// Version every sender emits.
+    static let version: UInt8 = versionV2
     static let nodePixel: UInt8 = 0x01
     static let nodeMac: UInt8 = 0x02
     static let nodeWindows: UInt8 = 0x03
@@ -25,7 +30,10 @@ enum DPProtocol {
         let nodeId: UInt8
         let flags: UInt8
         let bucket: UInt32
+        let version: UInt8
     }
+
+    static func isSupportedVersion(_ v: UInt8) -> Bool { v == versionV1 || v == versionV2 }
 
     static func hexToData(_ hex: String) -> Data? {
         let clean = hex.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -45,9 +53,10 @@ enum DPProtocol {
         UInt32(max(0, epochSec / 30))
     }
 
-    private static func computeTag(secret: Data, nodeId: UInt8, flags: UInt8, bucket: UInt32) -> Data {
+    private static func computeTag(secret: Data, version: UInt8, nodeId: UInt8, flags: UInt8, bucket: UInt32) -> Data {
         var msg = Data(capacity: 9)
-        msg.append(contentsOf: [0x44, 0x50, 0x31]) // "DP1"
+        let label: UInt8 = version == versionV2 ? 0x32 : 0x31 // "DP2" / legacy "DP1"
+        msg.append(contentsOf: [0x44, 0x50, label])
         msg.append(nodeId)
         msg.append(flags)
         var be = bucket.bigEndian
@@ -57,13 +66,32 @@ enum DPProtocol {
         return Data(mac.prefix(8))
     }
 
-    static func buildPayload(secret: Data, nodeId: UInt8, flags: UInt8, epochSec: Int64 = Int64(Date().timeIntervalSince1970)) -> Data {
+    /// v2: 2-byte keystream that hides node_id and flags. The tag over the plaintext acts as a synthetic IV,
+    /// so frames with different contents never share a keystream.
+    private static func v2Keystream(secret: Data, bucket: UInt32, tag: Data) -> [UInt8] {
+        var msg = Data(capacity: 16)
+        msg.append(contentsOf: [0x44, 0x50, 0x32, 0x45]) // "DP2E"
+        var be = bucket.bigEndian
+        withUnsafeBytes(of: &be) { msg.append(contentsOf: $0) }
+        msg.append(tag.prefix(8))
+        let mac = HMAC<SHA256>.authenticationCode(for: msg, using: SymmetricKey(data: secret))
+        return Array(mac.prefix(2))
+    }
+
+    static func buildPayload(secret: Data, nodeId: UInt8, flags: UInt8, epochSec: Int64 = Int64(Date().timeIntervalSince1970), version: UInt8 = DPProtocol.version) -> Data {
         let bucket = currentBucket(epochSec: epochSec)
-        let tag = computeTag(secret: secret, nodeId: nodeId, flags: flags, bucket: bucket)
+        let tag = computeTag(secret: secret, version: version, nodeId: nodeId, flags: flags, bucket: bucket)
+        var wireNode = nodeId
+        var wireFlags = flags
+        if version == versionV2 {
+            let ks = v2Keystream(secret: secret, bucket: bucket, tag: tag)
+            wireNode ^= ks[0]
+            wireFlags ^= ks[1]
+        }
         var out = Data(capacity: payloadLen)
         out.append(version)
-        out.append(nodeId)
-        out.append(flags)
+        out.append(wireNode)
+        out.append(wireFlags)
         var be = bucket.bigEndian
         withUnsafeBytes(of: &be) { out.append(contentsOf: $0) }
         out.append(tag)
@@ -97,19 +125,25 @@ enum DPProtocol {
     }
 
     static func verifyPayload(secret: Data, payload: Data, nowEpochSec: Int64 = Int64(Date().timeIntervalSince1970), maxBucketSkew: Int64 = DPProtocol.receiverMaxBucketSkew) -> DecodedPacket? {
-        guard payload.count == payloadLen, payload[0] == version else { return nil }
-        let nodeId = payload[1]
-        let flags = payload[2]
+        guard payload.count == payloadLen, isSupportedVersion(payload[0]) else { return nil }
+        let pktVersion = payload[0]
+        var nodeId = payload[1]
+        var flags = payload[2]
         let bucket = (UInt32(payload[3]) << 24) | (UInt32(payload[4]) << 16) | (UInt32(payload[5]) << 8) | UInt32(payload[6])
         let nowBucket = currentBucket(epochSec: nowEpochSec)
         let diff = abs(Int64(bucket) - Int64(nowBucket))
         guard diff <= maxBucketSkew else { return nil }
 
         let received = payload.subdata(in: 7..<15)
-        let expected = computeTag(secret: secret, nodeId: nodeId, flags: flags, bucket: bucket)
+        if pktVersion == versionV2 {
+            let ks = v2Keystream(secret: secret, bucket: bucket, tag: received)
+            nodeId ^= ks[0]
+            flags ^= ks[1]
+        }
+        let expected = computeTag(secret: secret, version: pktVersion, nodeId: nodeId, flags: flags, bucket: bucket)
         var acc: UInt8 = 0
         for i in 0..<8 { acc |= (received[i] ^ expected[i]) }
         guard acc == 0 else { return nil }
-        return DecodedPacket(nodeId: nodeId, flags: flags, bucket: bucket)
+        return DecodedPacket(nodeId: nodeId, flags: flags, bucket: bucket, version: pktVersion)
     }
 }

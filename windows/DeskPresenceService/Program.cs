@@ -1625,11 +1625,31 @@ public static class Program
             byte flags = DPProtocol.FlagWirelessDocked | DPProtocol.FlagScreenOn | DPProtocol.FlagSleepMode;
             byte[] payload = DPProtocol.BuildPayload(secret, DPProtocol.NodePixel, flags, epoch);
             string hex = Convert.ToHexString(payload).ToLowerInvariant();
-            Expect(hex == "01011503917280dcdb479fdba91d56", $"BLE payload vector match ({hex})");
+            Expect(hex == "02bffb039172803a792f8588bc6b45", $"BLE v2 payload vector match ({hex})");
 
             var pkt = DPProtocol.VerifyPayload(secret, payload, epoch + 15);
-            Expect(pkt != null && pkt.Value.NodeId == DPProtocol.NodePixel && (pkt.Value.Flags & DPProtocol.FlagSleepMode) != 0,
-                "HMAC-SHA256 verify + FlagSleepMode");
+            Expect(pkt != null && pkt.Value.NodeId == DPProtocol.NodePixel && pkt.Value.Flags == flags
+                   && pkt.Value.PayloadVersion == DPProtocol.VersionV2 && (pkt.Value.Flags & DPProtocol.FlagSleepMode) != 0,
+                "HMAC-SHA256 verify + v2 decrypt + FlagSleepMode");
+            byte[] otherFlags = DPProtocol.BuildPayload(secret, DPProtocol.NodePixel, (byte)(flags | DPProtocol.FlagDeviceUnlocked), epoch);
+            Expect(payload[1] != DPProtocol.NodePixel || payload[2] != flags, "v2 does not carry node_id/flags in cleartext");
+            Expect(!otherFlags.AsSpan(1, 2).SequenceEqual(payload.AsSpan(1, 2)) && !otherFlags.AsSpan(7, 8).SequenceEqual(payload.AsSpan(7, 8)),
+                "v2 flag change alters ciphertext and tag");
+            byte[] legacyPayload = DPProtocol.BuildPayload(secret, DPProtocol.NodePixel, flags, epoch, DPProtocol.VersionV1);
+            string legacyHex = Convert.ToHexString(legacyPayload).ToLowerInvariant();
+            var legacyPkt = DPProtocol.VerifyPayload(secret, legacyPayload, epoch + 15);
+            var legacyName = DPProtocol.DecodeLocalName("DPAQEVA5FygNzbR5_bqR1W");
+            Expect(legacyHex == "01011503917280dcdb479fdba91d56" && legacyPkt != null && legacyPkt.Value.Flags == flags
+                   && legacyPkt.Value.PayloadVersion == DPProtocol.VersionV1 && legacyName != null && legacyName.AsSpan().SequenceEqual(legacyPayload),
+                $"Legacy v1 vector still builds and verifies ({legacyHex})");
+            var v2Name = DPProtocol.DecodeLocalName("DPAr_7A5FygDp5L4WIvGtF");
+            Expect(v2Name != null && v2Name.AsSpan().SequenceEqual(payload), "v2 macOS LocalName vector decodes to the v2 payload");
+            byte[] flippedCt = (byte[])payload.Clone();
+            flippedCt[2] ^= DPProtocol.FlagDeviceUnlocked;
+            byte[] badVersion = (byte[])payload.Clone();
+            badVersion[0] = 0x03;
+            Expect(DPProtocol.VerifyPayload(secret, flippedCt, epoch) == null && DPProtocol.VerifyPayload(secret, badVersion, epoch) == null,
+                "Reject a flipped v2 flags byte and an unknown version");
 
             byte[] tampered = (byte[])payload.Clone();
             tampered[14] ^= 0x01;
@@ -2262,7 +2282,7 @@ public static class Program
             Expect(toolsTxt.Contains("presence_status") && toolsTxt.Contains("presence_verify_packet") && toolsTxt.Contains("presence_power_action"),
                 "POST /mcp tools/list exposes all 11 DeskPresence tools");
 
-            var verifyBody = new StringContent("""{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"presence_verify_packet","arguments":{"local_name":"DPAQEVA5FygNzbR5_bqR1W","now_epoch_sec":1795910410}}}""", Encoding.UTF8, "application/json");
+            var verifyBody = new StringContent("""{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"presence_verify_packet","arguments":{"local_name":"DPAr_7A5FygDp5L4WIvGtF","now_epoch_sec":1795910410}}}""", Encoding.UTF8, "application/json");
             string verifyTxt = http.PostAsync($"{baseUrl}/mcp", verifyBody).GetAwaiter().GetResult().Content.ReadAsStringAsync().GetAwaiter().GetResult();
             Expect(verifyTxt.Contains("\"valid\": true") || verifyTxt.Contains("\"valid\":true"),
                 "POST /mcp presence_verify_packet verifies signed frame without exposing secret");
@@ -4490,20 +4510,22 @@ public static class Program
 
         if (verified == null)
         {
-            string reason = payload[0] != DPProtocol.Version ? "unsupported_version"
+            string reason = !DPProtocol.IsSupportedVersion(payload[0]) ? "unsupported_version"
                 : Math.Abs(bucketDelta) > maxSkew ? "replay_window_exceeded"
                 : "hmac_mismatch";
-            return (true, new JsonObject
+            var rejected = new JsonObject
             {
                 ["ok"] = true,
                 ["valid"] = false,
                 ["reason"] = reason,
                 ["encoding"] = encoding,
-                ["version"] = payload[0],
-                ["node_id"] = payload[1],
-                ["bucket"] = pktBucket,
-                ["bucket_delta"] = bucketDelta
-            });
+                ["version"] = payload[0]
+            };
+            // node_id is ciphertext in a v2 frame, so it is only reported for legacy v1 frames.
+            if (payload[0] == DPProtocol.VersionV1) rejected["node_id"] = payload[1];
+            rejected["bucket"] = pktBucket;
+            rejected["bucket_delta"] = bucketDelta;
+            return (true, rejected);
         }
 
         var pkt = verified.Value;
@@ -4521,7 +4543,7 @@ public static class Program
             ["valid"] = true,
             ["reason"] = "verified",
             ["encoding"] = encoding,
-            ["version"] = DPProtocol.Version,
+            ["version"] = pkt.PayloadVersion,
             ["node_id"] = pkt.NodeId,
             ["node_role"] = nodeRole,
             ["bucket"] = pkt.Bucket,

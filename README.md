@@ -31,7 +31,7 @@ Licensed under the [MIT License](LICENSE).
   - **Built-In Security Guardrails:** Loopback-only (`127.0.0.1`) default, browser `Origin:` CSRF rejection and `Host:` allow-list against DNS rebinding (`403`), `Cache-Control: no-store`, per-install Bearer token on every route, `agent_mcp_enabled` kill switch, gated unlock (`agent_allow_unlock: false` by default, file-only opt-in + `confirm: true` + phone proximity), file-only security guardrails, and zero secret leakage.
 
 - **Cryptographically Signed BLE Beacons (Zero Pairing · Zero Cloud):**
-  - 15-byte canonical payload (`version || node_id || flags || 30s_time_bucket || HMAC-SHA256[:8]`) over Service UUID `0xFD43` / Company ID `0x4D47` (Manufacturer Data on Android/Windows; Base64URL `DP...` LocalName on macOS). See [protocol/PROTOCOL.md](protocol/PROTOCOL.md).
+  - 15-byte canonical v2 payload (`version || encrypted(node_id || flags) || 30s_time_bucket || HMAC-SHA256[:8]`; legacy v1 frames with cleartext flags are still accepted) over Service UUID `0xFD43` / Company ID `0x4D47` (Manufacturer Data on Android/Windows; Base64URL `DP...` LocalName on macOS). See [protocol/PROTOCOL.md](protocol/PROTOCOL.md).
   - Constant-time HMAC verification and tight replay-window enforcement across Java, Swift, C#, C++20 CNG, and Python.
 
 - **Bedtime Sleep Mode (1-Tap Full Mute + Dark Displays):**

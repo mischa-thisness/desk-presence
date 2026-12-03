@@ -16,7 +16,12 @@ public final class Protocol {
             ParcelUuid.fromString("0000FD43-0000-1000-8000-00805F9B34FB");
     public static final int COMPANY_ID = 0x4D47;
 
-    public static final byte VERSION = 0x01;
+    /** Legacy frames: node_id and flags in cleartext. Still accepted from senders that are not updated yet. */
+    public static final byte VERSION_V1 = 0x01;
+    /** Current frames: node_id and flags encrypted under a per-frame keystream (PROTOCOL.md). */
+    public static final byte VERSION_V2 = 0x02;
+    /** Version this app emits. */
+    public static final byte VERSION = VERSION_V2;
     public static final byte NODE_PHONE = 0x01;
     public static final byte NODE_MAC = 0x02;
     public static final byte NODE_WINDOWS = 0x03;
@@ -58,30 +63,60 @@ public final class Protocol {
         return epochSec / 30L;
     }
 
-    private static byte[] computeTag(byte[] secret, byte nodeId, byte flags, long bucket) {
+    private static byte[] hmacSha256(byte[] secret, byte[] msg) {
         try {
             Mac mac = Mac.getInstance("HmacSHA256");
             mac.init(new SecretKeySpec(secret, "HmacSHA256"));
-            ByteBuffer msg = ByteBuffer.allocate(9).order(ByteOrder.BIG_ENDIAN);
-            msg.put((byte) 'D').put((byte) 'P').put((byte) '1');
-            msg.put(nodeId);
-            msg.put(flags);
-            msg.putInt((int) (bucket & 0xFFFFFFFFL));
-            byte[] full = mac.doFinal(msg.array());
-            return Arrays.copyOf(full, 8);
+            return mac.doFinal(msg);
         } catch (Exception e) {
             throw new RuntimeException("HMAC failure", e);
         }
     }
 
+    private static byte[] computeTag(byte[] secret, byte version, byte nodeId, byte flags, long bucket) {
+        ByteBuffer msg = ByteBuffer.allocate(9).order(ByteOrder.BIG_ENDIAN);
+        msg.put((byte) 'D').put((byte) 'P').put(version == VERSION_V2 ? (byte) '2' : (byte) '1');
+        msg.put(nodeId);
+        msg.put(flags);
+        msg.putInt((int) (bucket & 0xFFFFFFFFL));
+        return Arrays.copyOf(hmacSha256(secret, msg.array()), 8);
+    }
+
+    /**
+     * v2: 2-byte keystream that hides node_id and flags. The tag over the plaintext acts as a
+     * synthetic IV, so frames with different contents never share a keystream.
+     */
+    private static byte[] v2Keystream(byte[] secret, long bucket, byte[] tag) {
+        ByteBuffer msg = ByteBuffer.allocate(16).order(ByteOrder.BIG_ENDIAN);
+        msg.put((byte) 'D').put((byte) 'P').put((byte) '2').put((byte) 'E');
+        msg.putInt((int) (bucket & 0xFFFFFFFFL));
+        msg.put(tag, 0, 8);
+        return Arrays.copyOf(hmacSha256(secret, msg.array()), 2);
+    }
+
+    public static boolean isSupportedVersion(byte version) {
+        return version == VERSION_V1 || version == VERSION_V2;
+    }
+
     public static byte[] buildPayload(byte[] secret, byte nodeId, int flags, long epochSec) {
+        return buildPayload(secret, nodeId, flags, epochSec, VERSION);
+    }
+
+    public static byte[] buildPayload(byte[] secret, byte nodeId, int flags, long epochSec, byte version) {
         long bucket = currentBucket(epochSec);
         byte f = (byte) (flags & 0xFF);
-        byte[] tag = computeTag(secret, nodeId, f, bucket);
+        byte[] tag = computeTag(secret, version, nodeId, f, bucket);
+        byte wireNode = nodeId;
+        byte wireFlags = f;
+        if (version == VERSION_V2) {
+            byte[] ks = v2Keystream(secret, bucket, tag);
+            wireNode = (byte) (wireNode ^ ks[0]);
+            wireFlags = (byte) (wireFlags ^ ks[1]);
+        }
         ByteBuffer out = ByteBuffer.allocate(PAYLOAD_LEN).order(ByteOrder.BIG_ENDIAN);
-        out.put(VERSION);
-        out.put(nodeId);
-        out.put(f);
+        out.put(version);
+        out.put(wireNode);
+        out.put(wireFlags);
         out.putInt((int) (bucket & 0xFFFFFFFFL));
         out.put(tag);
         return out.array();
@@ -103,7 +138,8 @@ public final class Protocol {
 
     public static DecodedPacket verifyPayload(byte[] secret, byte[] payload, long nowEpochSec) {
         if (secret == null || payload == null || payload.length != PAYLOAD_LEN) return null;
-        if (payload[0] != VERSION) return null;
+        byte version = payload[0];
+        if (!isSupportedVersion(version)) return null;
         byte nodeId = payload[1];
         byte flags = payload[2];
         long bucket = ByteBuffer.wrap(payload, 3, 4).order(ByteOrder.BIG_ENDIAN).getInt() & 0xFFFFFFFFL;
@@ -111,7 +147,12 @@ public final class Protocol {
         if (Math.abs(bucket - nowBucket) > 1L) return null;
 
         byte[] receivedTag = Arrays.copyOfRange(payload, 7, 15);
-        byte[] expectedTag = computeTag(secret, nodeId, flags, bucket);
+        if (version == VERSION_V2) {
+            byte[] ks = v2Keystream(secret, bucket, receivedTag);
+            nodeId = (byte) (nodeId ^ ks[0]);
+            flags = (byte) (flags ^ ks[1]);
+        }
+        byte[] expectedTag = computeTag(secret, version, nodeId, flags, bucket);
         if (!MessageDigest.isEqual(receivedTag, expectedTag)) return null;
         return new DecodedPacket(nodeId, flags & 0xFF, bucket);
     }

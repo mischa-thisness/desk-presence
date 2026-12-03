@@ -56,9 +56,12 @@ DEFAULT_PORT = 18431
 MAX_REQUEST_BYTES = 262_144
 SUPPORTED_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"}
 
-# Wire protocol v1 constants (protocol/PROTOCOL.md)
+# Wire protocol constants (protocol/PROTOCOL.md). Senders emit v2 (node_id and flags encrypted);
+# receivers still verify v1 frames from senders that have not been updated yet.
 DP_COMPANY_ID = 0x4D47
-DP_VERSION = 0x01
+DP_VERSION_V1 = 0x01
+DP_VERSION_V2 = 0x02
+DP_VERSION = DP_VERSION_V2
 DP_PAYLOAD_LEN = 15
 DP_NODE_PHONE = 0x01
 DP_NODE_MAC = 0x02
@@ -750,7 +753,7 @@ def _write_json_atomic(p: Path, obj: Any) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Protocol v1 HMAC-SHA256 BLE Frame Decoder & Constant-Time Verifier
+# Protocol v1/v2 HMAC-SHA256 BLE Frame Decoder & Constant-Time Verifier
 # ---------------------------------------------------------------------------
 
 def decode_local_name(local_name: str) -> Optional[bytes]:
@@ -765,16 +768,29 @@ def decode_local_name(local_name: str) -> Optional[bytes]:
         return None
 
 
-def compute_ble_tag(secret_32b: bytes, node_id: int, flags: int, bucket: int) -> bytes:
-    msg = b"DP1" + struct.pack(">BBI", node_id & 0xFF, flags & 0xFF, bucket & 0xFFFFFFFF)
+def compute_ble_tag(secret_32b: bytes, node_id: int, flags: int, bucket: int, version: int = DP_VERSION) -> bytes:
+    label = b"DP2" if version == DP_VERSION_V2 else b"DP1"
+    msg = label + struct.pack(">BBI", node_id & 0xFF, flags & 0xFF, bucket & 0xFFFFFFFF)
     return hmac.new(secret_32b, msg, hashlib.sha256).digest()[:8]
 
 
-def build_ble_payload(secret_32b: bytes, node_id: int, flags: int, epoch_sec: Optional[int] = None) -> bytes:
+def ble_v2_keystream(secret_32b: bytes, bucket: int, tag: bytes) -> bytes:
+    """2-byte keystream that hides node_id and flags in a v2 frame (synthetic IV: the tag over the plaintext)."""
+    return hmac.new(secret_32b, b"DP2E" + struct.pack(">I", bucket & 0xFFFFFFFF) + tag, hashlib.sha256).digest()[:2]
+
+
+def build_ble_payload(secret_32b: bytes, node_id: int, flags: int, epoch_sec: Optional[int] = None,
+                      version: int = DP_VERSION) -> bytes:
     ep = int(time.time()) if epoch_sec is None else int(epoch_sec)
     bucket = max(0, ep // 30)
-    tag = compute_ble_tag(secret_32b, node_id, flags, bucket)
-    return struct.pack(">BBBI", DP_VERSION, node_id & 0xFF, flags & 0xFF, bucket) + tag
+    node_id &= 0xFF
+    flags &= 0xFF
+    tag = compute_ble_tag(secret_32b, node_id, flags, bucket, version)
+    if version == DP_VERSION_V2:
+        ks = ble_v2_keystream(secret_32b, bucket, tag)
+        node_id ^= ks[0]
+        flags ^= ks[1]
+    return struct.pack(">BBBI", version, node_id, flags, bucket) + tag
 
 
 def verify_ble_packet(
@@ -824,43 +840,25 @@ def verify_ble_packet(
     now_bucket = max(0, eval_epoch // 30)
     skew = max(0, min(5, int(max_bucket_skew)))
     delta = pkt_bucket - now_bucket
+    # node_id is ciphertext in a v2 frame, so rejections only report it for v1.
+    reject_base: Dict[str, Any] = {"ok": True, "valid": False, "encoding": encoding, "version": version}
+    if version == DP_VERSION_V1:
+        reject_base["node_id"] = node_id
+    reject_base.update({"bucket": pkt_bucket, "bucket_delta": delta})
 
-    if version != DP_VERSION:
-        return True, {
-            "ok": True,
-            "valid": False,
-            "reason": "unsupported_version",
-            "encoding": encoding,
-            "version": version,
-            "node_id": node_id,
-            "bucket": pkt_bucket,
-            "bucket_delta": delta,
-        }
+    if version not in (DP_VERSION_V1, DP_VERSION_V2):
+        return True, {**reject_base, "reason": "unsupported_version"}
 
     if abs(delta) > skew:
-        return True, {
-            "ok": True,
-            "valid": False,
-            "reason": "replay_window_exceeded",
-            "encoding": encoding,
-            "version": version,
-            "node_id": node_id,
-            "bucket": pkt_bucket,
-            "bucket_delta": delta,
-        }
+        return True, {**reject_base, "reason": "replay_window_exceeded"}
 
-    expected_tag = compute_ble_tag(secret_bytes, node_id, flags, pkt_bucket)
+    if version == DP_VERSION_V2:
+        ks = ble_v2_keystream(secret_bytes, pkt_bucket, recv_tag)
+        node_id ^= ks[0]
+        flags ^= ks[1]
+    expected_tag = compute_ble_tag(secret_bytes, node_id, flags, pkt_bucket, version)
     if not hmac.compare_digest(recv_tag, expected_tag):
-        return True, {
-            "ok": True,
-            "valid": False,
-            "reason": "hmac_mismatch",
-            "encoding": encoding,
-            "version": version,
-            "node_id": node_id,
-            "bucket": pkt_bucket,
-            "bucket_delta": delta,
-        }
+        return True, {**reject_base, "reason": "hmac_mismatch"}
 
     role_map = {
         DP_NODE_PHONE: "phone-beacon",
@@ -2412,16 +2410,35 @@ def run_self_test() -> int:
             ok, pr2 = execute_standalone_tool("presence_peers", {"action": "remove", "id": "phone-beacon"})
             expect(ok and pr2.get("removed") == 1, "presence_peers remove works")
 
-            # Cross-platform protocol vector (PROTOCOL.md)
-            ok, vp1 = execute_standalone_tool("presence_verify_packet", {"packet_hex": "01011503917280dcdb479fdba91d56", "now_epoch_sec": 1795910410})
-            expect(ok and vp1.get("valid") is True and vp1["flags"]["sleep_mode_active"] is True and test_secret_hex not in json.dumps(vp1),
-                   "presence_verify_packet verifies 15B hex vector & never echoes secret")
-            ok, vp2 = execute_standalone_tool("presence_verify_packet", {"local_name": "DPAQEVA5FygNzbR5_bqR1W", "now_epoch_sec": 1795910410})
-            expect(ok and vp2.get("valid") is True and vp2.get("encoding") == "local_name", "presence_verify_packet verifies macOS DP... LocalName")
-            ok, vp3 = execute_standalone_tool("presence_verify_packet", {"packet_hex": "474d01011503917280dcdb479fdba91d56", "now_epoch_sec": 1795910410})
+            # Cross-platform protocol vectors (PROTOCOL.md): v2 is what senders emit, v1 must still verify
+            v2_secret = bytes.fromhex("0123456789abcdef" * 4)
+            v2_payload = build_ble_payload(v2_secret, DP_NODE_PHONE, 0x15, 1795910400)
+            expect(v2_payload.hex() == "02bffb039172803a792f8588bc6b45"
+                   and build_ble_payload(v2_secret, DP_NODE_PHONE, 0x15, 1795910400, DP_VERSION_V1).hex() == "01011503917280dcdb479fdba91d56",
+                   f"BLE v2 payload vector match ({v2_payload.hex()}), v1 vector unchanged")
+            expect(build_ble_payload(v2_secret, DP_NODE_PHONE, 0x17, 1795910400)[1:3] != v2_payload[1:3]
+                   and v2_payload[1:3] != bytes([DP_NODE_PHONE, 0x15]),
+                   "v2 hides node_id and flags (a flag change alters the whole ciphertext)")
+            ok, vp1 = execute_standalone_tool("presence_verify_packet", {"packet_hex": "02bffb039172803a792f8588bc6b45", "now_epoch_sec": 1795910410})
+            expect(ok and vp1.get("valid") is True and vp1.get("version") == 2 and vp1.get("node_id") == DP_NODE_PHONE
+                   and vp1.get("flags_raw") == 0x15 and vp1["flags"]["sleep_mode_active"] is True and test_secret_hex not in json.dumps(vp1),
+                   "presence_verify_packet decrypts and verifies the 15B v2 vector & never echoes secret")
+            ok, vp2 = execute_standalone_tool("presence_verify_packet", {"local_name": "DPAr_7A5FygDp5L4WIvGtF", "now_epoch_sec": 1795910410})
+            expect(ok and vp2.get("valid") is True and vp2.get("encoding") == "local_name", "presence_verify_packet verifies macOS DP... v2 LocalName")
+            ok, vp3 = execute_standalone_tool("presence_verify_packet", {"packet_hex": "474d02bffb039172803a792f8588bc6b45", "now_epoch_sec": 1795910410})
             expect(ok and vp3.get("valid") is True and vp3.get("encoding") == "manufacturer_data_17b", "presence_verify_packet verifies 17B manufacturer data frame")
-            ok, vp_bad = execute_standalone_tool("presence_verify_packet", {"packet_hex": "01011503917280dcdb479fdba91d57", "now_epoch_sec": 1795910410})
-            expect(ok and vp_bad.get("valid") is False and vp_bad.get("reason") == "hmac_mismatch", "presence_verify_packet rejects tampered HMAC")
+            ok, vp_v1 = execute_standalone_tool("presence_verify_packet", {"local_name": "DPAQEVA5FygNzbR5_bqR1W", "now_epoch_sec": 1795910410})
+            expect(ok and vp_v1.get("valid") is True and vp_v1.get("version") == 1 and vp_v1.get("flags_raw") == 0x15,
+                   "presence_verify_packet still accepts legacy v1 frames")
+            ok, vp_bad = execute_standalone_tool("presence_verify_packet", {"packet_hex": "02bffb039172803a792f8588bc6b46", "now_epoch_sec": 1795910410})
+            expect(ok and vp_bad.get("valid") is False and vp_bad.get("reason") == "hmac_mismatch" and "node_id" not in vp_bad,
+                   "presence_verify_packet rejects a tampered v2 tag without echoing ciphertext as node_id")
+            ok, vp_bad_ct = execute_standalone_tool("presence_verify_packet", {"packet_hex": "02bffa039172803a792f8588bc6b45", "now_epoch_sec": 1795910410})
+            ok, vp_bad1 = execute_standalone_tool("presence_verify_packet", {"packet_hex": "01011503917280dcdb479fdba91d57", "now_epoch_sec": 1795910410})
+            expect(vp_bad_ct.get("reason") == "hmac_mismatch" and vp_bad1.get("reason") == "hmac_mismatch",
+                   "presence_verify_packet rejects a flipped v2 flags byte and a tampered v1 tag")
+            ok, vp_v3 = execute_standalone_tool("presence_verify_packet", {"packet_hex": "03bffb039172803a792f8588bc6b45", "now_epoch_sec": 1795910410})
+            expect(vp_v3.get("reason") == "unsupported_version", "presence_verify_packet rejects unknown versions")
             ok, vp_old = execute_standalone_tool("presence_verify_packet", {"packet_hex": "01011503917280dcdb479fdba91d56", "now_epoch_sec": 1795910900})
             expect(ok and vp_old.get("valid") is False and vp_old.get("reason") == "replay_window_exceeded", "presence_verify_packet rejects stale bucket")
 

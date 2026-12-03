@@ -1,4 +1,4 @@
-# DeskPresence Signed BLE Protocol v1
+# DeskPresence Signed BLE Protocol v2
 
 Cross-platform cryptographically authenticated BLE proximity protocol across three node roles:
 - **`phone-beacon`** (`node_id = 0x01`, Android 13+ / API 33+ companion app)
@@ -13,23 +13,40 @@ Cross-platform cryptographically authenticated BLE proximity protocol across thr
 - **Shared Secret**: 32-byte (256-bit) cryptographically random key, hex-encoded (64 lowercase hex chars) in `~/.config/desk-presence/secret.hex` (`0600` on macOS, ACL-protected on Windows, credential-encrypted private storage on Android, so the phone advertises nothing until its first unlock after boot). Generate with `openssl rand -hex 32`.
 - **Time Bucket**: `bucket = uint32(floor(unix_epoch_seconds / 30))` (rotates every 30s; every receiver accepts only `|bucket - now_bucket| <= 1`, so a captured frame stays valid for at most ~60s and clocks may differ by up to ~30s).
 
-## Canonical 15-Byte Binary Payload
+## Canonical 15-Byte Binary Payload (v2, what every sender emits)
+| Offset | Size | Field | Description |
+|---:|---:|---|---|
+| 0 | 1 | `version` | `0x02` |
+| 1 | 1 | `node_id ^ ks[0]` | Encrypted `node_id`: `0x01` = Phone Beacon (Android), `0x02` = macOS Workstation, `0x03` = Windows Workstation |
+| 2 | 1 | `flags ^ ks[1]` | Encrypted bitmask: `0x01` = `wireless_docked` (with trickle hysteresis), `0x02` = `device_unlocked`, `0x04` = `screen_on`, `0x08` = `raw_wireless_now`, `0x10` = `sleep_mode_active` (Bedtime Sleep Toggle: mute + displays off & stay off) |
+| 3 | 4 | `bucket` | `uint32` big-endian (`floor(epoch / 30)`), cleartext |
+| 7 | 8 | `tag` | First 8 bytes of `HMAC-SHA256(secret_32B, b"DP2" || node_id || flags || bucket_be4)` over the **plaintext** `node_id` and `flags` |
+
+- **Keystream**: `ks = HMAC-SHA256(secret_32B, b"DP2E" || bucket_be4 || tag)[0..2]`. The tag acts as a synthetic IV (SIV-style), so two frames with different contents never share a keystream, and a flipped ciphertext bit decrypts to a value whose tag no longer matches.
+- **Sender**: compute `tag` over the plaintext, derive `ks` from `bucket` and `tag`, XOR `node_id`/`flags` with `ks`, emit `version || ct || bucket || tag`.
+- **Receiver**: check `version`, check the bucket window, derive `ks` from the received `bucket` and `tag`, decrypt `node_id`/`flags`, recompute the tag and compare it in constant time. Only a verified frame's decrypted `node_id`/`flags` are used; rejection reports (`presence_verify_packet`) never echo the v2 `node_id` byte, because it is ciphertext.
+- **Privacy**: a passive scanner without `secret.hex` can no longer read whether the phone is docked, unlocked, screen-on or in Sleep Mode, whether a workstation is unlocked, or which kind of node sent a frame. Still visible: the constant Service UUID `0xFD43` and Company ID `0x4D47` (required by the receivers' hardware scan filters: CoreBluetooth background scanning and Android screen-off scanning only report adverts that match a filter), the version byte, the 30 s bucket, and the moment a frame changes within a bucket (identical contents repeat byte-for-byte during one bucket). The beacon is therefore still recognisable as a DeskPresence device.
+
+### Legacy v1 payload (accepted, no longer sent)
 | Offset | Size | Field | Description |
 |---:|---:|---|---|
 | 0 | 1 | `version` | `0x01` |
-| 1 | 1 | `node_id` | `0x01` = Phone Beacon (Android), `0x02` = macOS Workstation, `0x03` = Windows Workstation |
-| 2 | 1 | `flags` | Bitmask: `0x01` = `wireless_docked` (with trickle hysteresis), `0x02` = `device_unlocked`, `0x04` = `screen_on`, `0x08` = `raw_wireless_now`, `0x10` = `sleep_mode_active` (Bedtime Sleep Toggle: mute + displays off & stay off) |
-| 3 | 4 | `bucket` | `uint32` big-endian (`floor(epoch / 30)`) |
+| 1 | 1 | `node_id` | cleartext |
+| 2 | 1 | `flags` | cleartext |
+| 3 | 4 | `bucket` | `uint32` big-endian |
 | 7 | 8 | `mac` | First 8 bytes of `HMAC-SHA256(secret_32B, b"DP1" || node_id || flags || bucket_be4)` |
+
+All receivers (Windows, macOS, Android, the Python verifier) verify both versions with the same replay window, so an updated receiver keeps working with a sender that has not been updated yet. **Upgrade order**: update the workstations first (they accept the old phone's v1 frames; the old phone ignores their v2 frames until it is updated, so it only stops extending its lock timeout on the dock, which is the safe direction), then the Android app. A v2 sender with a not-yet-updated receiver is rejected as `unsupported_version` until that receiver is updated. v1 acceptance may be removed in a later release.
 
 ## Wire Encodings
 1. **Manufacturer Data (`phone-beacon` & `win-workstation`)**:
    - Primary advertisement includes Service UUID `0xFD43` + Manufacturer Data (`Company ID 0x4D47`, 15-byte payload).
+   - The Android app advertises with `TX_POWER_MEDIUM`; the RSSI thresholds below are calibrated against it, so it is not lowered further.
    - Fits in a single 26-byte legacy BLE primary advertisement packet (no scan-response round trip required).
    - Windows falls back gracefully to Manufacturer Data only if a host Bluetooth adapter rejects combined Service UUID + Manufacturer Data.
 2. **LocalName (`mac-workstation`, because macOS `CBPeripheralManager` only supports ServiceUUIDs + LocalName)**:
    - Advertises Service UUID `0xFD43` + LocalName `"DP" + base64url_nopad(payload_15B)` (22 ASCII chars total).
-   - Receivers decode either Manufacturer Data (`0x4D47`) OR LocalName (`"DP"` + 20 base64url chars) into the identical 15-byte binary payload and run the identical constant-time HMAC-SHA256 verifier.
+   - Receivers decode either Manufacturer Data (`0x4D47`) OR LocalName (`"DP"` + 20 base64url chars) into the identical 15-byte binary payload and run the identical decrypt-and-verify step (constant-time HMAC-SHA256 comparison). The payload stays 15 bytes in v2 because the LocalName already fills the 31-byte legacy advertisement.
 
 ## Windows Named-Pipe IPC Protocol (`\\.\pipe\DeskPresenceCP-<session id>`)
 Used locally between `DeskPresenceService.exe` and `DeskPresenceCP.dll` inside `LogonUI.exe` (ACL restricted to `SYSTEM` + `BUILTIN\Administrators`):
@@ -70,8 +87,14 @@ Used locally between `DeskPresenceService.exe` and `DeskPresenceCP.dll` inside `
   - **When Untoggled (OFF)**:
     - Receiving a verified beacon with `0x10 == 0` (or local `--sleep-off` / MCP `disable`) releases the system-sleep assertion, unmutes all audio output devices, and wakes all displays. An automatic unlock (`sleep_mode_auto_unlock_on_wake`, default `true`) follows only when the phone's own verified beacon cleared the flag, has `0x02` (device unlocked) set, and is at unlock range (fresh packet at `unlock_rssi_dbm`, or docked at `desk_present_rssi_dbm`). It is skipped while automation is paused or `walk_back_wake_enabled` is `false`. Local `--sleep-off`, a queued `sleep_mode.json` command and MCP `disable` are wake-only, and clearing a Sleep Mode that is not active is a no-op.
 
-## Cross-Platform Test Vector
+## Cross-Platform Test Vectors
 - `secret` (32B): `0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef`
 - `node_id`: `0x01`, `flags`: `0x15` (`wireless_docked | screen_on | sleep_mode_active`), `epoch_sec`: `1795910400` (`bucket = 59863680 = 0x03917280`)
-- Canonical 15-byte hex payload: `01011503917280dcdb479fdba91d56`
-- macOS LocalName encoding: `DPAQEVA5FygNzbR5_bqR1W`
+- **v2** (asserted by the Windows, macOS and Python self-tests):
+  - `tag`: `3a792f8588bc6b45`, `ks`: `beee` (so `node_id`/`flags` `01 15` are sent as `bf fb`)
+  - Canonical 15-byte hex payload: `02bffb039172803a792f8588bc6b45`
+  - macOS LocalName encoding: `DPAr_7A5FygDp5L4WIvGtF`
+  - Same inputs with `flags = 0x17` (`device_unlocked` added): `020a29039172804c583fcc6b5c55e7`; both bytes and the tag change.
+- **Legacy v1** (must still verify):
+  - Canonical 15-byte hex payload: `01011503917280dcdb479fdba91d56`
+  - macOS LocalName encoding: `DPAQEVA5FygNzbR5_bqR1W`
