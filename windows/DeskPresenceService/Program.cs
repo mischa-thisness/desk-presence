@@ -2742,6 +2742,11 @@ public static class Program
                && ComputeBuildVersion("1.0.0") == AgentServer.ServerVersion && ComputeBuildVersion(null) == AgentServer.ServerVersion
                && ComputeBuildVersion("1.0.0+not-a-sha") == AgentServer.ServerVersion,
             "Build version carries the git commit only when the build recorded one");
+        string? assemblyVersion = typeof(Program).Assembly.GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+            .OfType<System.Reflection.AssemblyInformationalVersionAttribute>().FirstOrDefault()?.InformationalVersion;
+        Expect(assemblyVersion != null && assemblyVersion.Split('+')[0] == AgentServer.ServerVersion
+               && BuildVersion.StartsWith(AgentServer.ServerVersion, StringComparison.Ordinal),
+            $"Assembly version from VERSION ({assemblyVersion}) matches AgentServer.ServerVersion ({AgentServer.ServerVersion})");
         string caught = FormatCaught("WARN", "config_save",
             new IOException($"The process cannot access the file '{Path.Combine(UserProfileDir, "x", "config.json")}'\r\nsecond line"));
         Expect(caught.StartsWith("WARN config_save: IOException: ", StringComparison.Ordinal) && caught.Contains("%USERPROFILE%")

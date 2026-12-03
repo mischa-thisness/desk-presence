@@ -3759,6 +3759,10 @@ func runSelfTest() -> Int32 {
            && DPDiagnostics.makeBuildVersion(gitCommit: nil) == serverVersion
            && DPDiagnostics.makeBuildVersion(gitCommit: "not-a-sha") == serverVersion,
            "Build version carries the git commit only when the build recorded one")
+    if let bundleVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+        expect(bundleVersion == serverVersion,
+               "Info.plist CFBundleShortVersionString (\(bundleVersion)) matches serverVersion (\(serverVersion))")
+    }
     let caughtError = NSError(domain: "DeskPresenceSelfTest", code: 1,
                               userInfo: [NSLocalizedDescriptionKey: "cannot write " + NSHomeDirectory() + "/x\nsecond line"])
     let caughtLine: String = DPDiagnostics.formatCaught(level: "WARN", component: "status_write", error: caughtError)

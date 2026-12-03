@@ -41,6 +41,8 @@ jobs:
           python3 mcp/desk_presence_mcp.py --print-config http >/dev/null
           python3 mcp/desk_presence_mcp.py --print-config vscode >/dev/null
           python3 mcp/desk_presence_mcp.py --print-config claude >/dev/null
+      - name: Check that every copy of the release number matches VERSION
+        run: python3 scripts/check-version.py
       - name: Zero-PII & secret-hygiene scan
         run: |
           python3 - <<'PY'
@@ -214,7 +216,7 @@ jobs:
           $vsPath = & $vswhere -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
           New-Item -ItemType Directory -Force -Path windows\publish\cp | Out-Null
-          $cmd = "`"$vcvars`" && cl /nologo /O2 /MT /W4 /WX /sdl /guard:cf /EHsc /std:c++20 /LD /DUNICODE /D_UNICODE windows\DeskPresenceCP\DeskPresenceCP.cpp /Fe:windows\publish\cp\DeskPresenceCP.dll /Fo:windows\publish\cp\DeskPresenceCP.obj /link /guard:cf /CETCOMPAT /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /DEF:windows\DeskPresenceCP\DeskPresenceCP.def /IMPLIB:windows\publish\cp\DeskPresenceCP.lib advapi32.lib bcrypt.lib crypt32.lib ole32.lib secur32.lib shlwapi.lib user32.lib"
+          $cmd = "`"$vcvars`" && rc /nologo /fo windows\publish\cp\DeskPresenceCP.res windows\DeskPresenceCP\DeskPresenceCP.rc && cl /nologo /O2 /MT /W4 /WX /sdl /guard:cf /EHsc /std:c++20 /LD /DUNICODE /D_UNICODE windows\DeskPresenceCP\DeskPresenceCP.cpp /Fe:windows\publish\cp\DeskPresenceCP.dll /Fo:windows\publish\cp\DeskPresenceCP.obj /link /guard:cf /CETCOMPAT /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /DEF:windows\DeskPresenceCP\DeskPresenceCP.def /IMPLIB:windows\publish\cp\DeskPresenceCP.lib windows\publish\cp\DeskPresenceCP.res advapi32.lib bcrypt.lib crypt32.lib ole32.lib secur32.lib shlwapi.lib user32.lib"
           cmd /c $cmd
           if ($LASTEXITCODE -ne 0) { throw "DeskPresenceCP.dll build failed ($LASTEXITCODE)" }
           # LogonUI loads this DLL as SYSTEM: fail the build if the exploit mitigations are missing.
@@ -222,6 +224,12 @@ jobs:
           foreach ($m in 'Control Flow Guard', 'CET compatible', 'Dynamic base', 'NX compatible', 'High Entropy Virtual Addresses') {
             if ($hdr -notmatch [regex]::Escape($m)) { throw "DeskPresenceCP.dll is missing mitigation: $m" }
           }
+          # The DLL's file version must be the release number in VERSION (DeskPresenceCP.rc).
+          $want = (Get-Content VERSION -Raw).Trim()
+          $got = (Get-Item windows\publish\cp\DeskPresenceCP.dll).VersionInfo.ProductVersion
+          if ($got -ne $want) { throw "DeskPresenceCP.dll ProductVersion '$got' differs from VERSION '$want'" }
+          $svc = (Get-Item windows\publish\service\DeskPresenceService.dll).VersionInfo.ProductVersion
+          if (-not "$svc".StartsWith($want)) { throw "DeskPresenceService.dll ProductVersion '$svc' does not start with VERSION '$want'" }
       - name: Run Windows DeskPresenceService --self-test & --diagnose
         shell: pwsh
         run: |

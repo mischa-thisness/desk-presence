@@ -141,7 +141,7 @@ final class DeskPresenceSseClient: @unchecked Sendable {
 }
 
 final class DeskPresenceAgentServer: @unchecked Sendable {
-    static let serverVersion = "1.2.0"
+    static let serverVersion = "1.2.1"
     static let maxSseClients = 16
     static let sseKeepaliveSeconds = 20
     static let defaultPort: UInt16 = 18431

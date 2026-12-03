@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-desk_presence_mcp.py — Universal Zero-Dependency MCP, REST, OpenAPI 3.1 & SSE Server for DeskPresence (v1.2.0).
+desk_presence_mcp.py — Universal Zero-Dependency MCP, REST, OpenAPI 3.1 & SSE Server for DeskPresence (v1.2.1).
 
 Pure Python 3.10+ stdlib (zero pip packages required). Works on macOS, Windows 11, and Linux:
   1. Stdio MCP (default):
@@ -53,7 +53,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-SERVER_VERSION = "1.2.0"
+SERVER_VERSION = "1.2.1"
 DEFAULT_PORT = 18431
 MAX_REQUEST_BYTES = 262_144
 SUPPORTED_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
@@ -2634,6 +2634,13 @@ def run_self_test() -> int:
                 "agent_allow_unlock": False,
                 "agent_remote_token": "super-secret-remote-token-xyz",
             }, indent=2), encoding="utf-8")
+
+            # 0) Release number: in a repository checkout SERVER_VERSION must equal the VERSION file (an installed
+            #    copy of this script has no VERSION next to it and skips the check).
+            repo_version_file = Path(__file__).resolve().parent.parent / "VERSION"
+            if repo_version_file.is_file():
+                repo_version = repo_version_file.read_text(encoding="utf-8").strip()
+                expect(repo_version == SERVER_VERSION, f"SERVER_VERSION {SERVER_VERSION} matches VERSION {repo_version}")
 
             # 1) MCP protocol handshake, ping, notifications, lists
             r_init = handle_standalone_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}}) or {}

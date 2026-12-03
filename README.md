@@ -4,7 +4,7 @@
 </p>
 <!-- sovereign-studio:hero:end -->
 
-# DeskPresence — 3-Node Signed BLE Proximity, Bedtime Sleep & AI-Native MCP Suite (v1.2.0)
+# DeskPresence — 3-Node Signed BLE Proximity, Bedtime Sleep & AI-Native MCP Suite (v1.2.1)
 
 [![Release](https://img.shields.io/github/v/release/mischa-thisness/desk-presence?style=flat-square)](https://github.com/mischa-thisness/desk-presence/releases)
 [![CI](https://github.com/mischa-thisness/desk-presence/actions/workflows/ci.yml/badge.svg)](https://github.com/mischa-thisness/desk-presence/actions/workflows/ci.yml)

@@ -1,4 +1,4 @@
-# MCP & AI Agent Integration (`desk-presence` v1.2.0)
+# MCP & AI Agent Integration (`desk-presence` v1.2.1)
 
 `desk-presence` ships as an **AI-agent-native proximity & workstation power platform** with zero cloud dependencies. Whenever `DeskPresence.app` (macOS) or `DeskPresenceService.exe` (Windows 11) is running — or when running the standalone Python server — it exposes:
 

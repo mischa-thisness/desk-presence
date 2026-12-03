@@ -26,7 +26,7 @@ namespace DeskPresence;
 /// </summary>
 public sealed class AgentServer : IDisposable
 {
-    public const string ServerVersion = "1.2.0";
+    public const string ServerVersion = "1.2.1";
     public const int DefaultPort = 18431;
     private const int MaxRequestBytes = 262144;
     // Socket ReceiveTimeout/SendTimeout do not apply to async reads and writes, so every connection gets explicit

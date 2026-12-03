@@ -19,6 +19,7 @@ Thank you for contributing to **DeskPresence**!
 ```bash
 python3 -m py_compile mcp/desk_presence_mcp.py
 python3 mcp/desk_presence_mcp.py --self-test
+python3 scripts/check-version.py
 ```
 
 ### Windows (.NET 10 + MSVC C++20)
@@ -64,3 +65,8 @@ export DESKBEACON_KEYSTORE_PASS=...   # signing keystore password; no default (s
 - Ensure GitHub Actions CI passes across macOS, Windows, Android, and Python MCP & PII hygiene jobs.
 - CodeQL (`.github/workflows/codeql.yml`) and the gitleaks secret scan must stay clean. Never allowlist a real secret in `.gitleaks.toml`; only published test vectors and placeholders belong there.
 - Workflow actions are pinned to full commit SHAs with the tag in a comment, and the workflow token is read-only. Keep both when adding a step; Dependabot proposes pin updates.
+
+## Versions and Releases
+- The release number lives only in `VERSION`. The Windows daemon reads it at build time; the Python, Swift and C# server constants, `macos/Info.plist`, `android/AndroidManifest.xml`, `windows/DeskPresenceCP/DeskPresenceCP.rc` and the README/llms.txt headings carry copies that `python3 scripts/check-version.py` checks (CI fails on any difference).
+- To release: run `python3 scripts/check-version.py --set X.Y.Z` (it also raises the Android versionCode and macOS CFBundleVersion), move the `[Unreleased]` notes in `CHANGELOG.md` under a new `## [X.Y.Z] - YYYY-MM-DD` heading, commit, then tag that commit `vX.Y.Z`.
+- Note every user-visible change, and every change to lock or unlock behaviour, under `[Unreleased]` in `CHANGELOG.md` in the same PR.

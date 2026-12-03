@@ -40,9 +40,10 @@ if (-not $vcvars) {
 
 $cpDir = "$Root\DeskPresenceCP"
 $outDll = "$Root\publish\cp\DeskPresenceCP.dll"
-$cmd = "`"$vcvars`" && cl /nologo /O2 /MT /W4 /WX /sdl /guard:cf /EHsc /std:c++20 /LD /DUNICODE /D_UNICODE `"$cpDir\DeskPresenceCP.cpp`" /Fe:`"$outDll`" /Fo:`"$Root\publish\cp\DeskPresenceCP.obj`" /link /guard:cf /CETCOMPAT /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /DEF:`"$cpDir\DeskPresenceCP.def`" /IMPLIB:`"$Root\publish\cp\DeskPresenceCP.lib`" advapi32.lib bcrypt.lib crypt32.lib ole32.lib secur32.lib shlwapi.lib user32.lib"
+# rc compiles the VERSIONINFO resource (DeskPresenceCP.rc) that the linker embeds as the DLL's file version.
+$cmd = "`"$vcvars`" && rc /nologo /fo `"$Root\publish\cp\DeskPresenceCP.res`" `"$cpDir\DeskPresenceCP.rc`" && cl /nologo /O2 /MT /W4 /WX /sdl /guard:cf /EHsc /std:c++20 /LD /DUNICODE /D_UNICODE `"$cpDir\DeskPresenceCP.cpp`" /Fe:`"$outDll`" /Fo:`"$Root\publish\cp\DeskPresenceCP.obj`" /link /guard:cf /CETCOMPAT /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /DEF:`"$cpDir\DeskPresenceCP.def`" /IMPLIB:`"$Root\publish\cp\DeskPresenceCP.lib`" `"$Root\publish\cp\DeskPresenceCP.res`" advapi32.lib bcrypt.lib crypt32.lib ole32.lib secur32.lib shlwapi.lib user32.lib"
 cmd /c $cmd
-if ($LASTEXITCODE -ne 0) { throw "cl.exe failed with exit code $LASTEXITCODE" }
+if ($LASTEXITCODE -ne 0) { throw "rc.exe/cl.exe failed with exit code $LASTEXITCODE" }
 
 if ($SignCertThumbprint) {
     Write-Host "==> 3) Authenticode-signing the Credential Provider and service binaries"

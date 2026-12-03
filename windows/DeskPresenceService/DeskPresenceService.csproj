@@ -6,6 +6,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWindowsForms>false</UseWindowsForms>
     <AssemblyName>DeskPresenceService</AssemblyName>
+    <!-- The release number comes from the repository's VERSION file (the single source of truth); the SDK
+         appends +<git commit> to the informational version, which BuildVersion reports. -->
+    <Version>$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)..\..\VERSION').Trim())</Version>
     <PublishSingleFile>false</PublishSingleFile>
     <!-- Always restore the win-x64 graph so packages.lock.json is identical for build, publish and CI. -->
     <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
