@@ -287,6 +287,7 @@ This project — including its native platform implementations, embedded & stdio
 - [skills/desk-presence/SKILL.md](skills/desk-presence/SKILL.md) — Drop-in portable AI agent skill.
 - [protocol/PROTOCOL.md](protocol/PROTOCOL.md) — 15-byte BLE wire specification, Windows pipe protocol, and cross-platform test vector.
 - [config/config.example.json](config/config.example.json) — Complete configuration template.
+- [CHANGELOG.md](CHANGELOG.md) — Release history and notable changes.
 - [SECURITY.md](SECURITY.md) — Cryptographic threat model and vulnerability disclosure policy.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Contribution guide and local verification checklist.
 - [LICENSE](LICENSE) — MIT License.

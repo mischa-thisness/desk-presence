@@ -1,0 +1,32 @@
+# Changelog
+
+All notable changes to **DeskPresence** are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- **Native Tailscale-Only Android HTTP Bridge (`v1.3.0`, `9f060d8`):** Added a local Tailscale-scoped Android HTTP bridge (`:1822`) inside `DeskBeacon` for zero-ADB clipboard sync, Bluetooth/AirPods A2DP handoff, and system toggles.
+
+### Changed
+- **Documentation & Visuals (`f6b12ea`):** Documented the `v1.3.0` Tailscale Android HTTP bridge in `README.md` and refreshed the Sovereign Studio architecture schematic and GitHub social preview.
+
+### Fixed & Hardened
+- **Disk Write Throttling & Silent Keychain Hardening (`f836c1a`):** Throttled `status.json` disk writes to 60 s intervals (or immediate write on state change) and hardened silent macOS Keychain secret lookup against interactive prompts.
+
+## [v1.2.1] — 2026-11-30
+
+### Fixed
+- **Android Extend Unlock & Windows 11 Lock Screen (`587c785`):** Preserved Android Extend Unlock/biometrics on undock and added support for the Windows 11 `CPUS_LOGON` lock-screen Credential Provider scenario.
+
+### Changed
+- **Documentation & Sovereign Studio Visuals (`72fae83`, `b3c96e5`):** Added Sovereign Studio hero art, hardware icons, architecture schematics, cross-OS screenshots, and an evergreen README hero banner.
+
+## [v1.2.0] — 2026-11-29
+
+### Added
+- **Initial MIT Public Release (`fada835`, `83b56fc`, `2eeef76`):**
+  - 3-node signed-HMAC BLE proximity lock, wake, and unlock suite spanning macOS (`DeskPresence.app`), Windows 11 (`DeskPresenceService` + `DeskPresenceCP.dll`), and Android (`DeskBeacon`).
+  - 15-byte truncated HMAC-SHA256 BLE wire protocol (`protocol/PROTOCOL.md`) with replay window, RSSI hysteresis calibration, and Bedtime Sleep Mode.
+  - Native embedded Streamable HTTP MCP, REST API v1, OpenAPI 3.1, and SSE server (`127.0.0.1:18431`), standalone stdio MCP proxy, portable AI agent skill (`skills/desk-presence/SKILL.md`), `llms.txt`, `AGENTS.md`, `SECURITY.md`, and `CONTRIBUTING.md`.
