@@ -7,13 +7,18 @@ on:
     branches: [main]
   workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   mcp-and-hygiene:
     name: Python MCP Self-Test & Zero-PII Hygiene
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Compile & run isolated Python MCP server self-test
@@ -60,8 +65,9 @@ jobs:
   macos:
     name: macOS (swiftc + embedded MCP + background-TIS self-test)
     runs-on: macos-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Compile DeskPresence binary with Apple swiftc
         run: |
           mkdir -p macos/dist/DeskPresence.app/Contents/MacOS
@@ -92,9 +98,10 @@ jobs:
   windows:
     name: Windows (Service + embedded MCP + V2 CP DLL + COM/Pipe/DPAPI E2E)
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 8.0.x
       - name: Build DeskPresenceService (.NET 8) & DeskPresenceCP.dll (MSVC C++20 /MT)
@@ -135,9 +142,10 @@ jobs:
   android:
     name: Android (aapt2 + javac + d8 + apksigner + Sleep Widget APK)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 21

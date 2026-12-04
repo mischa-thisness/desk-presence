@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [v1.4.0] — 2026-12-04
+
+### Highlights
+- **Visual Showcase & CI Hygiene:** Added 2-panel `showcase-desktop.png`, upgraded CI to Node 24-compatible Actions (`@v7`/`@v6`) with concurrency/timeouts, normalized `.gitattributes`, and added Dependabot & Issue/PR templates.
+
 ### Added
 - **Native Tailscale-Only Android HTTP Bridge (`v1.3.0`, `9f060d8`):** Added a local Tailscale-scoped Android HTTP bridge (`:1822`) inside `DeskBeacon` for zero-ADB clipboard sync, Bluetooth/AirPods A2DP handoff, and system toggles.
 

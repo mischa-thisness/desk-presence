@@ -136,6 +136,11 @@ See [mcp/README.md](mcp/README.md) for complete schemas, remote Bearer token aut
 <p align="center">
   <img src="docs/assets/architecture.png" alt="DeskPresence Architecture & Signal Flow" width="100%" />
 </p>
+
+<p align="center">
+  <img src="docs/assets/showcase-desktop.png" alt="DeskPresence v1.4 — Android DeskBeacon & Desktop Daemons" width="100%" />
+</p>
+
 <!-- sovereign-studio:arch:end -->
 
 ---
