@@ -9,6 +9,8 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.graphics.PixelFormat;
 import android.media.AudioManager;
+import android.net.nsd.NsdManager;
+import android.net.nsd.NsdServiceInfo;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -30,6 +32,7 @@ import java.io.OutputStream;
 import java.lang.reflect.Method;
 import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.NetworkInterface;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -68,10 +71,14 @@ import java.util.concurrent.atomic.AtomicReference;
  *   POST /system/media   {"action": "play_pause|next|prev"}
  *   POST /system/brightness {"value": 0..255}
  *   POST /system/dnd     {"mode": "off|priority|alarms|none"}
+ *   GET  /adb/status
+ *   POST /adb/enable     {"restart": false}
  */
 public final class DeskBridgeServer {
     private static final String TAG = "DeskBridge";
-    private static final String VERSION = "1.3.0";
+    private static final String VERSION = "1.4.0";
+    private static final String ADB_WIFI_ENABLED_KEY = "adb_wifi_enabled";
+    private static final String ADB_TLS_SERVICE_TYPE = "_adb-tls-connect._tcp.";
     private static final int MAX_BODY_BYTES = 65_536;
     private static final int SOCKET_TIMEOUT_MS = 5_000;
 
@@ -80,6 +87,7 @@ public final class DeskBridgeServer {
         void setSleepModeFromBridge(boolean active, String reason);
         void toggleSleepModeFromBridge(String reason);
         boolean isSleepModeActive();
+        boolean hasWriteSecureSettings();
         String getConfiguredAirpodsMac();
         String getConfiguredAirpodsName();
     }
@@ -95,6 +103,7 @@ public final class DeskBridgeServer {
     private volatile String boundIp = "";
     private volatile String lastError = "";
     private volatile boolean running = false;
+    private volatile int cachedAdbTlsPort = -1;
 
     private ServerSocket serverSocket;
     private Thread acceptThread;
@@ -446,11 +455,26 @@ public final class DeskBridgeServer {
             resp.put("app", "DeskBeacon");
             resp.put("version", VERSION);
             resp.put("bind_ip", boundIp);
+            resp.put("lan_ip", findSiteLocalIpv4());
             resp.put("port", port);
             resp.put("overlay_granted", hasOverlayPermission());
             resp.put("a2dp_proxy_ready", a2dpProxy != null);
             resp.put("hfp_proxy_ready", headsetProxy != null);
+            resp.put("adb_wifi_enabled", isAdbWifiEnabled());
+            resp.put("adb_tls_port", getQuickAdbTlsPort());
             writeJson(out, 200, resp);
+            return;
+        }
+
+        if ("GET".equals(method) && "/adb/status".equals(path)) {
+            writeJson(out, 200, handleAdbStatus());
+            return;
+        }
+
+        if ("POST".equals(method) && "/adb/enable".equals(path)) {
+            boolean restart = body.optBoolean("restart", false);
+            JSONObject resp = handleAdbEnable(restart);
+            writeJson(out, resp.optBoolean("ok") ? 200 : 400, resp);
             return;
         }
 
@@ -888,6 +912,202 @@ public final class DeskBridgeServer {
         nm.setInterruptionFilter(filter);
         resp.put("ok", true);
         resp.put("mode", mode);
+        return resp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Wireless ADB Self-Heal & Local NSD TLS Port Discovery
+    // -------------------------------------------------------------------------
+
+    public static String findSiteLocalIpv4() {
+        String fallback = "";
+        try {
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            if (ifaces == null) return "";
+            while (ifaces.hasMoreElements()) {
+                NetworkInterface nif = ifaces.nextElement();
+                if (!nif.isUp() || nif.isLoopback()) continue;
+                String name = nif.getName() != null ? nif.getName().toLowerCase(Locale.US) : "";
+                if (name.startsWith("tun") || name.startsWith("tailscale")
+                        || name.startsWith("rmnet") || name.startsWith("ccmni")) {
+                    continue;
+                }
+                Enumeration<InetAddress> addrs = nif.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    InetAddress addr = addrs.nextElement();
+                    if (!(addr instanceof Inet4Address) || !addr.isSiteLocalAddress()) continue;
+                    String ip = addr.getHostAddress();
+                    if (ip == null || ip.isEmpty()) continue;
+                    if (name.startsWith("wlan")) return ip;
+                    if (fallback.isEmpty()) fallback = ip;
+                }
+            }
+        } catch (Exception ignored) {}
+        return fallback;
+    }
+
+    private boolean isAdbWifiEnabled() {
+        try {
+            return Settings.Global.getInt(ctx.getContentResolver(), ADB_WIFI_ENABLED_KEY, 0) == 1;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static int readSysPropInt(String key) {
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            Method m = sp.getMethod("getInt", String.class, int.class);
+            Object v = m.invoke(null, key, -1);
+            if (v instanceof Integer) return (Integer) v;
+        } catch (Exception ignored) {}
+        return -1;
+    }
+
+    private static boolean isLocalTcpPortOpen(int checkPort, int timeoutMs) {
+        if (checkPort <= 0 || checkPort > 65535) return false;
+        try (Socket s = new Socket()) {
+            s.connect(new InetSocketAddress("127.0.0.1", checkPort), timeoutMs);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public int getQuickAdbTlsPort() {
+        int propPort = readSysPropInt("service.adb.tls.port");
+        if (propPort > 0 && isLocalTcpPortOpen(propPort, 80)) {
+            cachedAdbTlsPort = propPort;
+            return propPort;
+        }
+        int cached = cachedAdbTlsPort;
+        if (cached > 0 && isLocalTcpPortOpen(cached, 80)) {
+            return cached;
+        }
+        return -1;
+    }
+
+    public int discoverAdbTlsPort(int waitMs) {
+        int quick = getQuickAdbTlsPort();
+        if (quick > 0) return quick;
+
+        NsdManager nsd = (NsdManager) ctx.getSystemService(Context.NSD_SERVICE);
+        if (nsd == null) return -1;
+
+        final AtomicReference<Integer> foundPort = new AtomicReference<>(-1);
+        final CountDownLatch latch = new CountDownLatch(1);
+        final AtomicBoolean resolving = new AtomicBoolean(false);
+
+        NsdManager.DiscoveryListener listener = new NsdManager.DiscoveryListener() {
+            @Override public void onStartDiscoveryFailed(String serviceType, int errorCode) { latch.countDown(); }
+            @Override public void onStopDiscoveryFailed(String serviceType, int errorCode) {}
+            @Override public void onDiscoveryStarted(String serviceType) {}
+            @Override public void onDiscoveryStopped(String serviceType) {}
+            @Override public void onServiceLost(NsdServiceInfo serviceInfo) {}
+
+            @Override
+            public void onServiceFound(NsdServiceInfo serviceInfo) {
+                if (foundPort.get() > 0) return;
+                if (!resolving.compareAndSet(false, true)) return;
+                try {
+                    nsd.resolveService(serviceInfo, new NsdManager.ResolveListener() {
+                        @Override
+                        public void onResolveFailed(NsdServiceInfo si, int errorCode) {
+                            resolving.set(false);
+                        }
+
+                        @Override
+                        public void onServiceResolved(NsdServiceInfo resolved) {
+                            resolving.set(false);
+                            int p = resolved != null ? resolved.getPort() : -1;
+                            if (p > 0 && isLocalTcpPortOpen(p, 120)) {
+                                cachedAdbTlsPort = p;
+                                foundPort.set(p);
+                                latch.countDown();
+                            }
+                        }
+                    });
+                } catch (Exception e) {
+                    resolving.set(false);
+                }
+            }
+        };
+
+        try {
+            nsd.discoverServices(ADB_TLS_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener);
+            latch.await(Math.max(250, waitMs), TimeUnit.MILLISECONDS);
+        } catch (Exception ignored) {
+        } finally {
+            try { nsd.stopServiceDiscovery(listener); } catch (Exception ignored) {}
+        }
+
+        int p = foundPort.get();
+        return p > 0 ? p : getQuickAdbTlsPort();
+    }
+
+    private JSONObject handleAdbStatus() throws Exception {
+        JSONObject resp = new JSONObject();
+        boolean enabled = isAdbWifiEnabled();
+        int tlsPort = enabled ? discoverAdbTlsPort(1200) : getQuickAdbTlsPort();
+        int tcpPort = readSysPropInt("service.adb.tcp.port");
+        resp.put("ok", true);
+        resp.put("adb_wifi_enabled", enabled);
+        resp.put("tls_port", tlsPort);
+        resp.put("tcp_port", tcpPort > 0 ? tcpPort : -1);
+        resp.put("lan_ip", findSiteLocalIpv4());
+        resp.put("tailscale_ip", boundIp);
+        resp.put("has_write_secure_settings", callbacks.hasWriteSecureSettings());
+        return resp;
+    }
+
+    private JSONObject handleAdbEnable(boolean forceRestart) throws Exception {
+        JSONObject resp = new JSONObject();
+        if (!callbacks.hasWriteSecureSettings()) {
+            resp.put("ok", false);
+            resp.put("error", "missing_write_secure_settings");
+            return resp;
+        }
+
+        String lanIp = findSiteLocalIpv4();
+        if (lanIp.isEmpty()) {
+            resp.put("ok", false);
+            resp.put("error", "wifi_not_connected");
+            resp.put("tailscale_ip", boundIp);
+            return resp;
+        }
+
+        try {
+            boolean wasEnabled = isAdbWifiEnabled();
+            int existingPort = wasEnabled ? getQuickAdbTlsPort() : -1;
+            if (forceRestart || (wasEnabled && existingPort <= 0)) {
+                Settings.Global.putInt(ctx.getContentResolver(), ADB_WIFI_ENABLED_KEY, 0);
+                cachedAdbTlsPort = -1;
+                try { Thread.sleep(250); } catch (InterruptedException ignored) {}
+            }
+            if (!isAdbWifiEnabled()) {
+                Settings.Global.putInt(ctx.getContentResolver(), ADB_WIFI_ENABLED_KEY, 1);
+            }
+        } catch (Exception e) {
+            resp.put("ok", false);
+            resp.put("error", "settings_put_failed:" + e.getMessage());
+            return resp;
+        }
+
+        // Wait once with a continuous NsdManager listener so we catch adbd's mDNS announcement immediately
+        int tlsPort = discoverAdbTlsPort(3800);
+        if (tlsPort <= 0 && isAdbWifiEnabled()) {
+            tlsPort = discoverAdbTlsPort(1500);
+        }
+
+        boolean enabledNow = isAdbWifiEnabled();
+        resp.put("ok", tlsPort > 0 || enabledNow);
+        resp.put("adb_wifi_enabled", enabledNow);
+        resp.put("tls_port", tlsPort);
+        resp.put("lan_ip", findSiteLocalIpv4());
+        resp.put("tailscale_ip", boundIp);
+        if (tlsPort <= 0 && !enabledNow) {
+            resp.put("hint", "Android rejected adb_wifi_enabled on current SSID (mark network 'Always allow' once in Wireless Debugging or switch to trusted desk SSID).");
+        }
         return resp;
     }
 

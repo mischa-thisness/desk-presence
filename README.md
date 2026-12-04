@@ -4,7 +4,7 @@
 </p>
 <!-- sovereign-studio:hero:end -->
 
-# DeskPresence — 3-Node Signed BLE Proximity, Bedtime Sleep & AI-Native MCP Suite (v1.2.0)
+# DeskPresence — 3-Node Signed BLE Proximity, Bedtime Sleep, Tailscale Android Bridge & AI-Native MCP Suite (v1.3.0)
 
 [![Release](https://img.shields.io/github/v/release/mischa-thisness/desk-presence?style=flat-square)](https://github.com/mischa-thisness/desk-presence/releases)
 [![CI](https://github.com/mischa-thisness/desk-presence/actions/workflows/ci.yml/badge.svg)](https://github.com/mischa-thisness/desk-presence/actions/workflows/ci.yml)
@@ -38,9 +38,13 @@ Licensed under the [MIT License](LICENSE).
   - Trigger from the Android Home Screen Widget, Quick Settings Tile, notification action, desktop CLI (`--sleep-on` / `--sleep-off` / `--sleep-toggle`), or AI Agent MCP (`presence_sleep_mode`).
   - Mutes all audio outputs (CoreAudio on macOS & WASAPI COM on Windows), powers off all monitors, holds a system-only sleep assertion so BLE scanning stays live, and blocks accidental monitor wakes via OS display watchdogs until toggled off.
 
+- **Native Tailscale-Only Android HTTP Bridge (`DeskBridgeServer`, default `:1822` — v1.3.0):**
+  - Embedded directly inside `DeskBeaconService` with zero third-party automation apps (replaces external Tasker HTTP servers), bound strictly to the phone's Tailscale CGNAT IPv4 address (`100.64.0.0/10`) with constant-time `Authorization: Bearer` authentication (leaving `:1821` free for Termux mesh probes).
+  - Exposes `/ping`, `/status`, `/clipboard/get` & `/clipboard/set`, `/bt/devices` + `/airpods/connect` & `/airpods/disconnect` (A2DP handoff), `/sleep/toggle` & `/sleep/set`, `/system/media`, `/system/brightness`, `/system/dnd`, and `/adb/status` & `/adb/enable`.
+
 - **Walk-Away Lock, Walk-Back Wake/Unlock & Wireless-Dock Stay-Unlocked:**
   - **Android (`DeskBeacon`):** Extends phone lock timeout (`24h`) while wirelessly docked near either workstation (with 5-minute full-battery trickle hysteresis canceled immediately by `TYPE_SIGNIFICANT_MOTION`), reverting to `5s` when lifted off the dock or out of range without calling `DevicePolicyManager.lockNow()` by default — keeping Android Extend Unlock, Face Unlock, and Fingerprint intact (optional `"forceLockOnUndock": true` for strict shared-office lockdown).
-  - **macOS (`DeskPresence.app`):** Native `SACLockScreenImmediate` + `pmset displaysleepnow` walk-away lock, `IOPMAssertionDeclareUserActivity` display wake, and optional stock Keychain + Accessibility unlock (zero PAM / zero `authdb` modifications; main-thread `UCKeyTranslate` safe on macOS 14+).
+  - **macOS (`DeskPresence.app`):** Native `SACLockScreenImmediate` + `pmset displaysleepnow` walk-away lock, `IOPMAssertionDeclareUserActivity` display wake, throttled `status.json` persistence (60s / on state change for minimal SSD wear), and optional stock Keychain (`LAContext.interactionNotAllowed = true` silent read) + Accessibility unlock (zero PAM / zero `authdb` modifications; main-thread `UCKeyTranslate` safe on macOS 14+).
   - **Windows 11 (`DeskPresenceService` + `DeskPresenceCP.dll`):** WinRT BLE daemon paired with a native C++20 Credential Provider V2 (`ICredentialProviderSetUserArray` + `ICredentialProviderCredential2::GetUserSid`, handling both `CPUS_UNLOCK_WORKSTATION` and Windows 10/11 Fast-User-Switching `CPUS_LOGON` with 0 tiles at boot/idle — Windows Hello, TPM, PIN, and Password stay completely untouched).
 
 ---
@@ -142,7 +146,7 @@ See [mcp/README.md](mcp/README.md) for complete schemas, remote Bearer token aut
 desk-presence/
 ├── android/
 │   ├── AndroidManifest.xml            # DeskBeacon APK manifest (QS Tile, Widget, Device Admin)
-│   ├── src/us/thisness/deskbeacon/    # Pure-Java BLE beacon, dock hysteresis & Sleep Mode UI
+│   ├── src/us/thisness/deskbeacon/    # Pure-Java BLE beacon, DeskBridgeServer (:1822) & Sleep Mode UI
 │   ├── res/                           # Drawables, widget layout & strings
 │   └── build.sh                       # Auto-discovering aapt2/javac/d8/apksigner build script
 ├── macos/
@@ -261,7 +265,7 @@ Both macOS and Windows daemons and `mcp/desk_presence_mcp.py` share a unified co
 
 ## Security Model
 
-- **Zero Cloud / Zero Pairing:** All proximity advertisements are stateless, non-connectable BLE frames authenticated with 256-bit `HMAC-SHA256` and 30-second rolling time buckets.
+- **Zero Cloud / Zero Pairing & Tailscale-Only Bridge:** All proximity advertisements are stateless, non-connectable BLE frames authenticated with 256-bit `HMAC-SHA256` and 30-second rolling time buckets. The embedded Android `DeskBridgeServer` (`:1822`) binds strictly to Tailscale CGNAT (`100.64.0.0/10`) and enforces constant-time Bearer token auth.
 - **OS-Native Credential Isolation:** Windows unlock credentials use `LocalMachine` DPAPI + `secret.hex` entropy under a `SYSTEM` + `Administrators`-only directory and single-use `SecureZeroMemory` wiping; macOS uses stock login Keychain silent reads (`LAContext.interactionNotAllowed = true`).
 - **Hardened Loopback MCP Plane:** Strict `127.0.0.1` bind by default, browser `Origin:` CSRF rejection (`403`), `Cache-Control: no-store`, constant-time Bearer auth, automatic secret redaction in `presence://config`, and double-gated `unlock` protection.
 

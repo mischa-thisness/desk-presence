@@ -157,6 +157,9 @@ public class DeskBeaconService extends Service {
     private boolean bridgeEnabled = true;
     private int bridgePort = 1822;
     private boolean bridgeBindLan = false;
+    private boolean autoHealWirelessAdb = true;
+    private String deskSubnetPrefix = "";
+    private long lastAdbAutoHealElapsedMs = 0L;
     private String airpodsMac = "";
     private String airpodsName = "AirPods";
     private String bridgeToken = null;
@@ -532,6 +535,11 @@ public class DeskBeaconService extends Service {
             }
 
             @Override
+            public boolean hasWriteSecureSettings() {
+                return DeskBeaconService.this.hasWriteSecureSettings();
+            }
+
+            @Override
             public String getConfiguredAirpodsMac() {
                 return airpodsMac;
             }
@@ -619,6 +627,8 @@ public class DeskBeaconService extends Service {
             if (obj.has("bridgeEnabled")) bridgeEnabled = obj.getBoolean("bridgeEnabled");
             if (obj.has("bridgePort")) bridgePort = obj.getInt("bridgePort");
             if (obj.has("bridgeBindLan")) bridgeBindLan = obj.getBoolean("bridgeBindLan");
+            if (obj.has("autoHealWirelessAdb")) autoHealWirelessAdb = obj.getBoolean("autoHealWirelessAdb");
+            if (obj.has("deskSubnetPrefix")) deskSubnetPrefix = obj.optString("deskSubnetPrefix", deskSubnetPrefix);
             if (obj.has("airpodsMac")) airpodsMac = obj.optString("airpodsMac", airpodsMac);
             if (obj.has("airpodsName")) airpodsName = obj.optString("airpodsName", airpodsName);
         } catch (Exception e) {
@@ -912,7 +922,28 @@ public class DeskBeaconService extends Service {
             ensureExtendedSettingApplied();
         }
 
+        if (shouldKeepUnlocked && autoHealWirelessAdb) {
+            maybeAutoHealWirelessAdb(nowElapsed);
+        }
+
         refreshAdvertisement(false);
+    }
+
+    private void maybeAutoHealWirelessAdb(long nowElapsed) {
+        if (!hasWriteSecureSettings()) return;
+        if (lastAdbAutoHealElapsedMs > 0 && (nowElapsed - lastAdbAutoHealElapsedMs) < 30_000L) return;
+        try {
+            int adbWifi = Settings.Global.getInt(getContentResolver(), "adb_wifi_enabled", 0);
+            if (adbWifi == 1) return;
+            String lanIp = DeskBridgeServer.findSiteLocalIpv4();
+            if (lanIp.isEmpty()) return;
+            if (!deskSubnetPrefix.isEmpty() && !lanIp.startsWith(deskSubnetPrefix)) return;
+            lastAdbAutoHealElapsedMs = nowElapsed;
+            Settings.Global.putInt(getContentResolver(), "adb_wifi_enabled", 1);
+            Log.i(TAG, "Auto-healed Wireless Debugging (adb_wifi_enabled=1) on " + lanIp);
+        } catch (Exception e) {
+            Log.w(TAG, "Auto-heal adb_wifi_enabled failed: " + e.getMessage());
+        }
     }
 
     private void ensureExtendedSettingApplied() {
