@@ -186,6 +186,7 @@ struct PersistedSleepState: Codable {
 enum KeychainStore {
     static let service = "us.thisness.deskpresence.unlock"
     static var account: String { NSUserName() }
+    private static let silentLock = NSLock()
 
     static func savePassword(_ password: String) -> OSStatus {
         guard let data = password.data(using: .utf8) else { return errSecParam }
@@ -203,6 +204,12 @@ enum KeychainStore {
 
     /// Reads the saved password without ever presenting a blocking UI dialog (safe behind Lock Screen).
     static func loadPasswordSilent() -> (password: String?, status: OSStatus) {
+        silentLock.lock()
+        defer { silentLock.unlock() }
+        var prevAllowed: DarwinBoolean = true
+        SecKeychainGetUserInteractionAllowed(&prevAllowed)
+        SecKeychainSetUserInteractionAllowed(false)
+        defer { SecKeychainSetUserInteractionAllowed(prevAllowed.boolValue) }
         let ctx = LAContext()
         ctx.interactionNotAllowed = true
         let query: [String: Any] = [
@@ -211,7 +218,8 @@ enum KeychainStore {
             kSecAttrAccount as String: account,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
-            kSecUseAuthenticationContext as String: ctx
+            kSecUseAuthenticationContext as String: ctx,
+            kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail
         ]
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
@@ -871,6 +879,8 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
     private var activityToken: NSObjectProtocol? = nil
     private var agentServer: DeskPresenceAgentServer? = nil
     private var lastSseFingerprint: String = ""
+    private var lastDiskStatusFingerprint: String = ""
+    private var lastDiskStatusWriteAt: Date = .distantPast
     fileprivate var selfTestMode: Bool = false
 
     private let bleQueue = DispatchQueue(label: "us.thisness.deskpresence.ble", qos: .utility)
@@ -920,6 +930,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
     private var sleepModeSystemAssertion: IOPMAssertionID = 0
 
     // Cached Keychain silent-read health check (refreshed every 60s instead of every 1s)
+    private var cachedKcHasPassword: Bool = false
     private var cachedKcSilentOk: Bool = false
     private var cachedKcStatus: OSStatus = errSecItemNotFound
     private var lastKcCheckAt: Date = .distantPast
@@ -2270,6 +2281,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
         let rawWireless = (pixelFlags & DPProtocol.flagRawWireless) != 0
         let pixelSleepFlag = (pixelFlags & DPProtocol.flagSleepMode) != 0
         if now.timeIntervalSince(lastKcCheckAt) >= 60.0 {
+            cachedKcHasPassword = KeychainStore.hasPassword()
             let kcCheck = KeychainStore.canReadSilently()
             cachedKcSilentOk = kcCheck.ok
             cachedKcStatus = kcCheck.status
@@ -2296,7 +2308,7 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             "was_present_at_desk": wasPresentAtDesk,
             "idle_sec": idleSec.isFinite ? (idleSec * 10.0).rounded() / 10.0 : -1,
             "accessibility_trusted": AXIsProcessTrusted(),
-            "keychain_password_saved": KeychainStore.hasPassword(),
+            "keychain_password_saved": cachedKcHasPassword,
             "keychain_readable_silently": cachedKcSilentOk,
             "keychain_status": Int(cachedKcStatus),
             "secure_input_enabled": IsSecureEventInputEnabled(),
@@ -2323,10 +2335,15 @@ final class DeskPresenceDaemon: NSObject, CBCentralManagerDelegate, CBPeripheral
             "thresholds": thresholdsDictLocked()
         ]
 
-        if let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys]) {
-            try? data.write(to: URL(fileURLWithPath: stateDir + "/status.json"), options: .atomic)
-        }
         let fp = "\(config.enabled)|\(config.pausedUntilMs)|\(screenLocked)|\(displaysAsleep)|\(sleepModeActive)|\(wasPresentAtDesk)|\(lastEvent)|\(pixelFlags)"
+        let diskFp = "\(fp)|\(pixelLastSeen != nil)|\(advertisingActive)|\(scanningActive)|\(cachedKcSilentOk)|\(lastUnlockOutcome)"
+        if diskFp != lastDiskStatusFingerprint || now.timeIntervalSince(lastDiskStatusWriteAt) >= 60.0 {
+            lastDiskStatusFingerprint = diskFp
+            lastDiskStatusWriteAt = now
+            if let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys]) {
+                try? data.write(to: URL(fileURLWithPath: stateDir + "/status.json"), options: .atomic)
+            }
+        }
         if fp != lastSseFingerprint {
             lastSseFingerprint = fp
             agentServer?.broadcastSseEvent(event: "status", jsonString: DeskPresenceAgentServer.encodeJSONString(dict, pretty: false))
@@ -2405,7 +2422,7 @@ func runDiagnose() {
        let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
         let ts = (obj["timestamp_ms"] as? NSNumber)?.int64Value ?? 0
         let ageSec = max(0.0, Date().timeIntervalSince1970 - Double(ts) / 1000.0)
-        print("Daemon status.json age:      \(String(format: "%.1fs", ageSec)) \(ageSec > 10 ? "(STALE — daemon may not be running!)" : "(LIVE)")")
+        print("Daemon status.json age:      \(String(format: "%.1fs", ageSec)) \(ageSec > 75 ? "(STALE — daemon may not be running!)" : "(LIVE)")")
         print("Daemon enabled:              \(obj["enabled"] ?? "?")")
         print("Sleep mode active:           \(obj["sleep_mode"] ?? "?")")
         print("Last event:                  \(obj["last_event"] ?? "?")")
