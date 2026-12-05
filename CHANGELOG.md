@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **macOS Build Stable Signing (`macos/build.sh`):** Honors `CODESIGN_IDENTITY` / `SIGN_IDENTITY` (or auto-detects the local `Apple Development:` identity) before replacing `/Applications/DeskPresence.app` and bootstrapping the LaunchAgent, eliminating the brief ad-hoc-signed launch race during automated updates.
+
 ## [v1.4.0] — 2026-12-04
 
 ### Highlights
