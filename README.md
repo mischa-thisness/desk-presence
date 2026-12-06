@@ -4,7 +4,7 @@
 </p>
 <!-- sovereign-studio:hero:end -->
 
-# DeskPresence — 3-Node Signed BLE Proximity, Bedtime Sleep, Tailscale Android Bridge & AI-Native MCP Suite (v1.3.0)
+# DeskPresence — 3-Node Signed BLE Proximity, Bedtime Sleep, Tailscale Android Bridge & AI-Native MCP Suite (v1.4.1)
 
 [![Release](https://img.shields.io/github/v/release/mischa-thisness/desk-presence?style=flat-square)](https://github.com/mischa-thisness/desk-presence/releases)
 [![CI](https://github.com/mischa-thisness/desk-presence/actions/workflows/ci.yml/badge.svg)](https://github.com/mischa-thisness/desk-presence/actions/workflows/ci.yml)
@@ -138,7 +138,7 @@ See [mcp/README.md](mcp/README.md) for complete schemas, remote Bearer token aut
 </p>
 
 <p align="center">
-  <img src="docs/assets/showcase-desktop.png" alt="DeskPresence v1.4 — Android DeskBeacon & Desktop Daemons" width="100%" />
+  <img src="docs/assets/showcase-desktop.png" alt="DeskPresence v1.4.1 — Android DeskBeacon, Tailscale Bridge & Desktop Daemons" width="100%" />
 </p>
 
 <!-- sovereign-studio:arch:end -->
@@ -160,7 +160,7 @@ desk-presence/
 │   │   ├── DeskPresenceAgentServer.swift  # Embedded Streamable HTTP MCP/REST/OpenAPI/SSE (:18431)
 │   │   └── main.swift                 # CoreBluetooth daemon, CoreAudio mute, Keychain unlock & CLI
 │   ├── Info.plist                     # App bundle metadata & Bluetooth usage string
-│   └── build.sh                       # Compiles, ad-hoc signs & installs LaunchAgent
+│   └── build.sh                       # Compiles, signs (Apple Dev cert or ad-hoc) & installs LaunchAgent
 ├── windows/
 │   ├── DeskPresenceService/
 │   │   ├── Protocol.cs                # 15B BLE + named-pipe HMAC-SHA256 protocol
@@ -226,7 +226,7 @@ Requires macOS 14+ and Xcode Command Line Tools (`swiftc`):
 desk-presence --self-test
 desk-presence --diagnose
 ```
-Optional hands-free unlock setup (zero PAM/authdb changes): grant `/Applications/DeskPresence.app` Accessibility access (`desk-presence --request-accessibility`) and save your verified login password in Keychain (`desk-presence --set-unlock-password`).
+`macos/build.sh` automatically honors `CODESIGN_IDENTITY` / `SIGN_IDENTITY` (or auto-detects a local `Apple Development:` certificate) and verifies the bundle signature before replacing `/Applications/DeskPresence.app` and bootstrapping the LaunchAgent, preserving TCC Accessibility and Keychain grants across automated rebuilds (falling back to ad-hoc signing when no identity is present). Optional hands-free unlock setup (zero PAM/authdb changes): grant `/Applications/DeskPresence.app` Accessibility access (`desk-presence --request-accessibility`) and save your verified login password in Keychain (`desk-presence --set-unlock-password`).
 
 #### Windows 11 (`win-workstation`)
 Requires Windows 11 (x64), [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0), and Visual Studio 2022 C++ Build Tools:

@@ -6,8 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [v1.4.1] — 2026-12-05
+
 ### Fixed
-- **macOS Build Stable Signing (`macos/build.sh`):** Honors `CODESIGN_IDENTITY` / `SIGN_IDENTITY` (or auto-detects the local `Apple Development:` identity) before replacing `/Applications/DeskPresence.app` and bootstrapping the LaunchAgent, eliminating the brief ad-hoc-signed launch race during automated updates.
+- **macOS Build Stable Signing (`b974968`, `macos/build.sh`):** Honors `CODESIGN_IDENTITY` / `SIGN_IDENTITY` (or auto-detects the local `Apple Development:` identity) before replacing `/Applications/DeskPresence.app` and bootstrapping the LaunchAgent, eliminating the brief ad-hoc-signed launch race during automated updates.
+
+### Changed
+- **Documentation & Showcase Refresh (`2026-12-05`):** Updated `README.md` (`v1.4.1`) with stable macOS signing guidance and refreshed `docs/assets/showcase-desktop.png` with exact `DeskBridgeServer` (`:1822`) route paths and clean header spacing.
 
 ## [v1.4.0] — 2026-12-04
 
