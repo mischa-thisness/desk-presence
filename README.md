@@ -1,8 +1,8 @@
-<!-- sovereign-studio:hero:start -->
+<!-- oled-neon:hero:start -->
 <p align="center">
   <img src="docs/assets/hero-banner.png" alt="DeskPresence — CRYPTOGRAPHIC BLE PROXIMITY" width="100%" />
 </p>
-<!-- sovereign-studio:hero:end -->
+<!-- oled-neon:hero:end -->
 
 # DeskPresence — 3-Node Signed BLE Proximity, Bedtime Sleep, Tailscale Android Bridge & AI-Native MCP Suite (v1.4.1)
 
@@ -11,9 +11,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%2011%20%7C%20Android-222222?style=flat-square)](#quick-start)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20Stdio-6E56CF?style=flat-square)](#ai-agent--mcp-integration)
-[![Zero Cloud](https://img.shields.io/badge/Cloud-Zero%20Cloud%20Local%20BLE-16A34A?style=flat-square)](#security-model)
+[![BLE Crypto](https://img.shields.io/badge/BLE_Auth-Rotating_HMAC--SHA256-00FF94?style=flat-square)](#security-model)
 
-Zero-cloud, cryptographically authenticated 3-node BLE proximity lock, display wake, hands-free unlock, **Bedtime Sleep Mode**, and **native embedded MCP / REST / OpenAPI 3.1 / SSE AI-agent server** across **Android**, **macOS**, and **Windows 11** — zero Bluetooth pairing, zero audio interference, and ~0.0% idle CPU.
+Cryptographically authenticated 3-node rotating HMAC-SHA256 BLE proximity lock, display wake, hands-free unlock, **Bedtime Sleep Mode**, and **native embedded MCP / REST / OpenAPI 3.1 / SSE AI-agent server** across **Android**, **macOS**, and **Windows 11** — zero Bluetooth pairing, zero audio interference, and ~0.0% idle CPU.
 
 [Highlights](#highlights) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Repository Layout](#repository-layout) · [Quick Start](#quick-start) · [Configuration](#configuration-configdesk-presenceconfigjson) · [Security Model](#security-model) · [Documentation](#documentation)
 
@@ -30,7 +30,7 @@ Licensed under the [MIT License](LICENSE).
   - **Local REST API v1 + OpenAPI 3.1 + Live SSE Events:** `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` real-time SSE stream, plus repo-root [llms.txt](llms.txt), [AGENTS.md](AGENTS.md), and portable [skills/desk-presence/SKILL.md](skills/desk-presence/SKILL.md).
   - **Built-In Security Guardrails:** Loopback-only (`127.0.0.1`) default, browser `Origin:` CSRF rejection (`403`), `Cache-Control: no-store`, optional constant-time Bearer token auth, `agent_mcp_enabled` kill switch, double-gated unlock (`agent_allow_unlock: false` by default + `confirm: true`), and zero secret leakage.
 
-- **Cryptographically Signed BLE Beacons (Zero Pairing · Zero Cloud):**
+- **Cryptographically Signed BLE Beacons (Zero Pairing · ~0.0% Idle CPU):**
   - 15-byte canonical payload (`version || node_id || flags || 30s_time_bucket || HMAC-SHA256[:8]`) over Service UUID `0xFD43` / Company ID `0x4D47` (Manufacturer Data on Android/Windows; Base64URL `DP...` LocalName on macOS). See [protocol/PROTOCOL.md](protocol/PROTOCOL.md).
   - Constant-time HMAC verification and tight replay-window enforcement across Java, Swift, C#, C++20 CNG, and Python.
 
@@ -130,7 +130,7 @@ See [mcp/README.md](mcp/README.md) for complete schemas, remote Bearer token aut
 
 ---
 
-<!-- sovereign-studio:arch:start -->
+<!-- oled-neon:arch:start -->
 ## Architecture & Signal Flow
 
 <p align="center">
@@ -141,7 +141,7 @@ See [mcp/README.md](mcp/README.md) for complete schemas, remote Bearer token aut
   <img src="docs/assets/showcase-desktop.png" alt="DeskPresence v1.4.1 — Android DeskBeacon, Tailscale Bridge & Desktop Daemons" width="100%" />
 </p>
 
-<!-- sovereign-studio:arch:end -->
+<!-- oled-neon:arch:end -->
 
 ---
 
@@ -270,7 +270,7 @@ Both macOS and Windows daemons and `mcp/desk_presence_mcp.py` share a unified co
 
 ## Security Model
 
-- **Zero Cloud / Zero Pairing & Tailscale-Only Bridge:** All proximity advertisements are stateless, non-connectable BLE frames authenticated with 256-bit `HMAC-SHA256` and 30-second rolling time buckets. The embedded Android `DeskBridgeServer` (`:1822`) binds strictly to Tailscale CGNAT (`100.64.0.0/10`) and enforces constant-time Bearer token auth.
+- **Stateless Zero-Pairing BLE & Tailscale-Only Bridge:** All proximity advertisements are stateless, non-connectable BLE frames authenticated with 256-bit `HMAC-SHA256` and 30-second rolling time buckets. The embedded Android `DeskBridgeServer` (`:1822`) binds strictly to Tailscale CGNAT (`100.64.0.0/10`) and enforces constant-time Bearer token auth.
 - **OS-Native Credential Isolation:** Windows unlock credentials use `LocalMachine` DPAPI + `secret.hex` entropy under a `SYSTEM` + `Administrators`-only directory and single-use `SecureZeroMemory` wiping; macOS uses stock login Keychain silent reads (`LAContext.interactionNotAllowed = true`).
 - **Hardened Loopback MCP Plane:** Strict `127.0.0.1` bind by default, browser `Origin:` CSRF rejection (`403`), `Cache-Control: no-store`, constant-time Bearer auth, automatic secret redaction in `presence://config`, and double-gated `unlock` protection.
 

@@ -3,7 +3,7 @@
 Thank you for contributing to **DeskPresence**!
 
 ## Development Principles
-1. **Zero Cloud & Zero Telemetry:** All proximity sensing, unlock signaling, and AI agent MCP/REST/SSE traffic must remain strictly local (BLE + loopback HTTP/IPC).
+1. **Direct BLE & Loopback Boundary:** Keep all proximity sensing, unlock signaling, and MCP/REST/SSE traffic on direct BLE advertisements and loopback HTTP/IPC without external relays or telemetry.
 2. **Cross-Platform Wire Parity:** Any change to the 15-byte BLE protocol in `protocol/PROTOCOL.md` must stay bit-for-bit identical across:
    - `android/src/us/thisness/deskbeacon/Protocol.java`
    - `macos/Sources/Protocol.swift`

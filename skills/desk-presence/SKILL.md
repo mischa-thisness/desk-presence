@@ -1,6 +1,6 @@
 ---
 name: desk-presence
-description: Inspect and control DeskPresence signed-HMAC BLE proximity automation, Bedtime Sleep Mode, timed pause/resume, RSSI hysteresis calibration, BLE packet cryptographic verification, and gated workstation lock/display/wake actions via embedded MCP (:18431/mcp), REST/SSE, or CLI with zero cloud dependency.
+description: Inspect and control DeskPresence signed-HMAC BLE proximity automation, Bedtime Sleep Mode, timed pause/resume, RSSI hysteresis calibration, BLE packet cryptographic verification, and gated workstation lock/display/wake actions via embedded MCP (:18431/mcp), Tailscale Android bridge (:1822), REST/SSE, or CLI.
 ---
 
 # DeskPresence — Portable AI Agent Skill

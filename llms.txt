@@ -1,6 +1,6 @@
 # DeskPresence — Signed BLE Proximity, Bedtime Sleep & AI-Native MCP Suite (v1.2.0)
 
-> Zero-cloud, cryptographically authenticated 3-node BLE proximity lock, wake, auto-unlock, Bedtime Sleep Mode, and embedded MCP / REST / OpenAPI 3.1 / SSE AI-agent server across Android, macOS, and Windows 11.
+> 3-node rotating HMAC-SHA256 BLE proximity lock, wake, hands-free unlock, Bedtime Sleep Mode (~0.0% idle CPU), and embedded MCP / REST / OpenAPI 3.1 / SSE AI-agent server across Android, macOS, and Windows 11.
 
 ## Quick AI Agent Connection
 

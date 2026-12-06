@@ -1,6 +1,6 @@
 # MCP & AI Agent Integration (`desk-presence` v1.2.0)
 
-`desk-presence` ships as an **AI-agent-native proximity & workstation power platform** with zero cloud dependencies. Whenever `DeskPresence.app` (macOS) or `DeskPresenceService.exe` (Windows 11) is running — or when running the standalone Python server — it exposes:
+`desk-presence` ships with an embedded **Streamable HTTP MCP, REST v1, OpenAPI 3.1, and SSE proximity control server** (`127.0.0.1:18431`). Whenever `DeskPresence.app` (macOS) or `DeskPresenceService.exe` (Windows 11) is running — or when running the standalone Python server — it exposes:
 
 - **Embedded Streamable HTTP MCP:** `POST http://127.0.0.1:18431/mcp` (zero runtime dependencies)
 - **Universal Stdio & HTTP MCP:** `python3 mcp/desk_presence_mcp.py` (macOS / Windows / Linux, pure Python 3.9+ stdlib, zero pip packages; proxies live `:18431/mcp` with full standalone config/IPC/HMAC fallback)
