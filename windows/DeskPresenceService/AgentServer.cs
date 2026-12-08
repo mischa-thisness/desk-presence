@@ -106,6 +106,37 @@ public sealed class AgentServer : IDisposable
         return CryptographicOperations.FixedTimeEquals(ab, bb);
     }
 
+    public static bool IsAllowedHostHeader(string? hostHeader, bool duplicateHost, IPAddress remoteIp)
+    {
+        if (duplicateHost) return false;
+        if (hostHeader == null) return true;
+        string raw = hostHeader.Trim().ToLowerInvariant();
+        if (raw.Length == 0) return false;
+        string hostOnly;
+        if (raw.StartsWith('['))
+        {
+            int end = raw.IndexOf(']');
+            if (end < 0) return false;
+            hostOnly = raw[1..end];
+        }
+        else
+        {
+            int colon = raw.IndexOf(':');
+            hostOnly = colon >= 0 ? raw[..colon] : raw;
+        }
+        hostOnly = hostOnly.TrimEnd('.');
+        if (hostOnly is "127.0.0.1" or "localhost" or "::1")
+            return true;
+        if (!IPAddress.IsLoopback(remoteIp))
+        {
+            if (hostOnly.EndsWith(".ts.net", StringComparison.Ordinal))
+                return true;
+            if (IPAddress.TryParse(hostOnly, out _))
+                return true;
+        }
+        return false;
+    }
+
     public static bool AuthorizeRequest(IPAddress remoteIp, string? bearerToken)
     {
         string expected = Program.GetAgentRemoteToken();
@@ -286,19 +317,30 @@ public sealed class AgentServer : IDisposable
                 string routeKey = path.Trim('/');
 
                 var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                bool duplicateHost = false;
                 for (int i = 1; i < lines.Length; i++)
                 {
                     int colon = lines[i].IndexOf(':');
                     if (colon > 0)
                     {
-                        headers[lines[i][..colon].Trim()] = lines[i][(colon + 1)..].Trim();
+                        string hk = lines[i][..colon].Trim();
+                        string hv = lines[i][(colon + 1)..].Trim();
+                        if (hk.Equals("Host", StringComparison.OrdinalIgnoreCase) && headers.ContainsKey("Host"))
+                            duplicateHost = true;
+                        headers[hk] = hv;
                     }
                 }
 
-                // Browser CSRF / DNS-Rebinding Defense: reject any request carrying an Origin: header
+                // Browser CSRF / DNS-Rebinding Defense: reject any request carrying an Origin: header or untrusted Host: header
                 if (headers.ContainsKey("Origin"))
                 {
                     await WriteJsonAsync(stream, 403, "{\"ok\":false,\"error\":\"browser_origin_forbidden\"}", null, ct).ConfigureAwait(false);
+                    return;
+                }
+                headers.TryGetValue("Host", out var hostHdr);
+                if (!IsAllowedHostHeader(hostHdr, duplicateHost, remoteIp))
+                {
+                    await WriteJsonAsync(stream, 403, "{\"ok\":false,\"error\":\"invalid_host_header\"}", null, ct).ConfigureAwait(false);
                     return;
                 }
 
