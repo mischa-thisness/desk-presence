@@ -4,7 +4,7 @@
 </p>
 <!-- oled-neon:hero:end -->
 
-# DeskPresence — 3-Node Signed BLE Proximity, Bedtime Sleep, Tailscale Android Bridge & AI-Native MCP Suite (v1.4.1)
+# DeskPresence — 3-Node Signed BLE Proximity, Bedtime Sleep, Tailscale Android Bridge & AI-Native MCP Suite (v1.4.2)
 
 [![Release](https://img.shields.io/github/v/release/mischa-thisness/desk-presence?style=flat-square)](https://github.com/mischa-thisness/desk-presence/releases)
 [![CI](https://github.com/mischa-thisness/desk-presence/actions/workflows/ci.yml/badge.svg)](https://github.com/mischa-thisness/desk-presence/actions/workflows/ci.yml)
@@ -28,7 +28,7 @@ Licensed under the [MIT License](LICENSE).
   - **Universal Stdio & Standalone HTTP MCP (`mcp/desk_presence_mcp.py`):** Pure Python 3.9+ stdlib (zero pip packages) supporting fast-path proxy to `:18431/mcp`, full offline config/IPC/HMAC fallback, `--http` mode, `--print-config`, and isolated `--self-test`.
   - **10 Intent-Shaped Tools + 4 Live Resources + 3 Prompts:** Full read/write control over live proximity telemetry, transition logs, Bedtime Sleep Mode, timed pause/resume, RSSI hysteresis calibration, peer management, cryptographic BLE frame verification, sanitized config, diagnostics, and strictly gated power actions.
   - **Local REST API v1 + OpenAPI 3.1 + Live SSE Events:** `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` real-time SSE stream, plus repo-root [llms.txt](llms.txt), [AGENTS.md](AGENTS.md), and portable [skills/desk-presence/SKILL.md](skills/desk-presence/SKILL.md).
-  - **Built-In Security Guardrails:** Loopback-only (`127.0.0.1`) default, browser `Origin:` CSRF rejection (`403`), `Cache-Control: no-store`, optional constant-time Bearer token auth, `agent_mcp_enabled` kill switch, double-gated unlock (`agent_allow_unlock: false` by default + `confirm: true`), and zero secret leakage.
+  - **Built-In Security Guardrails:** Loopback-only (`127.0.0.1`) default, browser `Origin:` CSRF rejection (`403 browser_origin_forbidden`), Windows `DeskPresenceService` strict `Host:` header DNS-rebinding allowlist (`403 invalid_host_header`), `Cache-Control: no-store`, optional constant-time Bearer token auth, `agent_mcp_enabled` kill switch, double-gated unlock (`agent_allow_unlock: false` by default + `confirm: true`), and zero secret leakage.
 
 - **Cryptographically Signed BLE Beacons (Zero Pairing · ~0.0% Idle CPU):**
   - 15-byte canonical payload (`version || node_id || flags || 30s_time_bucket || HMAC-SHA256[:8]`) over Service UUID `0xFD43` / Company ID `0x4D47` (Manufacturer Data on Android/Windows; Base64URL `DP...` LocalName on macOS). See [protocol/PROTOCOL.md](protocol/PROTOCOL.md).
@@ -272,7 +272,7 @@ Both macOS and Windows daemons and `mcp/desk_presence_mcp.py` share a unified co
 
 - **Stateless Zero-Pairing BLE & Tailscale-Only Bridge:** All proximity advertisements are stateless, non-connectable BLE frames authenticated with 256-bit `HMAC-SHA256` and 30-second rolling time buckets. The embedded Android `DeskBridgeServer` (`:1822`) binds strictly to Tailscale CGNAT (`100.64.0.0/10`) and enforces constant-time Bearer token auth.
 - **OS-Native Credential Isolation:** Windows unlock credentials use `LocalMachine` DPAPI + `secret.hex` entropy under a `SYSTEM` + `Administrators`-only directory and single-use `SecureZeroMemory` wiping; macOS uses stock login Keychain silent reads (`LAContext.interactionNotAllowed = true`).
-- **Hardened Loopback MCP Plane:** Strict `127.0.0.1` bind by default, browser `Origin:` CSRF rejection (`403`), `Cache-Control: no-store`, constant-time Bearer auth, automatic secret redaction in `presence://config`, and double-gated `unlock` protection.
+- **Hardened Loopback MCP Plane:** Strict `127.0.0.1` bind by default, browser `Origin:` CSRF rejection (`403 browser_origin_forbidden`), Windows `DeskPresenceService` strict `Host:` header DNS-rebinding allowlist (`127.0.0.1`, `localhost`, `::1` on loopback; IP literals / `*.ts.net` on authenticated remote peers; rejects duplicate or untrusted `Host:` headers with `403 invalid_host_header`), `Cache-Control: no-store`, constant-time Bearer auth, automatic secret redaction in `presence://config`, and double-gated `unlock` protection.
 
 Read the full threat model in [SECURITY.md](SECURITY.md).
 

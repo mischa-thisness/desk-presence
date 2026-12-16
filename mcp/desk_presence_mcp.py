@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-desk_presence_mcp.py — Universal Zero-Dependency MCP, REST, OpenAPI 3.1 & SSE Server for DeskPresence (v1.2.0).
+desk_presence_mcp.py — Universal Zero-Dependency MCP, REST, OpenAPI 3.1 & SSE Server for DeskPresence (v1.4.2).
 
 Pure Python 3.9+ stdlib (zero pip packages required). Works on macOS, Windows 11, and Linux:
   1. Stdio MCP (default):
@@ -48,7 +48,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-SERVER_VERSION = "1.2.0"
+SERVER_VERSION = "1.4.2"
 DEFAULT_PORT = 18431
 MAX_REQUEST_BYTES = 262_144
 SUPPORTED_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"}

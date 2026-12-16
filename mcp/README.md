@@ -1,4 +1,4 @@
-# MCP & AI Agent Integration (`desk-presence` v1.2.0)
+# MCP & AI Agent Integration (`desk-presence` v1.4.2)
 
 `desk-presence` ships with an embedded **Streamable HTTP MCP, REST v1, OpenAPI 3.1, and SSE proximity control server** (`127.0.0.1:18431`). Whenever `DeskPresence.app` (macOS) or `DeskPresenceService.exe` (Windows 11) is running — or when running the standalone Python server — it exposes:
 
@@ -126,7 +126,7 @@ curl -N http://127.0.0.1:18431/api/v1/events
 
 ## Safety & Security Guardrails
 
-- **Loopback-Only Default (`127.0.0.1:18431`):** Rejects any browser `Origin:` header (`403 browser_origin_forbidden`) against CSRF and DNS-rebinding, and returns `Cache-Control: no-store`.
+- **Loopback-Only Default & DNS-Rebinding Guard (`127.0.0.1:18431`):** Rejects any browser `Origin:` header (`403 browser_origin_forbidden`) and returns `Cache-Control: no-store`. On Windows, `DeskPresenceService` additionally enforces a strict `Host:` header allowlist (`127.0.0.1`, `localhost`, `::1` on loopback; IP literals / `*.ts.net` on authenticated remote peers) and rejects duplicate or untrusted `Host:` headers (`403 invalid_host_header`) against localhost DNS rebinding.
 - **Constant-Time Remote Auth:** Optional `"agent_remote_token"` in `config.json` (or `DESK_PRESENCE_TOKEN` env var) enforces constant-time `Authorization: Bearer <token>` on remote requests.
 - **Master Kill Switch (`agent_mcp_enabled`, default `true`):** Set `"agent_mcp_enabled": false` in `~/.config/desk-presence/config.json` to immediately return `503` on `/mcp` and `/api/v1/*`.
 - **Double-Gated Unlock (`agent_allow_unlock`, default `false`):** `presence_power_action(action="unlock")` is blocked by default unless you explicitly opt in (`"agent_allow_unlock": true`) AND the caller passes `"confirm": true`.

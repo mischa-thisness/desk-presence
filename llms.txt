@@ -1,6 +1,6 @@
-# DeskPresence — Signed BLE Proximity, Bedtime Sleep & AI-Native MCP Suite (v1.2.0)
+# DeskPresence — Signed BLE Proximity, Bedtime Sleep, Tailscale Android Bridge & AI-Native MCP Suite (v1.4.2)
 
-> 3-node rotating HMAC-SHA256 BLE proximity lock, wake, hands-free unlock, Bedtime Sleep Mode (~0.0% idle CPU), and embedded MCP / REST / OpenAPI 3.1 / SSE AI-agent server across Android, macOS, and Windows 11.
+> 3-node rotating HMAC-SHA256 BLE proximity lock, wake, hands-free unlock, Bedtime Sleep Mode (~0.0% idle CPU, full audio mute + dark displays with BLE awake), native Tailscale-only Android HTTP bridge (`DeskBridgeServer` `:1822`), and embedded MCP / REST / OpenAPI 3.1 / SSE AI-agent server (`127.0.0.1:18431`) across Android, macOS, and Windows 11.
 
 ## Quick AI Agent Connection
 
@@ -10,6 +10,8 @@
 - **OpenAPI 3.1 Schema:** `http://127.0.0.1:18431/openapi.json`
 - **Live SSE State Stream:** `http://127.0.0.1:18431/api/v1/events`
 - **Agent Discovery Manifest:** `http://127.0.0.1:18431/.well-known/agent.json`
+- **Android Tailscale HTTP Bridge (`DeskBridgeServer`, `:1822`):** Bound strictly to Tailscale CGNAT (`100.64.0.0/10`) with constant-time `Authorization: Bearer` auth — exposes `/ping`, `/status`, `/clipboard/get`, `/clipboard/set`, `/bt/devices`, `/airpods/connect`, `/airpods/disconnect`, `/sleep/toggle`, `/sleep/set`, `/system/media`, `/system/brightness`, `/system/dnd`, `/adb/status`, and `/adb/enable`.
+- **Security Guardrails:** Loopback-only (`127.0.0.1:18431`) by default, browser `Origin:` CSRF rejection (`403 browser_origin_forbidden`), Windows `DeskPresenceService` strict `Host:` header DNS-rebinding allowlist (`403 invalid_host_header`), `Cache-Control: no-store`, `agent_mcp_enabled` kill switch (`503`), and double-gated `unlock` (`agent_allow_unlock: false` + `confirm: true`).
 
 ## MCP Tools (10)
 - `presence_status` (read-only): Live proximity state, smoothed BLE RSSI, last verified beacon age, lock/sleep mode, peers, thresholds, and guardrails

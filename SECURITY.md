@@ -28,7 +28,7 @@ If you discover a security vulnerability in **DeskPresence**, please **do not** 
 
 ### 3. AI Agent / MCP Security Guardrails (`127.0.0.1:18431`)
 - **Loopback-Only by Default:** Embedded HTTP MCP servers (Windows C#, macOS Swift) and `mcp/desk_presence_mcp.py --http` bind strictly to `127.0.0.1` by default.
-- **Browser CSRF & DNS-Rebinding Defense:** Every HTTP endpoint rejects requests carrying a browser `Origin:` header with `403 browser_origin_forbidden` and emits `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+- **Browser CSRF & DNS-Rebinding Defense:** Every HTTP endpoint rejects requests carrying a browser `Origin:` header with `403 browser_origin_forbidden` and emits `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. Windows `DeskPresenceService` (`windows/DeskPresenceService/AgentServer.cs`) additionally enforces strict `Host:` header allowlist validation (`127.0.0.1`, `localhost`, `::1` on loopback; IP literals / `*.ts.net` on authenticated remote peers) and rejects duplicate or untrusted `Host:` headers with `403 invalid_host_header`.
 - **Constant-Time Remote Auth:** Non-loopback requests require an exact constant-time `Authorization: Bearer <agent_remote_token>` match (`401` otherwise). Remote binding is refused unless a token is explicitly configured.
 - **Master Kill Switch:** Setting `"agent_mcp_enabled": false` in `~/.config/desk-presence/config.json` immediately disables all `/mcp` and `/api/v1/*` routes (`503`).
 - **Explicit Double-Gated Unlock:** `presence_power_action(action="unlock")` is **disabled by default** (`"agent_allow_unlock": false`) and requires both explicit opt-in in `config.json` AND `"confirm": true` in the tool invocation.

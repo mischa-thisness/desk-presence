@@ -6,11 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [v1.4.2] — 2026-12-16
+
 ### Security
 - **Localhost DNS-Rebinding Guard (`4897618`, `windows/DeskPresenceService/AgentServer.cs`):** Enforced strict `Host` header allowlist validation (`127.0.0.1`, `localhost`, `::1` on loopback; IP literals / `*.ts.net` on authenticated remote peers) and duplicate-`Host` header rejection (`403 invalid_host_header`) alongside existing browser `Origin:` rejection.
 
 ### Changed
 - **OLED × Google Neon Visual Rebrand & Technical Copy Polish (`README.md`, `docs/assets/`, `llms.txt`, `SECURITY.md`, `mcp/README.md`, `skills/`):** Regenerated hero banner, GitHub social preview, luminous vector icon, architecture blueprint, and showcase frames in true `#000000` OLED Neon styling, and refined repo descriptions, badges, and docs to focus on concrete engineering specifications and technical differentiators.
+- **Documentation & MCP Metadata Parity (`README.md`, `SECURITY.md`, `mcp/README.md`, `llms.txt`, `AGENTS.md`, `mcp/desk_presence_mcp.py`):** Documented the Windows `DeskPresenceService` `Host` header DNS-rebinding allowlist alongside `Origin:` CSRF rejection, updated `llms.txt` and `AGENTS.md` with the `v1.3.0` Tailscale Android HTTP bridge (`:1822`), Bedtime Sleep Mode, stable macOS Apple Dev signing, and throttled `status.json` writes, and synced `mcp/README.md` and `mcp/desk_presence_mcp.py` to `v1.4.2`.
+
 ## [v1.4.1] — 2026-12-05
 
 ### Fixed
@@ -28,7 +32,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Native Tailscale-Only Android HTTP Bridge (`v1.3.0`, `9f060d8`):** Added a local Tailscale-scoped Android HTTP bridge (`:1822`) inside `DeskBeacon` for zero-ADB clipboard sync, Bluetooth/AirPods A2DP handoff, and system toggles.
 
 ### Changed
-- **Documentation & Visuals (`f6b12ea`):** Documented the `v1.3.0` Tailscale Android HTTP bridge in `README.md` and refreshed the Sovereign Studio architecture schematic and GitHub social preview.
+- **Documentation & Visuals (`f6b12ea`):** Documented the `v1.3.0` Tailscale Android HTTP bridge in `README.md` and refreshed the architecture schematic and GitHub social preview.
 
 ### Fixed & Hardened
 - **Disk Write Throttling & Silent Keychain Hardening (`f836c1a`):** Throttled `status.json` disk writes to 60 s intervals (or immediate write on state change) and hardened silent macOS Keychain secret lookup against interactive prompts.
@@ -39,7 +43,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Android Extend Unlock & Windows 11 Lock Screen (`587c785`):** Preserved Android Extend Unlock/biometrics on undock and added support for the Windows 11 `CPUS_LOGON` lock-screen Credential Provider scenario.
 
 ### Changed
-- **Documentation & Sovereign Studio Visuals (`72fae83`, `b3c96e5`):** Added Sovereign Studio hero art, hardware icons, architecture schematics, cross-OS screenshots, and an evergreen README hero banner.
+- **Documentation & Visual Showcase (`72fae83`, `b3c96e5`):** Added hero art, hardware icons, architecture schematics, cross-OS screenshots, and an evergreen README hero banner.
 
 ## [v1.2.0] — 2026-11-29
 
