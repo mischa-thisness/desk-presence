@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [v1.5.0] — 2026-12-16
+
+### Changed
+- **Android Beacon Consolidated into `mischa-thisness/pixel` (`android/Homelab`):** Retired the legacy standalone `android/` DeskBeacon sources and replaced them with `android/README.md` pointing to the canonical Material 3 `Homelab` Android application (`us.thisness.sovereigndeck`, `:1822` bridge + signed-HMAC BLE proximity) in [`mischa-thisness/pixel`](https://github.com/mischa-thisness/pixel/tree/main/android/Homelab).
+- **CI Cleanup (`.github/workflows/ci.yml`):** Removed the obsolete standalone Android build job; desktop macOS, Windows, and MCP verification gates remain active.
+
 ## [v1.4.2] — 2026-12-16
 
 ### Security
