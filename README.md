@@ -4,7 +4,7 @@
 </p>
 <!-- oled-neon:hero:end -->
 
-# DeskPresence — 3-Node Signed BLE Proximity, Bedtime Sleep, Tailscale Android Bridge & AI-Native MCP Suite (v1.4.2)
+# DeskPresence — 3-Node Signed BLE Proximity, Bedtime Sleep, Tailscale Android Bridge & AI-Native MCP Suite (v1.5.0)
 
 [![Release](https://img.shields.io/github/v/release/mischa-thisness/desk-presence?style=flat-square)](https://github.com/mischa-thisness/desk-presence/releases)
 [![CI](https://github.com/mischa-thisness/desk-presence/actions/workflows/ci.yml/badge.svg)](https://github.com/mischa-thisness/desk-presence/actions/workflows/ci.yml)
@@ -15,7 +15,7 @@
 
 Cryptographically authenticated 3-node rotating HMAC-SHA256 BLE proximity lock, display wake, hands-free unlock, **Bedtime Sleep Mode**, and **native embedded MCP / REST / OpenAPI 3.1 / SSE AI-agent server** across **Android**, **macOS**, and **Windows 11** — zero Bluetooth pairing, zero audio interference, and ~0.0% idle CPU.
 
-[Highlights](#highlights) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Repository Layout](#repository-layout) · [Quick Start](#quick-start) · [Configuration](#configuration-configdesk-presenceconfigjson) · [Security Model](#security-model) · [Documentation](#documentation)
+[Highlights](#highlights) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Repository Layout](#repository-layout) · [Quick Start](#quick-start) · [Configuration](#configuration-configdesk-presenceconfigjson) · [Security Model](#security-model) · [Documentation](#documentation) · [Changelog](CHANGELOG.md)
 
 Licensed under the [MIT License](LICENSE).
 
@@ -150,10 +150,7 @@ See [mcp/README.md](mcp/README.md) for complete schemas, remote Bearer token aut
 ```text
 desk-presence/
 ├── android/
-│   ├── AndroidManifest.xml            # DeskBeacon APK manifest (QS Tile, Widget, Device Admin)
-│   ├── src/us/thisness/deskbeacon/    # Pure-Java BLE beacon, DeskBridgeServer (:1822) & Sleep Mode UI
-│   ├── res/                           # Drawables, widget layout & strings
-│   └── build.sh                       # Auto-discovering aapt2/javac/d8/apksigner build script
+│   └── README.md                      # Consolidated in mischa-thisness/pixel (android/Homelab, :1822 + BLE)
 ├── macos/
 │   ├── Sources/
 │   │   ├── Protocol.swift             # 15B HMAC-SHA256 BLE wire codec & LocalName encoder
@@ -205,19 +202,20 @@ chmod 600 ~/.config/desk-presence/secret.hex
 Place the identical `secret.hex` on each participating node:
 - **macOS (`mac-workstation`):** `~/.config/desk-presence/secret.hex` (`chmod 600`)
 - **Windows 11 (`win-workstation`):** `%USERPROFILE%\.config\desk-presence\secret.hex` (and synced to `C:\ProgramData\DeskPresence\secret.hex` via `--sync-system-secret` with `SYSTEM` + `Administrators` ACL)
-- **Android (`phone-beacon`):** Stage temporarily to `/sdcard/Android/data/us.thisness.deskbeacon/files/.seed_secret.hex` — `DeskBeaconService` automatically ingests it into device-protected private storage (`0600`) and deletes the staged file.
+- **Android (`phone-beacon`):** Stage temporarily to `/sdcard/Android/data/us.thisness.sovereigndeck/files/.seed_secret.hex` (or provision via `ProvisionReceiver`) — `DeskBeaconService` inside [**`mischa-thisness/pixel` (`android/Homelab`)**](https://github.com/mischa-thisness/pixel/tree/main/android/Homelab) automatically ingests it into device-protected private storage (`0600`) and deletes the staged file.
 
 ### 2. Build & Install Per Platform
 
-#### Android (`phone-beacon`)
-Requires Android SDK (API 33+ platform & `build-tools`) + JDK 17/21 + `adb`:
+#### Android (`phone-beacon` — consolidated in [`mischa-thisness/pixel`](https://github.com/mischa-thisness/pixel/tree/main/android/Homelab))
+As of `v1.5.0`, the Android BLE beacon and `:1822` Tailscale HTTP bridge live inside the canonical Material 3 **`Homelab`** Android companion (`us.thisness.sovereigndeck`) in `mischa-thisness/pixel`:
 ```zsh
-./android/build.sh
-adb install -r android/dist/DeskBeacon.apk
+git clone https://github.com/mischa-thisness/pixel.git
+cd pixel/android/Homelab && ./gradlew assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
 # Optional: grant WRITE_SECURE_SETTINGS for wireless-dock extended lock timeout
-adb shell pm grant us.thisness.deskbeacon android.permission.WRITE_SECURE_SETTINGS
+adb shell pm grant us.thisness.sovereigndeck android.permission.WRITE_SECURE_SETTINGS
 ```
-Long-press the home screen → **Widgets** → **DeskBeacon** → drag **Desk Sleep** onto the home screen (or add the **Desk Sleep** Quick Settings tile).
+Long-press the home screen → **Widgets** → **Homelab** → drag **Desk Sleep** onto the home screen (or add the **Desk Sleep** Quick Settings tile).
 
 #### macOS (`mac-workstation`)
 Requires macOS 14+ and Xcode Command Line Tools (`swiftc`):

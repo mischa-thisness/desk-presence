@@ -1,4 +1,4 @@
-# DeskPresence — Signed BLE Proximity, Bedtime Sleep, Tailscale Android Bridge & AI-Native MCP Suite (v1.4.2)
+# DeskPresence — Signed BLE Proximity, Bedtime Sleep, Tailscale Android Bridge & AI-Native MCP Suite (v1.5.0)
 
 > 3-node rotating HMAC-SHA256 BLE proximity lock, wake, hands-free unlock, Bedtime Sleep Mode (~0.0% idle CPU, full audio mute + dark displays with BLE awake), native Tailscale-only Android HTTP bridge (`DeskBridgeServer` `:1822`), and embedded MCP / REST / OpenAPI 3.1 / SSE AI-agent server (`127.0.0.1:18431`) across Android, macOS, and Windows 11.
 
